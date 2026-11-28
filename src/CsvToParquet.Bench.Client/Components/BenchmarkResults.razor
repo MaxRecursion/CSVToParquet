@@ -1,0 +1,219 @@
+<div class="surface data-card benchmark-card">
+    <div class="card-heading"><h3>Latency and transfer</h3><span>@Samples.Count measured samples</span></div>
+    <div class="table-scroll">
+        <table aria-label="Benchmark latency and payload summary" data-testid="results-table">
+            <thead>
+                <tr><th>Engine</th><th class="numeric">Records</th><th>Mode</th><th class="numeric">Runs</th><th class="numeric">P50 end-to-end</th><th class="numeric">P95 end-to-end</th><th class="numeric">First chart P50</th><th class="numeric">Filter P50 / P95</th><th class="numeric">Payload</th><th class="numeric">Transferred</th><th class="numeric">Latency change</th><th class="numeric">Speedup</th><th class="numeric">Bandwidth savings</th></tr>
+            </thead>
+            <tbody>
+                @foreach (var run in _runs)
+                {
+                    var baseline = Baseline(run);
+                    var p50 = run.P50(sample => sample.EndToEndMs);
+                    var payload = run.P50(sample => sample.Network?.EncodedBytes);
+                    var latencyChange = Change(p50, baseline?.P50(sample => sample.EndToEndMs));
+                    <tr>
+                        <th scope="row">@run.Label</th><td class="numeric">@run.Size.ToString("N0")</td><td>@run.Mode</td><td class="numeric">@run.Samples.Length</td>
+                        <td class="numeric duration">@Ms(p50)</td><td class="numeric">@Ms(run.P95(sample => sample.EndToEndMs))</td><td class="numeric">@Ms(run.P50(sample => sample.FirstChartMs))</td>
+                        <td class="numeric">@Ms(run.P50(sample => sample.FilterMs)) / @Ms(run.P95(sample => sample.FilterMs))</td>
+                        <td class="numeric">@Bytes(payload)</td><td class="numeric">@Bytes(run.P50(sample => sample.Network?.TransferBytes))</td>
+                        <td class="numeric @(latencyChange is < 0 ? "gain" : latencyChange is > 0 ? "loss" : "")">@Percent(latencyChange)</td>
+                        <td class="numeric">@Multiplier(p50, baseline?.P50(sample => sample.EndToEndMs))</td>
+                        <td class="numeric">@Percent(Change(baseline?.P50(sample => sample.Network?.EncodedBytes), payload, baseline?.P50(sample => sample.Network?.EncodedBytes)))</td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+    <p class="card-note">Comparisons use the fastest measured compressed JSON P50 for the same size and mode. Payload is the encoded body. Transferred includes browser-reported response overhead. A dash marks an unavailable measurement.</p>
+</div>
+
+<div class="surface data-card benchmark-card">
+    <div class="card-heading"><h3>Where the time went</h3><span>Representative run at P50</span></div>
+    <div class="legend stack-legend">
+        @foreach (var stage in Stages) { <span><i class="@stage.Key"></i>@stage.Label</span> }
+    </div>
+    <div class="stack-chart" role="list" aria-label="Stacked latency breakdown">
+        @foreach (var run in _runs)
+        {
+            var sample = run.Representative;
+            <div class="stack-row" role="listitem">
+                <div class="stack-label"><strong>@run.Label</strong><span>@run.Size.ToString("N0") rows · @run.Mode</span></div>
+                <div class="stack-track" aria-label="@Ms(sample.EndToEndMs)">
+                    @foreach (var segment in Segments(sample))
+                    {
+                        <div class="stack-segment @segment.Key" style="width:@Width(segment.Duration)" title="@segment.Label · @Ms(segment.Duration)"></div>
+                    }
+                </div>
+                <strong class="stack-number">@Ms(sample.EndToEndMs)</strong>
+            </div>
+        }
+    </div>
+    <p class="card-note">HTTP includes server work and transfer. Streamed JSON parsing can overlap download, so the stack counts only the measured parsing tail after the last byte.</p>
+</div>
+
+@if (_runs.Select(run => run.Size).Distinct().Skip(1).Any())
+{
+    <div class="surface data-card benchmark-card">
+        <div class="card-heading"><h3>Scaling by record count</h3><span>End-to-end P50</span></div>
+        <div class="stack-chart" role="list" aria-label="End-to-end latency by dataset size">
+            @foreach (var run in _runs)
+            {
+                var duration = run.Representative.EndToEndMs;
+                <div class="stack-row" role="listitem">
+                    <div class="stack-label"><strong>@run.Size.ToString("N0") · @run.Label</strong><span>@run.Mode</span></div>
+                    <div class="stack-track"><div class="stack-segment query" style="width:@Width(duration)"></div></div>
+                    <strong class="stack-number">@Ms(duration)</strong>
+                </div>
+            }
+        </div>
+    </div>
+}
+
+<div class="surface data-card benchmark-card">
+    <div class="card-heading"><h3>Processing and network detail</h3><span>Per-stage P50</span></div>
+    <div class="table-scroll">
+        <table aria-label="Benchmark processing and network detail">
+            <thead>
+                <tr><th>Engine / records / mode</th><th class="numeric">WASM setup</th><th class="numeric">Register</th><th class="numeric">JSON parse + entities</th><th class="numeric">Client query</th><th class="numeric">Result mapping</th><th class="numeric">Filter query</th><th class="numeric">TTFB</th><th class="numeric">Download</th><th class="numeric">Throughput</th><th class="numeric">Decoded body</th><th class="numeric">WASM assets transferred</th><th>Server-Timing stages</th></tr>
+            </thead>
+            <tbody>
+                @foreach (var run in _runs)
+                {
+                    <tr>
+                        <th scope="row">@run.DetailLabel</th>
+                        <td class="numeric">@Ms(run.P50(sample => sample.InitializeMs))</td><td class="numeric">@Ms(run.P50(sample => sample.RegistrationMs))</td>
+                        <td class="numeric">@Ms(run.P50(sample => sample.DeserializationMs))</td><td class="numeric">@Ms(run.P50(sample => sample.QueryMs))</td>
+                        <td class="numeric">@Ms(run.P50(sample => sample.InteropMs))</td><td class="numeric">@Ms(run.P50(sample => sample.FilterQueryMs))</td>
+                        <td class="numeric">@Ms(run.P50(sample => sample.Network?.TimeToFirstByteMs))</td><td class="numeric">@Ms(run.P50(sample => sample.Network?.DownloadMs))</td>
+                        <td class="numeric">@Mbps(run.P50(sample => sample.Network?.ThroughputMbps))</td><td class="numeric">@Bytes(run.P50(sample => sample.Network?.DecodedBytes))</td>
+                        <td class="numeric">@Bytes(run.P50(DependencyBytes))</td><td>@ServerTiming(run)</td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+    <p class="card-note">Streamed JSON activity excludes time awaiting response reads. SQL includes the worker query round trip. Result mapping covers elapsed time outside that query.</p>
+</div>
+
+<div class="surface data-card benchmark-card">
+    <div class="card-heading"><h3>Memory observed</h3><span>After first dashboard and filter</span></div>
+    <div class="table-scroll">
+        <table aria-label="Benchmark memory measurements">
+            <thead><tr><th>Engine / records / mode</th><th class="numeric">.NET managed before P50</th><th class="numeric">.NET managed after P50</th><th class="numeric">DuckDB WASM capacity P50</th><th class="numeric">Page memory P50</th></tr></thead>
+            <tbody>
+                @foreach (var run in _runs)
+                {
+                    <tr>
+                        <th scope="row">@run.DetailLabel</th>
+                        <td class="numeric">@Bytes(run.P50(sample => sample.Memory.ManagedBeforeBytes))</td>
+                        <td class="numeric">@Bytes(run.P50(sample => sample.Memory.ManagedAfterBytes))</td>
+                        <td class="numeric">@Bytes(run.P50(sample => sample.Memory.DuckDbWasmBytes))</td>
+                        <td class="numeric">@Bytes(run.P50(sample => sample.Memory.BrowserBytes))</td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+    <p class="card-note">Managed bytes estimate live .NET allocations. WASM capacity is linear memory reserved by DuckDB. Page memory uses the browser’s page-level measurement when available and enabled.</p>
+</div>
+
+@code {
+    private static readonly (string Key, string Label)[] Stages =
+        [("initialize", "WASM setup"), ("network", "HTTP"), ("parse", "JSON parse tail"), ("registration", "Parquet register"),
+         ("query", "Query"), ("mapping", "Result mapping"), ("render", "Render"), ("remaining", "Other")];
+
+    [Parameter, EditorRequired] public IReadOnlyList<BenchmarkSample> Samples { get; set; } = [];
+    private Run[] _runs = [];
+    private double _max;
+
+    protected override void OnParametersSet()
+    {
+        _runs = Samples
+            .GroupBy(sample => (sample.Size, sample.Mode, sample.Engine,
+                Codec: sample.Engine switch
+                {
+                    "compressed-json" => sample.JsonCodec,
+                    "parquet" => sample.ParquetCodec,
+                    _ => ""
+                }))
+            .OrderBy(group => group.Key.Size)
+            .ThenBy(group => group.Key.Mode)
+            .ThenBy(group => Array.IndexOf(BrowserBenchmark.Engines, group.Key.Engine))
+            .ThenBy(group => group.Key.Codec)
+            .Select(group => new Run(group.Key.Engine, group.Key.Size, group.Key.Mode, group.Key.Codec, group.ToArray()))
+            .ToArray();
+        _max = _runs.Length == 0 ? 1 : Math.Max(1, _runs.Max(run => run.Representative.EndToEndMs));
+    }
+
+    private Run? Baseline(Run run) => _runs.Where(candidate => candidate.Engine == "compressed-json" && candidate.Size == run.Size && candidate.Mode == run.Mode)
+        .MinBy(candidate => candidate.Representative.EndToEndMs);
+
+    private static double? Change(double? value, double? baseline, double? denominator = null) =>
+        value.HasValue && baseline.HasValue && (denominator ?? baseline) is > 0 ? (value - baseline) / (denominator ?? baseline) : null;
+
+    private static string Percent(double? value) =>
+        value?.ToString("+0.0%;-0.0%;0.0%", CultureInfo.InvariantCulture) ?? "—";
+
+    private static string Multiplier(double? value, double? baseline) =>
+        value is > 0 && baseline.HasValue ? FormattableString.Invariant($"{baseline / value:0.00}×") : "—";
+
+    private static string Ms(double? duration) => duration.HasValue ? FormattableString.Invariant($"{duration.Value:N1} ms") : "—";
+    private static string Mbps(double? bits) => bits.HasValue ? FormattableString.Invariant($"{bits.Value:N1} Mbps") : "—";
+
+    private static string Bytes(double? bytes) => bytes switch
+    {
+        >= 1_000_000 => FormattableString.Invariant($"{bytes.Value / 1_000_000:N2} MB"),
+        >= 1_000 => FormattableString.Invariant($"{bytes.Value / 1_000:N1} kB"),
+        >= 0 => FormattableString.Invariant($"{bytes.Value:N0} B"),
+        _ => "—"
+    };
+
+    private static double? DependencyBytes(BenchmarkSample sample) =>
+        sample.Dependencies.Any(dependency => dependency.TransferBytes.HasValue)
+            ? sample.Dependencies.Sum(dependency => dependency.TransferBytes) : null;
+
+    private static string ServerTiming(Run run)
+    {
+        var names = run.Samples.Where(sample => sample.Network is not null)
+            .SelectMany(sample => sample.Network!.ServerTiming.Keys).Distinct().Order(StringComparer.Ordinal);
+        var supported = string.Join(" · ", names.Select(name =>
+            $"{name} {Ms(run.P50(sample => sample.Network?.ServerTiming.TryGetValue(name, out var value) is true ? value : null))}"));
+        return supported.Length == 0 ? "—" : supported;
+    }
+
+    private IEnumerable<(string Key, string Label, double Duration)> Segments(BenchmarkSample sample)
+    {
+        var durations = new[]
+        {
+            sample.InitializeMs ?? 0, sample.Network?.TotalMs ?? 0, sample.DeserializationTailMs ?? 0,
+            sample.RegistrationMs ?? 0, sample.QueryMs ?? 0, sample.InteropMs ?? 0, sample.RenderMs
+        };
+        var remaining = sample.EndToEndMs;
+        for (var index = 0; index < durations.Length; index++)
+        {
+            var duration = Math.Clamp(durations[index], 0, remaining);
+            if (duration > 0) yield return (Stages[index].Key, Stages[index].Label, duration);
+            remaining -= duration;
+        }
+        if (remaining > 0) yield return (Stages[^1].Key, Stages[^1].Label, remaining);
+    }
+
+    private string Width(double value) => FormattableString.Invariant($"{100 * value / _max:0.####}%");
+
+    private sealed record Run(string Engine, int Size, string Mode, string Codec, BenchmarkSample[] Samples)
+    {
+        public string Label => BrowserBenchmark.EngineLabel(Engine) + (Codec.Length == 0 ? "" : $" · {BrowserBenchmark.CodecLabel(Codec)}");
+        public string DetailLabel => $"{Label} / {Size:N0} / {Mode}";
+        public BenchmarkSample Representative => Samples.OrderBy(sample => sample.EndToEndMs).ElementAt((Samples.Length - 1) / 2);
+
+        public double? P50(Func<BenchmarkSample, double?> metric) => Percentile(metric, .5);
+        public double? P95(Func<BenchmarkSample, double?> metric) => Percentile(metric, .95);
+
+        private double? Percentile(Func<BenchmarkSample, double?> metric, double percentile)
+        {
+            var available = Samples.Select(metric).Where(value => value.HasValue).Select(value => value!.Value).Order().ToArray();
+            return available.Length == 0 ? null : available[(int)Math.Ceiling(percentile * available.Length) - 1];
+        }
+    }
+}

@@ -1,0 +1,755 @@
+{
+  "date": "2026-11-27T04:07:09.738Z",
+  "base": "http://127.0.0.1:5100",
+  "size": 40000,
+  "repeats": null,
+  "memoryOnly": true,
+  "results": [
+    {
+      "name": "identity JSON",
+      "before": {
+        "processId": 43094,
+        "cpuMs": 11240.717,
+        "rssBytes": 83935232,
+        "managedHeapBytes": 372560720,
+        "managedAllocatedBytes": 4913871480,
+        "duckDbTrackedBytes": 0
+      },
+      "after": {
+        "processId": 43094,
+        "cpuMs": 11281.154,
+        "rssBytes": 132612096,
+        "managedHeapBytes": 415871520,
+        "managedAllocatedBytes": 4957145584,
+        "duckDbTrackedBytes": 0
+      },
+      "peak": {
+        "rssBytes": 132612096,
+        "managedHeapBytes": 415871520,
+        "duckDbTrackedBytes": 0
+      },
+      "samples": [
+        {
+          "processId": 43094,
+          "cpuMs": 11249.769,
+          "rssBytes": 95682560,
+          "managedHeapBytes": 373273120,
+          "managedAllocatedBytes": 4914582848,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11257.561,
+          "rssBytes": 110411776,
+          "managedHeapBytes": 387326192,
+          "managedAllocatedBytes": 4928600616,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11265.087,
+          "rssBytes": 121176064,
+          "managedHeapBytes": 400560464,
+          "managedAllocatedBytes": 4941834864,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11273.701,
+          "rssBytes": 132349952,
+          "managedHeapBytes": 415785736,
+          "managedAllocatedBytes": 4957059992,
+          "duckDbTrackedBytes": 0
+        }
+      ]
+    },
+    {
+      "name": "gzip JSON",
+      "before": {
+        "processId": 43094,
+        "cpuMs": 11281.7,
+        "rssBytes": 132710400,
+        "managedHeapBytes": 415890192,
+        "managedAllocatedBytes": 4957164232,
+        "duckDbTrackedBytes": 0
+      },
+      "after": {
+        "processId": 43094,
+        "cpuMs": 11329.55,
+        "rssBytes": 153976832,
+        "managedHeapBytes": 434543656,
+        "managedAllocatedBytes": 4975780904,
+        "duckDbTrackedBytes": 0
+      },
+      "peak": {
+        "rssBytes": 153976832,
+        "managedHeapBytes": 434543656,
+        "duckDbTrackedBytes": 0
+      },
+      "samples": [
+        {
+          "processId": 43094,
+          "cpuMs": 11282.325,
+          "rssBytes": 132939776,
+          "managedHeapBytes": 416399320,
+          "managedAllocatedBytes": 4957672832,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11289.663,
+          "rssBytes": 146014208,
+          "managedHeapBytes": 428957336,
+          "managedAllocatedBytes": 4970194896,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11302.066,
+          "rssBytes": 149274624,
+          "managedHeapBytes": 430207424,
+          "managedAllocatedBytes": 4971444936,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11309.318,
+          "rssBytes": 150634496,
+          "managedHeapBytes": 431633616,
+          "managedAllocatedBytes": 4972871104,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11316.417,
+          "rssBytes": 152715264,
+          "managedHeapBytes": 434469672,
+          "managedAllocatedBytes": 4975707112,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11323.446,
+          "rssBytes": 153387008,
+          "managedHeapBytes": 434477896,
+          "managedAllocatedBytes": 4975715312,
+          "duckDbTrackedBytes": 0
+        }
+      ]
+    },
+    {
+      "name": "Brotli JSON",
+      "before": {
+        "processId": 43094,
+        "cpuMs": 11330.019,
+        "rssBytes": 153993216,
+        "managedHeapBytes": 434560104,
+        "managedAllocatedBytes": 4975797304,
+        "duckDbTrackedBytes": 0
+      },
+      "after": {
+        "processId": 43094,
+        "cpuMs": 11482.994,
+        "rssBytes": 285769728,
+        "managedHeapBytes": 28503072,
+        "managedAllocatedBytes": 4997961960,
+        "duckDbTrackedBytes": 0
+      },
+      "peak": {
+        "rssBytes": 285769728,
+        "managedHeapBytes": 447492776,
+        "duckDbTrackedBytes": 0
+      },
+      "samples": [
+        {
+          "processId": 43094,
+          "cpuMs": 11330.677,
+          "rssBytes": 154206208,
+          "managedHeapBytes": 434888352,
+          "managedAllocatedBytes": 4976125528,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11341.107,
+          "rssBytes": 168378368,
+          "managedHeapBytes": 447492776,
+          "managedAllocatedBytes": 4988693496,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11441.793,
+          "rssBytes": 278888448,
+          "managedHeapBytes": 19723824,
+          "managedAllocatedBytes": 4989182976,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11453.224,
+          "rssBytes": 280936448,
+          "managedHeapBytes": 21468320,
+          "managedAllocatedBytes": 4990927424,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11460.532,
+          "rssBytes": 281493504,
+          "managedHeapBytes": 23788736,
+          "managedAllocatedBytes": 4993247816,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11467.697,
+          "rssBytes": 282558464,
+          "managedHeapBytes": 23805184,
+          "managedAllocatedBytes": 4993264216,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11474.877,
+          "rssBytes": 283049984,
+          "managedHeapBytes": 23821576,
+          "managedAllocatedBytes": 4993280584,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11481.612,
+          "rssBytes": 285753344,
+          "managedHeapBytes": 28478696,
+          "managedAllocatedBytes": 4997937608,
+          "duckDbTrackedBytes": 0
+        }
+      ]
+    },
+    {
+      "name": "direct ZSTD",
+      "before": {
+        "processId": 43094,
+        "cpuMs": 11483.53,
+        "rssBytes": 285802496,
+        "managedHeapBytes": 28519520,
+        "managedAllocatedBytes": 4997978360,
+        "duckDbTrackedBytes": 0
+      },
+      "after": {
+        "processId": 43094,
+        "cpuMs": 11601.373,
+        "rssBytes": 364085248,
+        "managedHeapBytes": 89221328,
+        "managedAllocatedBytes": 5058499376,
+        "duckDbTrackedBytes": 0
+      },
+      "peak": {
+        "rssBytes": 364085248,
+        "managedHeapBytes": 89221328,
+        "duckDbTrackedBytes": 21200725
+      },
+      "samples": [
+        {
+          "processId": 43094,
+          "cpuMs": 11483.954,
+          "rssBytes": 285835264,
+          "managedHeapBytes": 28854632,
+          "managedAllocatedBytes": 4998313448,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11492.345,
+          "rssBytes": 298614784,
+          "managedHeapBytes": 41255856,
+          "managedAllocatedBytes": 5010678624,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11494.483,
+          "rssBytes": 300171264,
+          "managedHeapBytes": 41420336,
+          "managedAllocatedBytes": 5010842624,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11499.615,
+          "rssBytes": 308936704,
+          "managedHeapBytes": 48862904,
+          "managedAllocatedBytes": 5018263520,
+          "duckDbTrackedBytes": 1998848
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11506.773,
+          "rssBytes": 320765952,
+          "managedHeapBytes": 60713560,
+          "managedAllocatedBytes": 5030079664,
+          "duckDbTrackedBytes": 3309568
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11519.162,
+          "rssBytes": 334364672,
+          "managedHeapBytes": 71717024,
+          "managedAllocatedBytes": 5041051136,
+          "duckDbTrackedBytes": 5144576
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11532.64,
+          "rssBytes": 343179264,
+          "managedHeapBytes": 83164640,
+          "managedAllocatedBytes": 5052465464,
+          "duckDbTrackedBytes": 6979584
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11550.369,
+          "rssBytes": 354992128,
+          "managedHeapBytes": 89028224,
+          "managedAllocatedBytes": 5058311984,
+          "duckDbTrackedBytes": 17653760
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11570.1,
+          "rssBytes": 362692608,
+          "managedHeapBytes": 89044672,
+          "managedAllocatedBytes": 5058328384,
+          "duckDbTrackedBytes": 21200725
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11591.532,
+          "rssBytes": 363954176,
+          "managedHeapBytes": 89188592,
+          "managedAllocatedBytes": 5058466712,
+          "duckDbTrackedBytes": 0
+        }
+      ]
+    },
+    {
+      "name": "direct Snappy",
+      "before": {
+        "processId": 43094,
+        "cpuMs": 11602.29,
+        "rssBytes": 364118016,
+        "managedHeapBytes": 89237776,
+        "managedAllocatedBytes": 5058515776,
+        "duckDbTrackedBytes": 0
+      },
+      "after": {
+        "processId": 43094,
+        "cpuMs": 11651.73,
+        "rssBytes": 418709504,
+        "managedHeapBytes": 149762760,
+        "managedAllocatedBytes": 5118857712,
+        "duckDbTrackedBytes": 0
+      },
+      "peak": {
+        "rssBytes": 418709504,
+        "managedHeapBytes": 149762760,
+        "duckDbTrackedBytes": 20976631
+      },
+      "samples": [
+        {
+          "processId": 43094,
+          "cpuMs": 11603.072,
+          "rssBytes": 364167168,
+          "managedHeapBytes": 89574248,
+          "managedAllocatedBytes": 5058852200,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11611.768,
+          "rssBytes": 375095296,
+          "managedHeapBytes": 102115328,
+          "managedAllocatedBytes": 5071356776,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11619.079,
+          "rssBytes": 384466944,
+          "managedHeapBytes": 113275048,
+          "managedAllocatedBytes": 5082484072,
+          "duckDbTrackedBytes": 2260992
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11626.285,
+          "rssBytes": 395313152,
+          "managedHeapBytes": 125117424,
+          "managedAllocatedBytes": 5094292008,
+          "duckDbTrackedBytes": 4096000
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11633.448,
+          "rssBytes": 405372928,
+          "managedHeapBytes": 137229656,
+          "managedAllocatedBytes": 5106369056,
+          "duckDbTrackedBytes": 5931008
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11640.548,
+          "rssBytes": 414482432,
+          "managedHeapBytes": 149277544,
+          "managedAllocatedBytes": 5118381928,
+          "duckDbTrackedBytes": 7766016
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11647.366,
+          "rssBytes": 418611200,
+          "managedHeapBytes": 149729864,
+          "managedAllocatedBytes": 5118832928,
+          "duckDbTrackedBytes": 20976631
+        }
+      ]
+    },
+    {
+      "name": "direct uncompressed",
+      "before": {
+        "processId": 43094,
+        "cpuMs": 11652.232,
+        "rssBytes": 418725888,
+        "managedHeapBytes": 149782464,
+        "managedAllocatedBytes": 5118877368,
+        "duckDbTrackedBytes": 0
+      },
+      "after": {
+        "processId": 43094,
+        "cpuMs": 11698.52,
+        "rssBytes": 471416832,
+        "managedHeapBytes": 210312376,
+        "managedAllocatedBytes": 5179224192,
+        "duckDbTrackedBytes": 0
+      },
+      "peak": {
+        "rssBytes": 471416832,
+        "managedHeapBytes": 210312376,
+        "duckDbTrackedBytes": 7766016
+      },
+      "samples": [
+        {
+          "processId": 43094,
+          "cpuMs": 11652.735,
+          "rssBytes": 418758656,
+          "managedHeapBytes": 150122008,
+          "managedAllocatedBytes": 5119216864,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11659.769,
+          "rssBytes": 431570944,
+          "managedHeapBytes": 162655360,
+          "managedAllocatedBytes": 5131713664,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11666.928,
+          "rssBytes": 440598528,
+          "managedHeapBytes": 173741032,
+          "managedAllocatedBytes": 5142767128,
+          "duckDbTrackedBytes": 2260992
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11674.002,
+          "rssBytes": 448413696,
+          "managedHeapBytes": 185591632,
+          "managedAllocatedBytes": 5154583264,
+          "duckDbTrackedBytes": 4096000
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11681.106,
+          "rssBytes": 456753152,
+          "managedHeapBytes": 197549120,
+          "managedAllocatedBytes": 5166505976,
+          "duckDbTrackedBytes": 5931008
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11688.281,
+          "rssBytes": 467927040,
+          "managedHeapBytes": 209720312,
+          "managedAllocatedBytes": 5178641792,
+          "duckDbTrackedBytes": 7766016
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11695.096,
+          "rssBytes": 471384064,
+          "managedHeapBytes": 210263096,
+          "managedAllocatedBytes": 5179182992,
+          "duckDbTrackedBytes": 0
+        }
+      ]
+    },
+    {
+      "name": "JSON to ZSTD",
+      "before": {
+        "processId": 43094,
+        "cpuMs": 11698.897,
+        "rssBytes": 471433216,
+        "managedHeapBytes": 210328824,
+        "managedAllocatedBytes": 5179240592,
+        "duckDbTrackedBytes": 0
+      },
+      "after": {
+        "processId": 43094,
+        "cpuMs": 11801.485,
+        "rssBytes": 486064128,
+        "managedHeapBytes": 223466472,
+        "managedAllocatedBytes": 5192338520,
+        "duckDbTrackedBytes": 0
+      },
+      "peak": {
+        "rssBytes": 486064128,
+        "managedHeapBytes": 223466472,
+        "duckDbTrackedBytes": 41844736
+      },
+      "samples": [
+        {
+          "processId": 43094,
+          "cpuMs": 11699.324,
+          "rssBytes": 471465984,
+          "managedHeapBytes": 210665296,
+          "managedAllocatedBytes": 5179577016,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11706.629,
+          "rssBytes": 474808320,
+          "managedHeapBytes": 223220000,
+          "managedAllocatedBytes": 5192095096,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11719.01,
+          "rssBytes": 474824704,
+          "managedHeapBytes": 223260992,
+          "managedAllocatedBytes": 5192135992,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11730.247,
+          "rssBytes": 474857472,
+          "managedHeapBytes": 223301992,
+          "managedAllocatedBytes": 5192176896,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11741.285,
+          "rssBytes": 474890240,
+          "managedHeapBytes": 223334888,
+          "managedAllocatedBytes": 5192209696,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11747.148,
+          "rssBytes": 478101504,
+          "managedHeapBytes": 223359560,
+          "managedAllocatedBytes": 5192234296,
+          "duckDbTrackedBytes": 34766848
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11757.73,
+          "rssBytes": 485113856,
+          "managedHeapBytes": 223376008,
+          "managedAllocatedBytes": 5192250696,
+          "duckDbTrackedBytes": 38961152
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11770.302,
+          "rssBytes": 485343232,
+          "managedHeapBytes": 223392456,
+          "managedAllocatedBytes": 5192267096,
+          "duckDbTrackedBytes": 41844736
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11786.282,
+          "rssBytes": 485621760,
+          "managedHeapBytes": 223408904,
+          "managedAllocatedBytes": 5192283496,
+          "duckDbTrackedBytes": 16777216
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11793.293,
+          "rssBytes": 485982208,
+          "managedHeapBytes": 223425352,
+          "managedAllocatedBytes": 5192299896,
+          "duckDbTrackedBytes": 20997695
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11800.338,
+          "rssBytes": 486064128,
+          "managedHeapBytes": 223458248,
+          "managedAllocatedBytes": 5192330320,
+          "duckDbTrackedBytes": 0
+        }
+      ]
+    },
+    {
+      "name": "JSON to Snappy",
+      "before": {
+        "processId": 43094,
+        "cpuMs": 11801.824,
+        "rssBytes": 486064128,
+        "managedHeapBytes": 223482784,
+        "managedAllocatedBytes": 5192354808,
+        "duckDbTrackedBytes": 0
+      },
+      "after": {
+        "processId": 43094,
+        "cpuMs": 11892.749,
+        "rssBytes": 489046016,
+        "managedHeapBytes": 236582760,
+        "managedAllocatedBytes": 5205415168,
+        "duckDbTrackedBytes": 0
+      },
+      "peak": {
+        "rssBytes": 489046016,
+        "managedHeapBytes": 236582760,
+        "duckDbTrackedBytes": 41844736
+      },
+      "samples": [
+        {
+          "processId": 43094,
+          "cpuMs": 11802.248,
+          "rssBytes": 486096896,
+          "managedHeapBytes": 223827480,
+          "managedAllocatedBytes": 5192699432,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11809.515,
+          "rssBytes": 488046592,
+          "managedHeapBytes": 236352560,
+          "managedAllocatedBytes": 5205187984,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11820.66,
+          "rssBytes": 488095744,
+          "managedHeapBytes": 236393680,
+          "managedAllocatedBytes": 5205228984,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11832.886,
+          "rssBytes": 488128512,
+          "managedHeapBytes": 236434728,
+          "managedAllocatedBytes": 5205269936,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11844.187,
+          "rssBytes": 488177664,
+          "managedHeapBytes": 236475848,
+          "managedAllocatedBytes": 5205310936,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11852.861,
+          "rssBytes": 488538112,
+          "managedHeapBytes": 236508744,
+          "managedAllocatedBytes": 5205343736,
+          "duckDbTrackedBytes": 38961152
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11869.62,
+          "rssBytes": 488783872,
+          "managedHeapBytes": 236525192,
+          "managedAllocatedBytes": 5205360136,
+          "duckDbTrackedBytes": 41844736
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11883.172,
+          "rssBytes": 488800256,
+          "managedHeapBytes": 236541640,
+          "managedAllocatedBytes": 5205376536,
+          "duckDbTrackedBytes": 17653760
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11888.923,
+          "rssBytes": 489013248,
+          "managedHeapBytes": 236549864,
+          "managedAllocatedBytes": 5205382368,
+          "duckDbTrackedBytes": 0
+        }
+      ]
+    },
+    {
+      "name": "server aggregate",
+      "before": {
+        "processId": 43094,
+        "cpuMs": 11893.094,
+        "rssBytes": 489046016,
+        "managedHeapBytes": 236599208,
+        "managedAllocatedBytes": 5205431568,
+        "duckDbTrackedBytes": 0
+      },
+      "after": {
+        "processId": 43094,
+        "cpuMs": 11908.8,
+        "rssBytes": 498139136,
+        "managedHeapBytes": 251390008,
+        "managedAllocatedBytes": 5220185576,
+        "duckDbTrackedBytes": 0
+      },
+      "peak": {
+        "rssBytes": 498139136,
+        "managedHeapBytes": 251390008,
+        "duckDbTrackedBytes": 0
+      },
+      "samples": [
+        {
+          "processId": 43094,
+          "cpuMs": 11893.476,
+          "rssBytes": 489062400,
+          "managedHeapBytes": 236943904,
+          "managedAllocatedBytes": 5205776192,
+          "duckDbTrackedBytes": 0
+        },
+        {
+          "processId": 43094,
+          "cpuMs": 11900.648,
+          "rssBytes": 495599616,
+          "managedHeapBytes": 249559096,
+          "managedAllocatedBytes": 5218354808,
+          "duckDbTrackedBytes": 0
+        }
+      ]
+    }
+  ]
+}

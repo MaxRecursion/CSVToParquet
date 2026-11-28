@@ -1,0 +1,185 @@
+<article class="dashboard" data-testid="finance-dashboard">
+    <div class="engine-label"><span></span>@Label</div>
+    <div class="kpi-grid">
+        <div class="surface kpi"><span>Actual revenue</span><strong>@ShortMoney(Data.Totals.Actual)</strong><small>@Data.Totals.Count.ToString("N0") transactions</small></div>
+        <div class="surface kpi"><span>Budget</span><strong>@ShortMoney(Data.Totals.Budget)</strong><small>Reporting currency USD</small></div>
+        <div class="surface kpi"><span>Forecast</span><strong>@ShortMoney(Data.Totals.Forecast)</strong><small>Projected revenue</small></div>
+        <div class="surface kpi"><span>Budget variance</span><strong class="@VarianceClass(Data.Totals.Actual - Data.Totals.Budget)">@ShortMoney(Data.Totals.Actual - Data.Totals.Budget)</strong><small>@VariancePercent(Data.Totals.Actual, Data.Totals.Budget) against budget</small></div>
+    </div>
+    <div class="chart-grid">
+        <section class="surface chart">
+            <div class="card-heading"><h3>Revenue by region</h3><span>Actual · USD</span></div>
+            @if (Data.Regions.Length == 0)
+            {
+                <p class="no-data">No matching transactions</p>
+            }
+            else
+            {
+                var max = Ceiling(Data.Regions.Select(group => group.Actual));
+                <ul class="chart-list">
+                    @foreach (var group in Data.Regions)
+                    {
+                        <li><span>@group.Key</span><div class="bar-track" title="@Money(group.Actual)"><div class="bar-fill actual" style="width:@Width(group.Actual, max)"></div></div><strong>@ShortMoney(group.Actual)</strong></li>
+                    }
+                </ul>
+            }
+        </section>
+        <section class="surface chart">
+            <div class="card-heading"><h3>Actual versus budget</h3><span>USD</span></div>
+            <div class="legend"><span><i class="actual"></i>Actual</span><span><i class="budget"></i>Budget</span></div>
+            @if (Data.Regions.Length == 0)
+            {
+                <p class="no-data">No matching transactions</p>
+            }
+            else
+            {
+                var max = Ceiling(Data.Regions.SelectMany(group => new[] { group.Actual, group.Budget }));
+                <ul class="chart-list">
+                    @foreach (var group in Data.Regions)
+                    {
+                        <li>
+                            <span>@group.Key</span>
+                            <div class="bar-pair">
+                                <div class="bar-track" title="Actual @Money(group.Actual)"><div class="bar-fill actual" style="width:@Width(group.Actual, max)"></div></div>
+                                <div class="bar-track" title="Budget @Money(group.Budget)"><div class="bar-fill budget" style="width:@Width(group.Budget, max)"></div></div>
+                            </div>
+                            <strong class="@VarianceClass(group.Actual - group.Budget)">@VariancePercent(group.Actual, group.Budget)</strong>
+                        </li>
+                    }
+                </ul>
+            }
+        </section>
+        <section class="surface chart trend">
+            <div class="card-heading"><h3>Monthly financial trends</h3><span>USD</span></div>
+            <div class="legend"><span><i class="actual"></i>Actual</span><span><i class="budget"></i>Budget</span><span><i class="forecast"></i>Forecast</span></div>
+            <FinanceTrend Periods="Data.Periods" />
+        </section>
+        <section class="surface chart">
+            <div class="card-heading"><h3>Cost-center breakdown</h3><span>Top 8 by actual</span></div>
+            @if (Data.Centers.Length == 0)
+            {
+                <p class="no-data">No matching transactions</p>
+            }
+            else
+            {
+                var centers = Data.Centers.OrderByDescending(group => group.Actual).ThenBy(group => group.Key, StringComparer.Ordinal).Take(8).ToArray();
+                var max = Ceiling(centers.Select(group => group.Actual));
+                <ul class="chart-list compact">
+                    @foreach (var group in centers)
+                    {
+                        <li><span>@group.Key</span><div class="bar-track" title="@Money(group.Actual)"><div class="bar-fill actual" style="width:@Width(group.Actual, max)"></div></div><strong>@ShortMoney(group.Actual)</strong></li>
+                    }
+                </ul>
+            }
+        </section>
+        <section class="surface chart">
+            <div class="card-heading"><h3>Variance by region</h3><span>Actual less budget</span></div>
+            @if (Data.Regions.Length == 0)
+            {
+                <p class="no-data">No matching transactions</p>
+            }
+            else
+            {
+                var max = Ceiling(Data.Regions.Select(group => group.Actual - group.Budget));
+                <ul class="chart-list variance-list">
+                    @foreach (var group in Data.Regions)
+                    {
+                        var variance = group.Actual - group.Budget;
+                        <li>
+                            <span>@group.Key</span>
+                            <div class="variance-track" title="@Money(variance)">
+                                <div class="variance-half left"><div class="bar-fill negative" style="width:@Width(Math.Min(0, variance), max)"></div></div>
+                                <div class="variance-half"><div class="bar-fill actual" style="width:@Width(Math.Max(0, variance), max)"></div></div>
+                            </div>
+                            <strong class="@VarianceClass(variance)">@ShortMoney(variance)</strong>
+                        </li>
+                    }
+                </ul>
+            }
+        </section>
+    </div>
+
+    <section class="surface data-card">
+        <div class="card-heading"><h3>Grouped totals</h3><span>@Data.Groups.Length.ToString("N0") groups</span></div>
+        <div class="table-scroll">
+            <table aria-label="Grouped financial totals">
+                <thead><tr><th>Group</th><th>Subgroup</th><th class="numeric">Count</th><th class="numeric">Actual</th><th class="numeric">Budget</th><th class="numeric">Forecast</th><th class="numeric">Variance</th></tr></thead>
+                <tbody>
+                    @foreach (var group in Data.Groups.Skip(_groupPage * GroupPageSize).Take(GroupPageSize))
+                    {
+                        <tr><th scope="row">@group.Key</th><td>@(group.Secondary ?? "—")</td><td class="numeric">@group.Count.ToString("N0")</td><td class="numeric">@Money(group.Actual)</td><td class="numeric">@Money(group.Budget)</td><td class="numeric">@Money(group.Forecast)</td><td class="numeric @VarianceClass(group.Actual - group.Budget)">@Money(group.Actual - group.Budget)</td></tr>
+                    }
+                    @if (Data.Groups.Length == 0)
+                    {
+                        <tr><td colspan="7" class="no-data">No matching groups</td></tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+        @if (GroupPageCount > 1)
+        {
+            <div class="pagination small">
+                <button type="button" class="button quiet" @onclick="() => _groupPage--" disabled="@(_groupPage == 0)">Previous groups</button>
+                <span>@(_groupPage + 1) of @GroupPageCount</span>
+                <button type="button" class="button quiet" @onclick="() => _groupPage++" disabled="@(_groupPage + 1 >= GroupPageCount)">Next groups</button>
+            </div>
+        }
+    </section>
+    <section class="surface data-card">
+        <div class="card-heading"><h3>Transactions</h3><span>@Data.Rows.Length.ToString("N0") rows on this page</span></div>
+        <div class="table-scroll">
+            <table aria-label="Financial transactions" data-testid="transactions">
+                <thead><tr><th scope="col">ID</th><th scope="col">Period</th><th scope="col">Region</th><th scope="col">Division</th><th scope="col">Cost center</th><th scope="col">Currency</th><th scope="col" class="numeric">Actual</th><th scope="col" class="numeric">Budget</th><th scope="col" class="numeric">Variance</th></tr></thead>
+                <tbody>
+                    @foreach (var row in Data.Rows)
+                    {
+                        <tr><th scope="row">@row.Id</th><td>@row.Period</td><td>@row.Region</td><td>@row.Division</td><td>@row.Center</td><td>@row.Currency</td><td class="numeric">@Money(row.Actual)</td><td class="numeric">@Money(row.Budget)</td><td class="numeric @VarianceClass(row.Actual - row.Budget)">@Money(row.Actual - row.Budget)</td></tr>
+                    }
+                    @if (Data.Rows.Length == 0)
+                    {
+                        <tr><td colspan="9" class="no-data">No matching transactions</td></tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    </section>
+</article>
+
+@code {
+    private const int GroupPageSize = 12;
+    private int _groupPage;
+    private FinanceGroup[]? _oldGroups;
+    private int GroupPageCount => (Data.Groups.Length + GroupPageSize - 1) / GroupPageSize;
+
+    [Parameter, EditorRequired] public FinanceSnapshot Data { get; set; } = default!;
+    [Parameter, EditorRequired] public string Label { get; set; } = "";
+
+    protected override void OnParametersSet()
+    {
+        if (_oldGroups != Data.Groups)
+        {
+            _oldGroups = Data.Groups;
+            _groupPage = 0;
+        }
+    }
+
+    internal static string ShortMoney(decimal value)
+    {
+        var absolute = Math.Abs(value);
+        var sign = value < 0 ? "−" : "";
+        return absolute switch
+        {
+            >= 1_000_000_000m => FormattableString.Invariant($"{sign}${absolute / 1_000_000_000m:0.00}B"),
+            >= 1_000_000m => FormattableString.Invariant($"{sign}${absolute / 1_000_000m:0.00}M"),
+            >= 1_000m => FormattableString.Invariant($"{sign}${absolute / 1_000m:0.0}K"),
+            _ => FormattableString.Invariant($"{sign}${absolute:N2}")
+        };
+    }
+
+    private static string Money(decimal value) => value.ToString("C2", CultureInfo.GetCultureInfo("en-US"));
+    private static string VarianceClass(decimal value) => value < 0 ? "loss" : "gain";
+    private static string VariancePercent(decimal actual, decimal budget) =>
+        budget == 0 ? "—" : ((actual - budget) / Math.Abs(budget)).ToString("+0.0%;-0.0%;0.0%", CultureInfo.InvariantCulture);
+    private static decimal Ceiling(IEnumerable<decimal> amounts) => Math.Max(1, amounts.Select(Math.Abs).DefaultIfEmpty().Max());
+    private static string Width(decimal value, decimal max) => FormattableString.Invariant($"{100 * Math.Abs(value) / max:0.##}%");
+}

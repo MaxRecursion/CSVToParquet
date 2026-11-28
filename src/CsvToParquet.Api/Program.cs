@@ -13,6 +13,8 @@ builder.Host.UseWindowsService(); // no-op unless started by the Service Control
 
 builder.Services.Configure<ConversionOptions>(builder.Configuration.GetSection(ConversionOptions.SectionName));
 builder.Services.AddSingleton<ParquetConverter>();
+builder.Services.AddSingleton<RustParquetConverter>();
+builder.Services.AddSingleton<FinancialParquetSource>();
 builder.Services.AddOpenApi();
 
 // Admission control for parallel requests: at most MaxConcurrentRequests are in flight, the next
@@ -46,6 +48,12 @@ builder.Services.AddRateLimiter(limiter =>
         context.RequestServices.GetRequiredService<IOptions<ConversionOptions>>().Value;
 });
 
+// Enable this explicitly when running the synthetic benchmark, including a local Release build.
+if (builder.Configuration.GetValue<bool>("Benchmark:Enabled"))
+{
+    builder.WebHost.UseStaticWebAssets();
+}
+
 var app = builder.Build();
 
 PrepareWorkDirectory(app.Services.GetRequiredService<IOptions<ConversionOptions>>().Value.WorkDirectory, app.Logger);
@@ -61,6 +69,34 @@ app.UseSwaggerUI(o => o.SwaggerEndpoint("/openapi/v1.json", "CSV to Parquet v1")
 app.MapGet("/", () => Results.Redirect("/swagger")).ExcludeFromDescription();
 
 app.MapConvertEndpoint();
+app.MapJsonConvertEndpoint();
+app.MapZstdConversionEndpoints();
+if (app.Configuration.GetValue<bool>("NativeComparison:Enabled")) app.MapNativeComparison();
+
+if (app.Configuration.GetValue<bool>("Benchmark:Enabled"))
+{
+    app.Use(async (http, next) =>
+    {
+        if (http.Request.Path.Equals("/benchmark", StringComparison.OrdinalIgnoreCase))
+        {
+            http.Response.Redirect($"{http.Request.PathBase}/benchmark/");
+            return;
+        }
+
+        if (http.Request.Path.StartsWithSegments("/benchmark"))
+        {
+            http.Response.Headers["Cross-Origin-Opener-Policy"] = "same-origin";
+            http.Response.Headers["Cross-Origin-Embedder-Policy"] = "require-corp";
+        }
+        await next(http);
+    });
+    // Asset endpoints negotiate the precompressed files. The file provider also covers
+    // unlisted dashboard assets in published or development static-web-asset layouts.
+    app.UseWhen(http => http.Request.Path.StartsWithSegments("/benchmark"), branch => branch.UseStaticFiles());
+    app.MapStaticAssets();
+    app.MapFallbackToFile("/benchmark/{*path:nonfile}", "benchmark/index.html");
+    app.MapBenchmarkEndpoints();
+}
 
 app.Run();
 

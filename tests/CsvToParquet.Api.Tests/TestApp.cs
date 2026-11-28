@@ -8,6 +8,7 @@ namespace CsvToParquet.Api.Tests;
 public sealed class TestApp : WebApplicationFactory<Program>
 {
     public long? MaxUploadBytes { get; init; }
+    public bool BenchmarkEnabled { get; init; }
 
     /// <summary>Extra <c>Conversion:*</c> settings, for example <c>["MaxConcurrentRequests"] = "1"</c>.</summary>
     public Dictionary<string, string> Settings { get; init; } = [];
@@ -21,6 +22,7 @@ public sealed class TestApp : WebApplicationFactory<Program>
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseSetting("Conversion:WorkDirectory", WorkDirectory);
+        if (BenchmarkEnabled) builder.UseSetting("Benchmark:Enabled", "true");
         if (MaxUploadBytes is long max)
         {
             builder.UseSetting("Conversion:MaxUploadBytes", max.ToString());
@@ -65,6 +67,28 @@ public sealed class TestApp : WebApplicationFactory<Program>
         if (Directory.Exists(WorkDirectory))
         {
             Directory.Delete(WorkDirectory, recursive: true);
+        }
+    }
+
+    public static async Task InspectParquetAsync(HttpResponseMessage response, Action<string> inspect)
+    {
+        if (!response.IsSuccessStatusCode)
+        {
+            Assert.Fail(await response.Content.ReadAsStringAsync());
+        }
+        Assert.Equal("application/vnd.apache.parquet", response.Content.Headers.ContentType?.MediaType);
+        var bytes = await response.Content.ReadAsByteArrayAsync();
+        Assert.Equal("PAR1"u8.ToArray(), bytes[..4]);
+        Assert.Equal("PAR1"u8.ToArray(), bytes[^4..]);
+        var path = Path.Combine(Path.GetTempPath(), $"response-test-{Guid.NewGuid():N}.parquet");
+        try
+        {
+            await File.WriteAllBytesAsync(path, bytes);
+            inspect(path);
+        }
+        finally
+        {
+            File.Delete(path);
         }
     }
 

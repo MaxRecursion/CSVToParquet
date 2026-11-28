@@ -1,0 +1,47 @@
+@if (Periods.Length == 0)
+{
+    <p class="no-data">No matching periods</p>
+}
+else
+{
+    <div class="trend-layout">
+        <div class="trend-scale" aria-hidden="true">
+            <span>@FinanceDashboard.ShortMoney(_high)</span>
+            <span>@FinanceDashboard.ShortMoney((_high + _low) / 2)</span>
+            <span>@FinanceDashboard.ShortMoney(_low)</span>
+        </div>
+        <div>
+            <svg class="trend-plot" viewBox="0 0 600 115" preserveAspectRatio="none" role="img" aria-label="Actual, budget and forecast revenue by financial period">
+                <path class="gridline" d="M0 5H600 M0 57.5H600 M0 110H600" />
+                <path class="trend-budget" d="@Path(group => group.Budget)" />
+                <path class="trend-forecast" d="@Path(group => group.Forecast)" />
+                <path class="trend-actual" d="@Path(group => group.Actual)" />
+            </svg>
+            <div class="trend-periods" aria-hidden="true">
+                <span>@Periods[0].Key</span>
+                @if (Periods.Length > 3) { <span>@Periods[Periods.Length / 2].Key</span> }
+                @if (Periods.Length > 1) { <span>@Periods[^1].Key</span> }
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    [Parameter, EditorRequired] public FinanceGroup[] Periods { get; set; } = [];
+    private decimal _low;
+    private decimal _high;
+
+    protected override void OnParametersSet()
+    {
+        var values = Periods.SelectMany(group => new[] { group.Actual, group.Budget, group.Forecast }).ToArray();
+        _low = Math.Min(0, values.DefaultIfEmpty().Min());
+        _high = Math.Max(_low + 1, values.DefaultIfEmpty().Max());
+    }
+
+    private string Path(Func<FinanceGroup, decimal> value)
+    {
+        var points = Periods.Select((group, index) => FormattableString.Invariant(
+            $"{(index == 0 ? "M" : "L")}{600.0 * index / Math.Max(1, Periods.Length - 1):0.##} {110 - 105 * (value(group) - _low) / (_high - _low):0.##}"));
+        return string.Join(" ", points) + (Periods.Length == 1 ? " h600" : "");
+    }
+}

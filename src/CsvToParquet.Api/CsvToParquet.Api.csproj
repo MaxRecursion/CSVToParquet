@@ -5,6 +5,26 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../CsvToParquet.Bench.Shared/CsvToParquet.Bench.Shared.csproj" />
+    <ProjectReference Include="../CsvToParquet.Bench.Client/CsvToParquet.Bench.Client.csproj"
+                      ReferenceOutputAssembly="false" Condition="'$(IncludeBenchmarkClient)' != 'false'" />
+  </ItemGroup>
+
+  <!-- Portable builds carry all bundled architectures. A RID publish carries only its own library. -->
+  <ItemGroup>
+    <Content Include="../../native/prebuilt/**/*" Exclude="../../native/prebuilt/*"
+             Condition="'$(RuntimeIdentifier)' == ''"
+             Link="runtimes/%(RecursiveDir)native/%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <Content Include="../../native/prebuilt/$(RuntimeIdentifier)/*"
+             Condition="'$(RuntimeIdentifier)' != ''"
+             Link="runtimes/$(RuntimeIdentifier)/native/%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <Content Include="../../native/THIRD-PARTY-NOTICES.zip" Link="finance-parquet-NOTICES.zip"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="DuckDB.NET.Data.Full" Version="1.5.5" />
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.12" />
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.12" />

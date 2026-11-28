@@ -1,0 +1,21 @@
+[package]
+name = "finance-parquet"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+arrow-array = "=60.2.0"
+arrow-csv = "=60.2.0"
+arrow-json = "=60.2.0"
+arrow-schema = "=60.2.0"
+base64 = "=0.23.1"
+csv = "1"
+memchr = "2"
+memmap2 = "0.9"
+parquet = { version = "=60.2.0", default-features = false, features = ["arrow", "zstd"] }
+serde = "1"
+serde_json = { version = "1", features = ["raw_value", "preserve_order"] }

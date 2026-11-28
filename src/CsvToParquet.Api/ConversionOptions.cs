@@ -54,6 +54,13 @@ public sealed class ConversionOptions
     /// <summary>Maximum upload size in bytes; null = no limit.</summary>
     public long? MaxUploadBytes { get; set; }
 
+    /// <summary>Maximum raw JSON upload size. A smaller general upload limit still applies.</summary>
+    public long MaxJsonUploadBytes { get; set; } = 256 * 1024 * 1024;
+
+    public long EffectiveMaxJsonUploadBytes => Math.Min(MaxJsonUploadBytes, MaxUploadBytes ?? long.MaxValue);
+
+    public static bool IsSupportedParquetCompression(string value) => Codecs.Contains(value, StringComparer.OrdinalIgnoreCase);
+
     /// <summary><see cref="MaxConcurrentConversions"/> with 0 resolved to one per CPU core.</summary>
     public int EffectiveMaxConcurrentConversions =>
         MaxConcurrentConversions > 0 ? MaxConcurrentConversions : Math.Clamp(Environment.ProcessorCount, 2, 8);
@@ -68,7 +75,7 @@ public sealed class ConversionOptions
     /// <remarks><see cref="DuckDbMemoryLimit"/> is checked by DuckDB instead, when the converter starts.</remarks>
     public void Validate()
     {
-        if (!Codecs.Contains(ParquetCompression, StringComparer.OrdinalIgnoreCase))
+        if (!IsSupportedParquetCompression(ParquetCompression))
         {
             throw new InvalidOperationException(
                 $"Conversion:ParquetCompression '{ParquetCompression}' must be one of: {string.Join(", ", Codecs)}.");
@@ -113,6 +120,11 @@ public sealed class ConversionOptions
         if (MaxQueuedRequests is int queued and < 0)
         {
             throw new InvalidOperationException($"Conversion:MaxQueuedRequests {queued} cannot be negative.");
+        }
+
+        if (MaxJsonUploadBytes <= 0)
+        {
+            throw new InvalidOperationException("Conversion:MaxJsonUploadBytes must be positive.");
         }
 
         if (ConversionQueueTimeoutSeconds is < 0 or > MaxConversionQueueTimeoutSeconds)
