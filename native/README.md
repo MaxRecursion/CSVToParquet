@@ -1,30 +1,48 @@
 # Bundled Parquet conversion library
 
-The API project ships the Release binaries under `prebuilt/` as application content. Ordinary .NET builds copy them to `runtimes/<rid>/native/`. A RID-specific publish selects the matching binary. Both the .NET build machine and the server use those files directly. The Rust crate, compiler and source-generation tools are needed only when maintaining the native code.
+`finance-parquet` is the Rust library behind the ZSTD routes. It converts a spooled CSV or JSON upload to ZSTD Parquet with lossless whole-file type inference, parsing, converting and encoding row groups in parallel on one process-wide thread pool. See the [README](../README.md#zstd-routes-native-converter) for the type rules and measurements.
+
+The API project ships the Release binaries under `prebuilt/` as content. Ordinary .NET builds copy every platform's binary to `runtimes/<rid>/native/`; a RID-specific publish copies only its own. Neither the build machine nor the server needs Rust.
 
 | .NET RID | File under `prebuilt/<rid>/` | SHA-256 |
 |---|---|---|
-| win-x64 | finance_parquet.dll | `e456b69011fa2c42120d8f25a1779c724f5f6d546690452806d6d15c8021bc76` |
-| win-arm64 | finance_parquet.dll | `270f426c36ef5441f53a944f7b3b60207fe0d844012f9772f1454a4d57f09011` |
-| osx-arm64 | libfinance_parquet.dylib | `3cb56f6cba95bad93adbf1e8a4caaad5d178479178a074d735f8913b255cfd09` |
-| linux-x64 (glibc) | libfinance_parquet.so | `68b5637f0142aee176db3efff7efe651dab68a3520365988496af55f7b89909a` |
+| win-x64 | finance_parquet.dll | `c8a2b9f092c1d9d450fda2055b8822f0667fe7be01dd03e0c991f4f9298cc7cf` |
+| win-arm64 | finance_parquet.dll | `852ef98f84d06ccecaa0213dc4d14766c849e30d4b39c902b0df1ab7d306cd2b` |
+| linux-x64 (glibc 2.28+) | libfinance_parquet.so | `fd2a62e555477ffb7e69cc4974b0271884ac0dff26830048bc1c6b599c97c186` |
 
-The Windows PE libraries each export `fp_convert` using the C ABI and depend on Windows system libraries and the Universal CRT. Arrow, the Parquet writer and ZSTD are linked into the converter. The host resolves the library using its process runtime identifier. `Conversion:NativeLibraryPath` can point to a custom build on another platform. An existing `NativeComparison:LibraryPath` override also works.
+To check a deployed copy on Windows, run `Get-FileHash .\runtimes\win-x64\native\finance_parquet.dll` in the site folder and compare it with the table.
 
-The published filenames and SHA-256 digests were verified for both Windows architectures. The .NET integration tests and published HTTP smoke tests ran on macOS arm64. The Windows/IIS and Linux runtimes were not exercised on this Mac. To validate an unpacked Windows x64 publish in PowerShell, run `Get-FileHash .\runtimes\win-x64\native\finance_parquet.dll` and compare it with the table. To test from source on Windows, run `dotnet test -c Release -p:IncludeBenchmarkClient=false`.
+## C ABI (version 2)
 
-## Maintaining the prebuilts
+| Export | Purpose |
+|---|---|
+| `int fp_abi_version(void)` | Returns 2. The host refuses to start against any other value, or a library without this export, and names the file. |
+| `int fp_configure(int threads)` | Sizes the shared worker pool before the first conversion (`Conversion:NativeThreads`; 0 = one per CPU). Returns the pool size. |
+| `int fp_convert_v2(input, output, format, options_json, is_cancelled, context, message, capacity)` | Converts a file. `format` 0 = JSON, 1 = CSV. `options_json` is `{"zstdLevel":3,"delimiter":",","schema":{"col":"TYPE"},"maxRowGroupRows":122880}` with every field optional. Returns 0 (ok; `message` holds a JSON summary with rows, row groups and column types), 1 (the data cannot be converted: HTTP 422), 2 (server failure), 3 (cancelled) or 4 (unusable options: HTTP 400). |
 
-The shipped artifacts use rustc 1.100.0, the locked dependencies in `finance-parquet/Cargo.lock`, and Apache Arrow/Parquet 60.2.0. Conversion code lives in `finance-parquet/src`. The two Windows builds used the LLVM-MinGW UCRT 20261117 toolchain and the Rust GNU LLVM targets. With Cargo and that toolchain's `bin` directory on PATH, run the following from the repository root on the maintainer machine.
+The library memory-maps the input, which the host keeps unchanged for the duration of the call. It calls `is_cancelled` only on the calling thread, roughly every 50 ms. Base64 is decoded by the host while the upload is received, so the library only reads CSV and JSON.
+
+## How the binaries were built
+
+All three were built from `finance-parquet/` at version 0.2.0 with the locked dependencies in `Cargo.lock` (Apache Arrow/Parquet 60.2.0), Rust 1.97.0, `CARGO_PROFILE_RELEASE_STRIP=symbols` and the crate's release profile (fat LTO, one codegen unit), on Ubuntu 24.04 x64:
 
 ```sh
-rustup target add x86_64-pc-windows-gnullvm aarch64-pc-windows-gnullvm
-for cpu in x86_64 aarch64; do
-  target="$cpu-pc-windows-gnullvm"
-  env "CARGO_TARGET_$(echo "$target" | tr '[:lower:]-' '[:upper:]_')_LINKER=$cpu-w64-mingw32-clang" \
-    "CC_${cpu}_pc_windows_gnullvm=$cpu-w64-mingw32-clang" "AR_${cpu}_pc_windows_gnullvm=llvm-ar" \
-    CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --locked --release --target "$target" --manifest-path native/finance-parquet/Cargo.toml
-done
+cd native/finance-parquet
+cargo test --release            # 22 unit tests
+# win-x64: MinGW-w64 GCC (apt install mingw-w64)
+CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc \
+  AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar cargo build --release --target x86_64-pc-windows-gnu
+# win-arm64 and linux-x64: Zig via cargo-zigbuild (pip install ziglang cargo-zigbuild)
+cargo zigbuild --release --target aarch64-pc-windows-gnullvm
+cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.28
 ```
 
-The outputs are `native/finance-parquet/target/<target>/release/finance_parquet.dll`. Inspect PE headers, exports and imports with `llvm-readobj --file-headers --coff-exports --coff-imports`. The macOS build used Cargo Release, `strip -x`, an `@rpath/libfinance_parquet.dylib` install name and an ad-hoc signature. The Linux build targeted `x86_64-unknown-linux-gnu` with Zig 0.13's C compiler targeting glibc 2.28. Update the matching files under `prebuilt/` and the digests above after a native source change. Third-party license texts and notices accompany the library in `THIRD-PARTY-NOTICES.zip`, which the API publishes as `finance-parquet-NOTICES.zip`.
+Copy `target/<target>/release/<file>` to the matching `prebuilt/<rid>/` folder and update the digests above.
+
+- **win-x64** exports exactly the three functions above and imports only Windows system DLLs (`kernel32`, `ntdll`, `msvcrt`, `userenv`, `ws2_32`, `bcryptprimitives`), so it needs nothing beyond the ASP.NET Core Hosting Bundle on the IIS server.
+- **win-arm64** is linked by Zig, which exports the library's internal symbols as well as the three functions. That is harmless; it imports the Universal CRT and Windows system DLLs.
+- **linux-x64** needs glibc 2.28 or later.
+- The Windows binaries were cross-compiled and inspected (PE type, exports, imports) but could not be executed in the build container. Run `dotnet test -c Release` once on the Windows server, or on a Windows machine, after changing them.
+- **macOS** is not bundled: linking for macOS needs Apple's SDK (CoreFoundation), which the build container lacks. On a Mac, run `cargo build --release` in `finance-parquet/` and either copy `target/release/libfinance_parquet.dylib` to `prebuilt/osx-arm64/` or set `Conversion:NativeLibraryPath` to it.
+
+Third-party license texts for every linked crate and the toolchain runtimes are in `THIRD-PARTY-NOTICES/` (see `TOOLCHAINS.txt` there) and ship with the API as `finance-parquet-NOTICES.zip`.

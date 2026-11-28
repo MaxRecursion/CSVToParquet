@@ -13,6 +13,9 @@ public sealed class TestApp : WebApplicationFactory<Program>
     /// <summary>Extra <c>Conversion:*</c> settings, for example <c>["MaxConcurrentRequests"] = "1"</c>.</summary>
     public Dictionary<string, string> Settings { get; init; } = [];
 
+    /// <summary>Settings outside the <c>Conversion</c> section, by full key, for example <c>["Cors:AllowedOrigins:0"]</c>.</summary>
+    public Dictionary<string, string> HostSettings { get; init; } = [];
+
     public string WorkDirectory { get; } = Path.Combine(Path.GetTempPath(), "csv2parquet-tests", Guid.NewGuid().ToString("N"));
 
     /// <summary>DuckDB's per-process spill folders, which exist for as long as the app does.</summary>
@@ -31,6 +34,11 @@ public sealed class TestApp : WebApplicationFactory<Program>
         foreach (var (key, value) in Settings)
         {
             builder.UseSetting($"Conversion:{key}", value);
+        }
+
+        foreach (var (key, value) in HostSettings)
+        {
+            builder.UseSetting(key, value);
         }
     }
 

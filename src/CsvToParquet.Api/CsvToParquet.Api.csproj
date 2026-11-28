@@ -2,12 +2,14 @@
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
+    <!-- Function pointers into the native converter. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="../CsvToParquet.Bench.Shared/CsvToParquet.Bench.Shared.csproj" />
     <ProjectReference Include="../CsvToParquet.Bench.Client/CsvToParquet.Bench.Client.csproj"
-                      ReferenceOutputAssembly="false" Condition="'$(IncludeBenchmarkClient)' != 'false'" />
+                      ReferenceOutputAssembly="false" Condition="'$(IncludeBenchmarkClient)' == 'true'" />
   </ItemGroup>
 
   <!-- Portable builds carry all bundled architectures. A RID publish carries only its own library. -->

@@ -9,7 +9,7 @@ internal static class Base64Csv
 
     public static async Task DecodeAsync(Stream input, Stream output, CancellationToken ct)
     {
-        var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        var buffer = ArrayPool<byte>.Shared.Rent(1024 * 1024);
         var carry = 0;
         var finished = false;
         try

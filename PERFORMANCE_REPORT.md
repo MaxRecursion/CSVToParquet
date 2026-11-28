@@ -1,5 +1,7 @@
 # Financial analytics performance report
 
+> The Rust upload numbers in item 8 below describe the previous converter (library 0.1). See the [README](README.md#performance) and [REVIEW.md](REVIEW.md) for version 0.2.
+
 The benchmark compares four ways to render the same financial dashboard. The representative dataset is **40,000 rows and 7,977,181 decoded JSON bytes** (7.98 MB or 7.61 MiB). All 40,000 rows matched across identity JSON, compressed JSON, and both direct and JSON-derived Parquet encodings.
 
 ## Architectures
@@ -150,7 +152,7 @@ The original CSV route and IIS configuration remain. The financial benchmark is 
 ```bash
 npm ci --prefix benchmarks
 npm run assets --prefix benchmarks
-dotnet publish src/CsvToParquet.Api -c Release -o publish
+dotnet publish src/CsvToParquet.Api -c Release -p:IncludeBenchmarkClient=true -o publish
 dotnet publish/CsvToParquet.Api.dll --contentRoot "$PWD/publish" \
   --urls http://127.0.0.1:5100 --Benchmark:Enabled=true
 ```

@@ -1,13 +1,16 @@
 # CSV to Parquet
 
-A small internal service that converts CSV files to Parquet. Large files (multi-GB) are the main use case.
+An internal ASP.NET Core 10 minimal API that converts CSV, Base64 CSV and JSON uploads to ZSTD Parquet, built for 100-500 MB payloads and hosted on IIS. The Parquet files are meant to be mounted in DuckDB-WASM inside a Blazor WebAssembly app and queried with SQL, so **values must come back exactly as they were sent**.
 
-- `POST /api/convert` accepts a raw CSV body (`Content-Type: text/csv`) and returns Parquet. Three additional core routes accept Base64 CSV, raw JSON, or a CSV upload and return ZSTD Parquet. [Routes and Windows build instructions](#rust-upload-converter)
-- The upload is streamed to a temp file on disk, and [DuckDB](https://duckdb.org) converts it with a single `COPY` statement. DuckDB parses in parallel, detects column types, uses zstd compression and spills to disk instead of running out of memory.
-- The Parquet is streamed back from disk with `Content-Length` and deleted when the response ends. Neither file is ever held in memory.
-- The conversion runs synchronously inside the request, on a thread of its own so that it never blocks the thread pool the other requests need. Requests are served in parallel: `MaxConcurrentRequests` caps how many are admitted and `MaxConcurrentConversions` caps how many convert at once; the rest queue.
-- One warm in-memory DuckDB instance is shared by every conversion, so no request pays for DuckDB's start-up and DuckDB's own scheduler spreads `DuckDbThreads` worker threads across whatever is running.
-- When a client disconnects, its conversion is interrupted and its slot goes to a request that is still waiting. DuckDB stops once the Parquet row group it is writing is done: typically tens of milliseconds, under a second at the default settings. A high `ParquetCompressionLevel` or a large `ParquetRowGroupSize` makes that longer.
+**Use the ZSTD routes** (`/api/convert/csv-to-zstd-parquet`, `/api/convert/base64-csv-to-zstd-parquet`, `/api/convert/json-to-zstd-parquet`). They are served by a bundled Rust library that:
+
+- **infers every column's type from the whole file and only types a column when every value converts without loss**: money stays exact as `DECIMAL`, `00501` and `+14155551234` stay text, a `12.5` in row 30,001 is not rounded, invalid or ambiguous dates are never guessed ([rules](#exact-types));
+- **parses, converts and ZSTD-encodes row groups in parallel** on one process-wide thread pool: a 500 MB CSV converts in about 1.9 s end to end on 4 cores, 6x faster than the previous Rust converter and 1.6x faster than DuckDB ([measurements](#performance));
+- keeps memory flat as payloads grow (the spooled upload is memory-mapped and processed in row-group-sized chunks) and reports bad input as a 422 naming the line, column and value.
+
+The original routes `POST /api/convert` (CSV) and `POST /api/convert/json-to-parquet` remain and use [DuckDB](https://duckdb.org): one `COPY` per request on a shared warm DuckDB instance, with a configurable codec. DuckDB types decimals and integers beyond 64 bits as `DOUBLE`, so prefer the ZSTD routes when exact numbers matter.
+
+Every route streams the upload to a temp file, converts it synchronously on a dedicated thread (never a thread-pool thread), and streams the Parquet back from disk with `Content-Length`, deleting both files when the response ends. Requests are served in parallel: `MaxConcurrentRequests` caps how many are admitted and `MaxConcurrentConversions` caps how many convert at once; the rest queue. A client that disconnects has its conversion cancelled.
 
 ## Run locally
 
@@ -49,9 +52,16 @@ Settings live in the `Conversion` section of `appsettings.json`. Override them a
 | ParquetCompression | "zstd" | `uncompressed`, `snappy`, `gzip`, `zstd`, `brotli`, `lz4` or `lz4_raw` |
 | ParquetCompressionLevel | null | zstd only, 1 (fastest) to 22; null = DuckDB's default of 3 |
 | ParquetRowGroupSize | null | Rows per row group; null = DuckDB's default of 122880 |
-| MaxUploadBytes | null | null = no limit |
+| DuckDbCsvSampleRows | -1 | Rows DuckDB reads to detect types on `/api/convert`; -1 = every row. DuckDB's own default (20480) lets a late `12.5` be silently rounded in a column typed BIGINT from the sample; every row costs 2-3x the conversion time |
+| MaxUploadBytes | null | Upload cap for every route; null = no limit |
+| MaxNativeUploadBytes | 2147483648 (2 GiB) | Body cap for the ZSTD routes, including Base64 expansion and multipart framing; a smaller `MaxUploadBytes` wins |
+| MaxJsonUploadBytes | 268435456 (256 MiB) | Body cap for the DuckDB JSON route; a smaller `MaxUploadBytes` wins |
+| NativeThreads | 0 | Worker threads of the native converter, **shared by every conversion**; 0 = one per CPU core |
+| NativeLibraryPath | null | A custom native converter build; null = the one bundled for this OS and architecture |
 
-An empty `WorkDirectory` means the default temp folder. At startup the service creates the folder, fails fast if it isn't on a local drive or isn't writable, and deletes leftovers older than 24 hours. A setting the service cannot use — an unknown codec, a memory limit DuckDB rejects, a negative limit — fails at startup with a message naming it, not on the first request.
+`Cors:AllowedOrigins` (an array, empty by default) lets a browser app on another origin, such as the Blazor client, call the conversion routes and read the `X-Parquet-Schema`, `X-Parquet-Rows` and `Server-Timing` headers.
+
+An empty `WorkDirectory` means the default temp folder. At startup the service creates the folder, fails fast if it isn't on a local drive or isn't writable, and deletes leftovers older than 24 hours. A setting the service cannot use — an unknown codec, a memory limit DuckDB rejects, a negative limit, a missing or stale native library — fails at startup with a message naming it, not on the first request.
 
 `MaxConcurrentRequests`, `MaxQueuedRequests`, `DuckDbThreads`, `DuckDbMemoryLimit`, `PreserveRowOrder` and the Parquet settings are read once at startup, so changing them needs a restart.
 
@@ -87,10 +97,10 @@ The last two rows are the point: converting no longer holds thread-pool threads,
 | Status | When |
 |---|---|
 | 200 | The Parquet file (`application/vnd.apache.parquet`, with `Content-Length`) |
-| 400 | Empty body, or a malformed or truncated request |
+| 400 | Empty body, a malformed or truncated request, or unusable options (`level`, `delimiter`, `X-Parquet-Schema`) |
 | 413 | Upload larger than `MaxUploadBytes` (under IIS, uploads over ~4 GB are rejected by IIS itself with 404.13) |
-| 415 | A `Content-Type` other than `text/csv` |
-| 422 | DuckDB can't read the CSV, for example invalid UTF-8, or a column whose type changes after the first ~20,000 rows DuckDB samples to detect types; `detail` holds DuckDB's message |
+| 415 | A `Content-Type` the route does not accept, a compressed body or a charset other than UTF-8 |
+| 422 | The upload cannot be converted: malformed CSV or JSON, invalid UTF-8, a row with the wrong number of fields, or a value that does not fit a declared type. `detail` names the line, column and value |
 | 500 | Server-side DuckDB failure (out of memory, I/O error) |
 | 503 | Over `MaxConcurrentRequests` + `MaxQueuedRequests`, or no conversion slot came free within `ConversionQueueTimeoutSeconds`. Carries `Retry-After` |
 | 507 | Free space on the WorkDirectory drive is less than 2 × `Content-Length` |
@@ -154,7 +164,10 @@ dotnet publish src/CsvToParquet.Api -c Release -r win-x64 --self-contained false
 - Install the ASP.NET Core 10 Hosting Bundle. Use an app pool with *No Managed Code* and 64-bit, because DuckDB ships no 32-bit Windows binary.
 - The included `web.config` uses in-process hosting (out-of-process adds a 2-minute request timeout) and sets `maxAllowedContentLength="4294967295"`. Compression is off because Parquet is already compressed.
 - **IIS caps uploads at ~4 GB** (`maxAllowedContentLength` is a 32-bit value); request filtering rejects larger uploads with 404.13 before the app sees them. For larger files use Windows Service mode.
-- IIS may run **several worker processes** for one app pool (web gardens, overlapped recycles). Each has its own DuckDB instance, so `DuckDbThreads` and `DuckDbMemoryLimit` apply per process, not per app pool.
+- IIS may run **several worker processes** for one app pool (web gardens, overlapped recycles). Each has its own DuckDB instance and native thread pool, so `DuckDbThreads`, `DuckDbMemoryLimit` and `NativeThreads` apply per process, not per app pool. Keep one worker process per app pool.
+- Set the app pool's **Start Mode to AlwaysRunning** and enable **Preload** on the site (Application Initialization), and raise or disable the **Idle Time-out**, so the first conversion after a quiet period does not pay for process start, DuckDB start-up and loading the native library.
+- The publish folder's `runtimes\win-x64\native\finance_parquet.dll` must be deployed with the app. At start-up the service checks the library's ABI version and refuses to start against a stale copy, naming the file.
+- Uploads of 100-500 MB are well inside the limits: `maxAllowedContentLength` is ~4 GB and `MaxNativeUploadBytes` 2 GiB. Errors are returned as `application/problem+json`; the ASP.NET Core Module passes them through IIS custom error pages.
 
 ### Windows Service: no size cap
 
@@ -200,7 +213,7 @@ Requires Node.js 20+ for the local worker and WASM assets, in addition to the .N
 ```bash
 npm ci --prefix benchmarks
 npm run assets --prefix benchmarks
-dotnet run --project src/CsvToParquet.Api -c Release --no-launch-profile --   --urls http://127.0.0.1:5100 --Benchmark:Enabled=true
+dotnet run --project src/CsvToParquet.Api -c Release --no-launch-profile -p:IncludeBenchmarkClient=true -- --urls http://127.0.0.1:5100 --Benchmark:Enabled=true
 ```
 
 Open `http://127.0.0.1:5100/benchmark/`. Pick an engine, filter or group transactions, or open side-by-side mode. **Run benchmark** measures fresh dataset loads and a follow-up filter action. Export the samples as JSON or CSV. The in-dashboard cold run resets DuckDB and dataset state. Use Playwright for a fresh browser context with an empty asset cache and full Blazor startup.
@@ -220,14 +233,14 @@ The browser registers a binary Parquet file with a dedicated Web Worker and quer
 | `GET /api/benchmark/data/aggregate` | `size`, `region`, `division`, `period`, `currency`, `sort`, `descending`, `page`, `pageSize`, `group`, `thenGroup` |
 | `GET /api/benchmark/diagnostics` | Process CPU and RSS, managed heap and allocation counters, currently tracked DuckDB bytes |
 
-The benchmark is off by default. The server checks the immediate peer or an authenticated `benchmark:read=true` claim before generating a dataset. Keep it bound to loopback for local use. A reverse proxy sharing the API host can appear as a loopback peer, so keep the demo disabled on public/IIS deployments. A production data endpoint must apply trusted identity, tenant, row and column authorization on the server before serializing any file. The existing IIS settings continue to apply. For an API-only publish without the browser assets, pass `-p:IncludeBenchmarkClient=false`.
+The benchmark is off by default. The server checks the immediate peer or an authenticated `benchmark:read=true` claim before generating a dataset. Keep it bound to loopback for local use. A reverse proxy sharing the API host can appear as a loopback peer, so keep the demo disabled on public/IIS deployments. A production data endpoint must apply trusted identity, tenant, row and column authorization on the server before serializing any file. The existing IIS settings continue to apply. The browser assets are only built and published with `-p:IncludeBenchmarkClient=true`.
 
 ### Reproduce the measurements
 
 Publish in Release to benchmark production-style asset compression. From the repository root, run the published app on an otherwise idle host.
 
 ```bash
-dotnet publish src/CsvToParquet.Api -c Release -o publish
+dotnet publish src/CsvToParquet.Api -c Release -p:IncludeBenchmarkClient=true -o publish
 dotnet publish/CsvToParquet.Api.dll --contentRoot "$PWD/publish" \
   --urls http://127.0.0.1:5100 --Benchmark:Enabled=true
 ```
@@ -246,49 +259,87 @@ python benchmarks/verify-parquet.py
 
 The Playwright runner supports fresh browser contexts and CDP network throttling. See the [performance report](PERFORMANCE_REPORT.md) for the exact settings, raw files, timing boundaries and conclusions.
 
-## Rust upload converter
-
-The core Minimal API calls a bundled native Rust library to convert uploads into ZSTD Parquet. All three endpoints are available at startup with the default configuration.
+## ZSTD routes (native converter)
 
 | POST route | Request body | Content-Type |
 |---|---|---|
-| `/api/convert/base64-csv-to-zstd-parquet` | Standard Base64 text encoding the complete UTF-8 CSV, including its header | `text/plain` or `application/octet-stream` |
-| `/api/convert/json-to-zstd-parquet` | Uncompressed UTF-8 JSON array of records, or one object per line | `application/json`, `application/x-ndjson` or `application/ndjson` |
-| `/api/convert/csv-to-zstd-parquet` | UTF-8 CSV with a header, either raw or uploaded as a single `.csv` file | `text/csv`, `application/octet-stream` or `multipart/form-data` with field `file` |
+| `/api/convert/csv-to-zstd-parquet` | UTF-8 CSV with a header row, raw or as one `.csv` file | `text/csv`, `application/octet-stream`, or `multipart/form-data` with field `file` |
+| `/api/convert/base64-csv-to-zstd-parquet` | Standard Base64 of a UTF-8 CSV, whitespace and line breaks allowed; decoded while it is received | `text/plain` or `application/octet-stream` |
+| `/api/convert/json-to-zstd-parquet` | UTF-8 JSON array of objects, or objects separated by whitespace (NDJSON) | `application/json`, `application/x-ndjson` or `application/ndjson` |
 
-A successful response is a downloadable `converted.parquet` with media type `application/vnd.apache.parquet`. The default ZSTD level is 3. Set `?level=1` through `?level=22` to change it. The existing DuckDB endpoints `POST /api/convert` and `POST /api/convert/json-to-parquet` are also available.
+Query options: `level` (ZSTD 1-22, default 3) and, for CSV, `delimiter` (one character such as `;` or `|`, or `tab`; default `,`). The response is `converted.parquet` (`application/vnd.apache.parquet`) with these headers:
 
-### Build and run on Windows with .NET 10
-
-From the repository root in PowerShell or a VS Code terminal, publish the API and start it. The .NET 10 SDK restores the NuGet packages and copies the matching prebuilt library. Rust, Python, Node, and WASM tools are unnecessary for this build and for serving the conversion endpoints.
-
-```powershell
-dotnet publish src/CsvToParquet.Api -c Release -r win-x64 --self-contained false -p:IncludeBenchmarkClient=false -o publish
-Set-Location publish
-dotnet CsvToParquet.Api.dll --urls http://127.0.0.1:5100
-```
-
-For a Windows ARM64 process use `-r win-arm64`. Deploy the **entire publish directory**, including `runtimes\win-x64\native\finance_parquet.dll` (or the ARM64 counterpart) and the DuckDB files. The process needs the ASP.NET Core 10 runtime. IIS uses the ASP.NET Core 10 Hosting Bundle as described under Deployment. A normal `dotnet build` or `dotnet run` also copies the native libraries. [Native build provenance and supported platforms](native/README.md)
-
-### Send a file from PowerShell
-
-These examples assume `ledger.csv` and `ledger.json` are in the current directory. Each command writes the binary response directly to disk.
+- `X-Parquet-Rows`: the row count;
+- `X-Parquet-Schema`: the written columns and DuckDB types as JSON, for example `{"id":"BIGINT","amount":"DECIMAL(18,2)"}`. Send the same value back as the request's `X-Parquet-Schema` to pin the types of later conversions;
+- `Server-Timing`: upload, queue and conversion time.
 
 ```powershell
 $api = 'http://127.0.0.1:5100/api/convert'
-
-# Encode a CSV once, then POST the resulting Base64 file as the raw body.
-$csvPath = (Resolve-Path 'ledger.csv').Path
-[IO.File]::WriteAllText((Join-Path $PWD 'ledger.b64'), [Convert]::ToBase64String([IO.File]::ReadAllBytes($csvPath)), [Text.Encoding]::ASCII)
-curl.exe --fail "$api/base64-csv-to-zstd-parquet" -H "Content-Type: text/plain" --data-binary "@ledger.b64" -o from-base64.parquet
-
-# Raw uncompressed JSON.
-curl.exe --fail "$api/json-to-zstd-parquet" -H "Content-Type: application/json" --data-binary "@ledger.json" -o from-json.parquet
-
-# Standard file upload. The same endpoint also accepts raw CSV with Content-Type: text/csv.
-curl.exe --fail "$api/csv-to-zstd-parquet" -F "file=@ledger.csv;type=text/csv" -o from-csv.parquet
+curl.exe --fail-with-body -T ledger.csv -X POST -H "Content-Type: text/csv" "$api/csv-to-zstd-parquet" -o ledger.parquet
+curl.exe --fail-with-body -F "file=@ledger.csv;type=text/csv" "$api/csv-to-zstd-parquet" -o ledger.parquet
+curl.exe --fail-with-body -T ledger.json -X POST -H "Content-Type: application/json" "$api/json-to-zstd-parquet" -o ledger.parquet
+curl.exe --fail-with-body -T ledger.b64 -X POST -H "Content-Type: text/plain" "$api/base64-csv-to-zstd-parquet" -o ledger.parquet
 ```
 
-Rust infers the schema unless you supply the optional `X-Parquet-Schema` header. For financial data, a value such as `{"id":"INTEGER","amount":"DECIMAL(18,2)","dt":"DATE"}` preserves the declared decimal precision, date type, and column order. The converter supports nullable scalar schemas and inferred nested JSON. Use an explicit scalar schema for an empty JSON array. Base64 may contain spaces, tabs and line breaks. The shared upload limit is the smaller of `Conversion:MaxJsonUploadBytes` (256 MiB by default) and any configured `Conversion:MaxUploadBytes`. It applies to the entire HTTP body, including Base64 expansion or multipart framing.
+`-T` streams the file; `--data-binary @file` would load it into memory first. Use the C# `HttpClient` pattern under [Clients](#clients) for large files.
 
-For the optional performance comparison, start the host with `--NativeComparison:Enabled=true --Benchmark:Enabled=true` to expose the existing Rust/DuckDB comparison routes and synthetic data. The three core routes use the same Rust converter. [Comparison chart, measurements and benchmark instructions](benchmarks/rust-comparison/README.md)
+### Exact types
+
+Every column's type is decided from **every value in the file**, not a sample, and a column only gets a typed representation when every one of its values converts and reads back without loss. Otherwise it stays `VARCHAR` with the exact text.
+
+| Values | Parquet / DuckDB type |
+|---|---|
+| `true` / `false` (any case) | BOOLEAN |
+| Integers without leading zeros or `+`, within 64 bits | BIGINT |
+| Plain decimals such as `1200.05`, or integers beyond 64 bits | DECIMAL(18,s) when 18 digits suffice, else DECIMAL(38,s); `s` is the most decimal places seen, so every value is exact |
+| Scientific notation (`1e5`) mixed only with values a double holds exactly | DOUBLE |
+| ISO dates `YYYY-MM-DD` that exist on the calendar | DATE |
+| ISO timestamps `YYYY-MM-DD[T ]HH:MM[:SS[.f]]` (and dates mixed in) | TIMESTAMP, or TIMESTAMP_NS when any value has more than 6 fractional digits |
+| ISO timestamps with `Z` or an offset | TIMESTAMPTZ, stored as the UTC instant |
+| `HH:MM:SS[.ffffff]` | TIME |
+| Anything else, including `00501`, `+44 20`, ` 42`, `0x1F`, `NaN`, `01/02/2025`, `2025-02-30`, numbers with more than 38 digits, and columns mixing kinds | VARCHAR |
+
+- **JSON**: numbers follow the same rules (their original text is kept, so `123456789123456789.123456` is exact); JSON strings are never turned into numbers or booleans, only into dates and timestamps; objects become `STRUCT` and arrays `LIST` columns; a field that mixes kinds (a number here, a string or object there) becomes `VARCHAR` holding each value's exact JSON text. CSV, JSON and NDJSON carrying the same data produce identical Parquet types and values.
+- **NULLs**: an unquoted empty CSV field is NULL; a quoted empty field (`""`) is an empty string in a VARCHAR column. JSON `null` and missing keys are NULL.
+- **Rejected rather than guessed** (422 with line, column and value): malformed quoting, a row with the wrong number of fields, invalid UTF-8, duplicate keys in one JSON object, and column names that differ only in case (DuckDB treats column names case-insensitively).
+- **Row order** is preserved. Row groups hold at most 122,880 rows, like DuckDB's.
+
+Send `X-Parquet-Schema` to choose the columns, their order and their types instead, using DuckDB names (`VARCHAR`, `BOOLEAN`, `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p,s)`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMP_NS`, `TIMESTAMPTZ`). The output then holds exactly those columns, which must exist in the CSV header or JSON objects. **Values are never rounded or truncated**: `1.235` for `DECIMAL(10,2)`, or nanoseconds for `TIMESTAMP`, is a 422 naming the value; widen the type instead. An empty JSON array needs a schema.
+
+### Using the Parquet in Blazor WebAssembly with DuckDB-WASM
+
+Register the downloaded bytes with DuckDB-WASM (`db.registerFileBuffer('data.parquet', bytes)`) and query `read_parquet('data.parquet')`. The files use Parquet 2 data pages and encodings, with column statistics for filter push-down. Checked with DuckDB-WASM 1.32.0 (DuckDB 1.4.3, the version the benchmark client bundles) in headless Chromium: every type in the table above, nested STRUCT/LIST columns and a 100 MB conversion read back with exact values.
+
+- `DECIMAL` columns arrive in JavaScript as Arrow decimals. Aggregate them in SQL (`sum(amount)` stays exact) and convert for display in the query: `amount::VARCHAR` for exact text, or `amount::DOUBLE` for charting.
+- `TIMESTAMPTZ` values are UTC instants. DuckDB-WASM without the ICU extension renders them in UTC (`2025-01-31 04:30:00+00`); with ICU loaded it uses the session `TimeZone`.
+- `X-Parquet-Schema` tells the client the column types before it opens the file. Calling the service from the browser on another origin needs `Cors:AllowedOrigins`.
+- Nanosecond `TIMESTAMPTZ` and `TIME` values are kept as text, because older DuckDB builds read those Parquet types with only microsecond precision.
+
+### Performance
+
+Measured on the 4-core, 16 GB Linux container used for this work, with synthetic financial CSVs of 12 columns (ids, dates, microsecond timestamps, accounts, regions, currencies, 2- and 6-place amounts, free text with quoted commas, ZIP codes with leading zeros, booleans). Times are end to end over HTTP on loopback (upload, conversion, download), best of three, at ZSTD level 3.
+
+| Upload | New native route | Previous Rust route | DuckDB `/api/convert` (sample of 20,480 rows) | DuckDB `/api/convert` (every row, the new default) |
+|---|---:|---:|---:|---:|
+| 100 MB CSV (785k rows) | **0.56 s** | 2.52 s | 1.07 s | 2.30 s |
+| 250 MB CSV (1.95M rows) | **1.17 s** | 6.08 s | 1.88 s | 5.22 s |
+| 500 MB CSV (3.9M rows) | **1.91 s** | 12.02 s | 3.06 s | 9.17 s |
+| 500 MB CSV as Base64 (675 MB) | **2.90 s** | 13.47 s | — | — |
+| 210 MB JSON array of the 100 MB data | **0.95 s** | 3.87 s | 6.42 s (`json-to-parquet`) | — |
+
+- The native output is the smallest (126 MB for the 500 MB CSV, against 129 MB before and 133 MB from DuckDB) and the only one where every amount is an exact `DECIMAL`. All 3,899,745 rows of the 500 MB conversion were compared against the source CSV with DuckDB: every value, the row order and the amount total (to the cent) matched.
+- Four 100 MB conversions sent at once finished in 2.15 s, close to the throughput of one large file (500 MB in 1.9 s): the shared pool spreads the cores across requests instead of oversubscribing them.
+- A 500 MB conversion added about 20 MB of heap to the process (anonymous memory peaked at 233 MB against 212 MB idle). The memory-mapped upload shows up as reclaimable file cache, not heap.
+- Inside the library alone, the 500 MB CSV converts in 1.24 s (the previous library took 8.9 s), and the 210 MB JSON in 0.77 s (previously 3.7 s).
+
+### Build and deploy on Windows
+
+From the repository root, publish the API. The .NET 10 SDK restores the NuGet packages and copies the matching prebuilt native library; Rust is only needed to change the native code.
+
+```powershell
+dotnet publish src/CsvToParquet.Api -c Release -r win-x64 --self-contained false -o publish
+```
+
+Deploy the **entire publish folder** to the IIS site, including `runtimes\win-x64\native\finance_parquet.dll` and `duckdb.dll`; IIS needs the ASP.NET Core 10 Hosting Bundle (see [Deployment](#deployment)). For a Windows ARM64 server use `-r win-arm64`. To check a deployed library, compare `Get-FileHash .\runtimes\win-x64\native\finance_parquet.dll` with the table in [native/README.md](native/README.md), which also explains how the binaries are built.
+
+The opt-in Blazor benchmark client is no longer part of the default build or publish; add `-p:IncludeBenchmarkClient=true` to include it (see [Financial analytics benchmark](#financial-analytics-benchmark)). The opt-in comparison routes (`--NativeComparison:Enabled=true`) and their [report](benchmarks/rust-comparison/README.md) describe the previous Rust converter; the measurements above supersede them.

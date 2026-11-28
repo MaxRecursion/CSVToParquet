@@ -59,6 +59,10 @@ public sealed class ConversionOptionsTests
     [InlineData(nameof(ConversionOptions.ConversionQueueTimeoutSeconds), -1)]
     // 3,000,000 s in milliseconds overflows an int, which would make every conversion throw.
     [InlineData(nameof(ConversionOptions.ConversionQueueTimeoutSeconds), 3_000_000)]
+    [InlineData(nameof(ConversionOptions.MaxNativeUploadBytes), 0L)]
+    [InlineData(nameof(ConversionOptions.NativeThreads), -1)]
+    [InlineData(nameof(ConversionOptions.DuckDbCsvSampleRows), 0L)]
+    [InlineData(nameof(ConversionOptions.DuckDbCsvSampleRows), -2L)]
     public void UnusableSettingsFailFast(string setting, object value)
     {
         var options = new ConversionOptions();
@@ -67,6 +71,22 @@ public sealed class ConversionOptionsTests
         var ex = Assert.Throws<InvalidOperationException>(options.Validate);
 
         Assert.Contains(setting, ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NativeUploadLimit_CoversHalfGigabytePayloads_AndTheGeneralLimitWins()
+    {
+        var options = new ConversionOptions();
+        Assert.True(options.EffectiveMaxNativeUploadBytes >= 1L << 30, "Base64 of a 500 MB CSV is about 667 MB");
+        Assert.Equal(1000, new ConversionOptions { MaxUploadBytes = 1000 }.EffectiveMaxNativeUploadBytes);
+    }
+
+    [Fact]
+    public async Task MissingNativeLibrary_FailsStartupNamingThePath()
+    {
+        await using var app = new TestApp { Settings = { ["NativeLibraryPath"] = "/nonexistent/finance_parquet.so" } };
+        var ex = Assert.ThrowsAny<Exception>(() => app.CreateClient());
+        Assert.Contains("/nonexistent/finance_parquet.so", ex.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]

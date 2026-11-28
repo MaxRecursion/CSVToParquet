@@ -48,7 +48,8 @@ public static class ConvertEndpoint
             .ProducesProblem(StatusCodes.Status500InternalServerError)
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable)
             .ProducesProblem(StatusCodes.Status507InsufficientStorage)
-            .RequireRateLimiting(RateLimiterPolicy);
+            .RequireRateLimiting(RateLimiterPolicy)
+            .RequireCors(NativeConversionEndpoints.CorsPolicy);
         return app;
     }
 

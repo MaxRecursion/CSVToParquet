@@ -48,6 +48,18 @@ builder.Services.AddRateLimiter(limiter =>
         context.RequestServices.GetRequiredService<IOptions<ConversionOptions>>().Value;
 });
 
+// Lets a browser app on another origin (such as the Blazor WebAssembly client) call the conversion routes and read the
+// X-Parquet-* headers. Without Cors:AllowedOrigins the policy allows no origin, so no CORS headers are sent.
+var corsOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+builder.Services.AddCors(cors => cors.AddPolicy(NativeConversionEndpoints.CorsPolicy, policy =>
+{
+    if (corsOrigins.Length > 0)
+    {
+        policy.WithOrigins(corsOrigins).WithMethods("POST").AllowAnyHeader()
+            .WithExposedHeaders(NativeConversionEndpoints.ExposedHeaders);
+    }
+}));
+
 // Enable this explicitly when running the synthetic benchmark, including a local Release build.
 if (builder.Configuration.GetValue<bool>("Benchmark:Enabled"))
 {
@@ -61,6 +73,10 @@ PrepareWorkDirectory(app.Services.GetRequiredService<IOptions<ConversionOptions>
 // Opens the shared DuckDB instance now, so the first request does not pay for it and a bad setting fails at start-up.
 _ = app.Services.GetRequiredService<ParquetConverter>();
 
+// Loads the native converter now: a missing or stale library (wrong ABI version) fails the start-up, not a request.
+_ = app.Services.GetRequiredService<RustParquetConverter>();
+
+app.UseCors();
 app.UseRateLimiter();
 
 // Internal tool: the OpenAPI document and Swagger UI are served in every environment.

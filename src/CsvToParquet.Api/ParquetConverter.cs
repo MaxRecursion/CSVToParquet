@@ -96,8 +96,15 @@ public sealed class ParquetConverter : IDisposable
     }
 
     /// <summary>Converts <paramref name="csvPath"/> to <paramref name="parquetPath"/>, or returns null if no conversion slot came free in time.</summary>
+    /// <remarks>
+    /// By default (<see cref="ConversionOptions.DuckDbCsvSampleRows"/> = -1) DuckDB detects column types from every row rather than its default sample of 20,480
+    /// rows. With the sample, a column of integers whose first decimal appears later is typed BIGINT and that value is
+    /// silently rounded (12.5 becomes 13), and a late "007" loses its leading zeros. Reading the whole file to detect types
+    /// costs an extra pass, which correct output is worth. DuckDB 1.5 still types decimals and integers beyond 64 bits as
+    /// DOUBLE (it rejects HUGEINT and per-column DECIMAL candidates), so exact numbers need the native ZSTD routes.
+    /// </remarks>
     public Task<ConversionTimings?> ConvertAsync(string csvPath, string parquetPath, CancellationToken ct) =>
-        ExportAsync(_ => $"SELECT * FROM read_csv('{Escape(csvPath)}')", parquetPath, _copyOptions, ct);
+        ExportAsync(_ => $"SELECT * FROM read_csv('{Escape(csvPath)}', sample_size = {_options.DuckDbCsvSampleRows})", parquetPath, _copyOptions, ct);
 
     public Task<ConversionTimings?> ConvertJsonAsync(string jsonPath, string parquetPath, string compression,
         JsonReadOptions options, CancellationToken ct) =>

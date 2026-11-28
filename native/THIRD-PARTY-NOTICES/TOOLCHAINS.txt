@@ -1,0 +1,14 @@
+Toolchains used for the bundled finance-parquet 0.2.0 binaries
+================================================================
+
+win-x64    x86_64-pc-windows-gnu, Rust 1.97.0, MinGW-w64 GCC (Ubuntu 24.04 mingw-w64 11.0.1).
+           Statically links the MinGW-w64 runtime (llvm-mingw/COPYING.MinGW-w64-runtime.txt,
+           llvm-mingw/COPYING.winpthreads.txt) and libgcc under the GCC Runtime Library Exception
+           (rust/GCC-exception-3.1.txt, rust/GPL-3.0-or-later.txt). Imports only Windows system DLLs
+           (kernel32, ntdll, msvcrt, userenv, ws2_32, bcryptprimitives).
+win-arm64  aarch64-pc-windows-gnullvm, Rust 1.97.0, Zig 0.17.1 as the C compiler and linker, which bundles
+           the MinGW-w64 runtime and LLVM compiler-rt/libunwind (llvm-mingw/LICENSE.TXT and the MinGW-w64
+           files above).
+linux-x64  x86_64-unknown-linux-gnu targeting glibc 2.28, Rust 1.97.0, Zig 0.17.1 via cargo-zigbuild.
+
+The crate licenses under crates/ cover every crate linked into these binaries (cargo tree -e normal).

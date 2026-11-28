@@ -158,6 +158,14 @@ A review of Phase 9 raised nine findings. Each was checked against DuckDB 1.5.5 
 - [x] 10.9 Section 4 and section 7 now list T8–T14, which the Phase 9 edit of this file had missed.
 - [ ] 10.10 Open: the 507 disk check is per request, so requests arriving together all pass it against the same free space. This predates Phase 9 (uploads were never limited), but Phase 9 raised default conversion concurrency from 2 to one per core. A fix would reserve each admitted request's `2 x Content-Length` until it ends, releasing the CSV's share once it is preallocated. Left for a decision because it can turn today's successes into 507s.
 
+### Phase 11: Review of the Rust converter and multi-input routes
+See [REVIEW.md](REVIEW.md) for the findings and measurements.
+- [x] 11.1 Native library 0.2 (ABI 2): lossless whole-file type inference, strict CSV/JSON parsers, parallel chunked conversion and row-group encoding; 22 Rust tests; rebuilt win-x64, win-arm64 and linux-x64 binaries.
+- [x] 11.2 API: portable-RID library loading with an ABI check at start-up, ProblemDetails with line/column detail, `MaxNativeUploadBytes` (2 GiB), 507 check, streaming Base64 decode, `delimiter`, `X-Parquet-Rows`/`X-Parquet-Schema` headers, optional CORS.
+- [x] 11.3 `/api/convert` detects types from every row by default (`DuckDbCsvSampleRows`), removing silent rounding of late values.
+- [x] 11.4 Benchmark client opt-in, stale artifacts removed, `global.json` accepts any .NET 10 SDK.
+- [x] 11.5 Tests: `AccuracyTests`, native LargeFile tests, option, start-up and CORS tests; 130 .NET tests pass.
+
 ## 6. Large-file safeguards
 
 - [x] S1: Body size limit lifted per request via `IHttpMaxRequestBodySizeFeature`, before the body is read (Phase 4). Implemented by task 4.2.

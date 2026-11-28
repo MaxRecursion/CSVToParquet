@@ -71,7 +71,7 @@ public sealed class CoreZstdApiTests(TestApp app) : IClassFixture<TestApp>
             using var command = connection.CreateCommand();
             var escaped = path.Replace("'", "''");
             command.CommandText = $"SELECT created_by FROM parquet_file_metadata('{escaped}')";
-            Assert.StartsWith("parquet-rs", Assert.IsType<string>(command.ExecuteScalar()));
+            Assert.StartsWith("finance-parquet", Assert.IsType<string>(command.ExecuteScalar()));
             command.CommandText = $"SELECT tag, amount::VARCHAR FROM read_parquet('{escaped}') ORDER BY amount NULLS LAST";
             using var rows = command.ExecuteReader();
             Assert.True(rows.Read());

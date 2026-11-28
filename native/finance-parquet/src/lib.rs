@@ -1,193 +1,287 @@
-mod csv_input;
+//! Converts CSV and JSON uploads to ZSTD Parquet for the CsvToParquet ASP.NET Core service.
+//!
+//! Accuracy comes first: every column type is inferred from the whole file (not a sample) and only
+//! chosen when every value converts without loss; see [`scalar`]. Speed comes from splitting the
+//! input into row-group-sized chunks that are parsed, converted and ZSTD-encoded in parallel on a
+//! process-wide thread pool, then written in their original order.
+//!
+//! The C ABI is versioned through [`fp_abi_version`]. The host refuses to start against a library
+//! with a different version, so a stale native binary can never be loaded by mistake.
+
+mod columns;
+mod csv;
 mod json;
+mod pipeline;
+mod scalar;
 mod schema;
 
 use std::{
     ffi::{CStr, c_char, c_void},
     fmt::Display,
     fs::File,
-    io::BufWriter,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     ptr,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
-use arrow_array::RecordBatchReader;
 use memmap2::Mmap;
-use parquet::{
-    arrow::ArrowWriter,
-    basic::{Compression, ZstdLevel},
-    file::properties::WriterProperties,
-};
+use serde::Deserialize;
 
-const BATCH_SIZE: usize = 8192;
+/// Bumped whenever an exported signature or the options/summary format changes.
+pub const ABI_VERSION: i32 = 2;
+
 type CancelFn = extern "C" fn(*mut c_void) -> i32;
 
-#[derive(Clone, Copy)]
-pub(crate) struct Cancellation {
-    callback: Option<CancelFn>,
-    context: *mut c_void,
-}
-impl Cancellation {
-    fn requested(self) -> bool {
-        self.callback.is_some_and(|f| f(self.context) != 0)
-    }
-    fn check(self) -> Result<(), Error> {
-        if self.requested() {
-            Err(Error(3, "conversion cancelled".into()))
-        } else {
-            Ok(())
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// The upload cannot be converted (HTTP 422): malformed syntax, a value that does not fit a
+    /// declared type, inconsistent field counts and so on.
+    Invalid = 1,
+    /// A server-side failure (HTTP 500), such as an I/O error writing the output.
+    Internal = 2,
+    Cancelled = 3,
+    /// The request options are unusable (HTTP 400), for example an unknown schema type.
+    BadOptions = 4,
 }
 
 #[derive(Debug)]
-pub(crate) struct Error(i32, String);
+pub(crate) struct Error {
+    pub(crate) kind: Kind,
+    pub(crate) message: String,
+}
+
 impl Error {
-    fn invalid(message: impl Display) -> Self {
-        Self(1, message.to_string())
+    pub(crate) fn invalid(message: impl Display) -> Self {
+        Self { kind: Kind::Invalid, message: message.to_string() }
     }
-    fn internal(message: impl Display) -> Self {
-        Self(2, message.to_string())
+    pub(crate) fn internal(message: impl Display) -> Self {
+        Self { kind: Kind::Internal, message: message.to_string() }
+    }
+    pub(crate) fn options(message: impl Display) -> Self {
+        Self { kind: Kind::BadOptions, message: message.to_string() }
+    }
+    pub(crate) fn cancelled() -> Self {
+        Self { kind: Kind::Cancelled, message: "conversion cancelled".into() }
     }
 }
 
-fn write_batches(
-    reader: impl RecordBatchReader,
-    output: &Path,
-    level: ZstdLevel,
-    cancel: Cancellation,
-) -> Result<(), Error> {
-    cancel.check()?;
-    let file = File::create_new(output).map_err(Error::internal)?;
-    let props = WriterProperties::builder()
-        .set_writer_version(parquet::file::properties::WriterVersion::PARQUET_2_0)
-        .set_dictionary_page_size_limit(16 * 1024)
-        .set_compression(Compression::ZSTD(level))
-        .set_max_row_group_row_count(Some(122_880))
-        .build();
-    let mut writer = ArrowWriter::try_new(BufWriter::new(file), reader.schema(), Some(props))
-        .map_err(Error::internal)?;
-    for batch in reader {
-        cancel.check()?;
-        writer
-            .write(&batch.map_err(Error::invalid)?)
-            .map_err(Error::internal)?;
+impl From<parquet::errors::ParquetError> for Error {
+    fn from(e: parquet::errors::ParquetError) -> Self {
+        Error::internal(format!("Parquet writer: {e}"))
     }
-    cancel.check()?;
-    writer.close().map_err(Error::internal)?;
-    Ok(())
 }
 
-fn convert(
+impl From<arrow_schema::ArrowError> for Error {
+    fn from(e: arrow_schema::ArrowError) -> Self {
+        Error::internal(format!("Arrow: {e}"))
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::internal(format!("I/O: {e}"))
+    }
+}
+
+/// Cancellation as seen by the converter. Only the calling thread invokes the host callback; worker
+/// threads read the flag it sets, so they never call back into the host runtime.
+pub(crate) struct Cancel {
+    callback: Option<CancelFn>,
+    context: *mut c_void,
+    flag: AtomicBool,
+}
+
+impl Cancel {
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self { callback: None, context: ptr::null_mut(), flag: AtomicBool::new(false) }
+    }
+
+    /// Asks the host whether the request was cancelled. Call from the calling thread only.
+    pub(crate) fn poll(&self) -> bool {
+        if !self.flag.load(Ordering::Relaxed) && self.callback.is_some_and(|f| f(self.context) != 0) {
+            self.flag.store(true, Ordering::Relaxed);
+        }
+        self.flag.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if self.poll() { Err(Error::cancelled()) } else { Ok(()) }
+    }
+
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct Options {
+    /// ZSTD level 1-22; 3 when absent.
+    pub(crate) zstd_level: Option<i32>,
+    /// Optional ordered `{ "column": "TYPE" }` object. When present, the output holds exactly these
+    /// columns in this order and nothing is inferred.
+    pub(crate) schema: Option<serde_json::Map<String, serde_json::Value>>,
+    /// CSV field delimiter: a single ASCII character other than a quote or line break; `,` by default.
+    pub(crate) delimiter: Option<String>,
+    /// Upper bound for rows per row group; chunks are sized by bytes and this caps them further.
+    pub(crate) max_row_group_rows: Option<usize>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Summary {
+    pub(crate) rows: u64,
+    pub(crate) row_groups: usize,
+    pub(crate) columns: Vec<(String, String)>,
+}
+
+impl Summary {
+    fn to_json(&self) -> String {
+        let columns: Vec<_> = self
+            .columns
+            .iter()
+            .map(|(name, ty)| serde_json::json!({ "name": name, "type": ty }))
+            .collect();
+        serde_json::json!({ "rows": self.rows, "rowGroups": self.row_groups, "columns": columns }).to_string()
+    }
+}
+
+/// Input formats; values are part of the C ABI.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Format {
+    Json = 0,
+    Csv = 1,
+}
+
+pub(crate) fn convert_file(
     input: &Path,
     output: &Path,
-    format: i32,
-    schema: Option<&str>,
-    level: i32,
-    cancel: Cancellation,
-    batch_size: usize,
-) -> Result<(), Error> {
+    format: Format,
+    options: &Options,
+    cancel: &Cancel,
+) -> Result<Summary, Error> {
     cancel.check()?;
-    let schema = schema.map(schema::parse).transpose()?;
-    let level = ZstdLevel::try_new(level).map_err(Error::invalid)?;
-    let file = File::open(input).map_err(Error::internal)?;
-    if file.metadata().map_err(Error::internal)?.len() == 0 {
-        return Err(Error::invalid("empty input"));
+    let level = options.zstd_level.unwrap_or(3);
+    if !(1..=22).contains(&level) {
+        return Err(Error::options("ZSTD level must be between 1 and 22"));
     }
-    // The HTTP host owns the closed upload and holds its path unchanged until this call ends.
-    // Mapping avoids a second full-size byte buffer, including for base64 uploads.
-    let bytes = unsafe { Mmap::map(&file) }.map_err(Error::internal)?;
+    let schema = options.schema.as_ref().map(schema::parse).transpose()?;
+    let file = File::open(input)?;
+    if file.metadata()?.len() == 0 {
+        return Err(Error::invalid("the upload is empty"));
+    }
+    // The host owns the closed upload and keeps it unchanged until this call returns. Mapping it
+    // avoids holding a second copy of a multi-hundred-megabyte body on the heap.
+    let bytes = unsafe { Mmap::map(&file) }?;
+    let writer = pipeline::WriterConfig {
+        level,
+        max_row_group_rows: options.max_row_group_rows.unwrap_or(pipeline::DEFAULT_ROW_GROUP_ROWS).max(1),
+    };
     match format {
-        0 => write_batches(
-            json::reader(&bytes, schema, cancel, batch_size)?,
-            output,
-            level,
-            cancel,
-        ),
-        1 | 2 => write_batches(
-            csv_input::reader(&bytes, format == 2, schema, cancel, batch_size)?,
-            output,
-            level,
-            cancel,
-        ),
-        _ => Err(Error::invalid("unknown input format")),
+        Format::Csv => {
+            let delimiter = match options.delimiter.as_deref() {
+                None => b',',
+                Some(d) if d.len() == 1 && !matches!(d.as_bytes()[0], b'"' | b'\r' | b'\n') && d.is_ascii() => {
+                    d.as_bytes()[0]
+                }
+                Some(_) => return Err(Error::options("the delimiter must be one ASCII character other than a quote or line break")),
+            };
+            csv::convert(&bytes, delimiter, schema, output, &writer, cancel)
+        }
+        Format::Json => {
+            if options.delimiter.is_some() {
+                return Err(Error::options("a delimiter only applies to CSV"));
+            }
+            json::convert(&bytes, schema, output, &writer, cancel)
+        }
     }
 }
 
-/// Convert an immutable UTF-8 input file to a new ZSTD Parquet file.
+/// The ABI version of this library. The host checks it before any other call.
+#[unsafe(no_mangle)]
+pub extern "C" fn fp_abi_version() -> i32 {
+    ABI_VERSION
+}
+
+/// Sizes the process-wide worker pool shared by every conversion. Takes effect only before the first
+/// conversion; `threads <= 0` means one per logical CPU. Returns the pool's actual size.
+#[unsafe(no_mangle)]
+pub extern "C" fn fp_configure(threads: i32) -> i32 {
+    catch_unwind(|| pipeline::configure(threads.max(0) as usize) as i32).unwrap_or(-1)
+}
+
+/// Converts an immutable UTF-8 input file into a new ZSTD Parquet file.
+///
+/// Returns 0 on success, 1 for input that cannot be converted, 2 for a server-side failure,
+/// 3 when cancelled and 4 for unusable options. On success `message` receives a JSON summary
+/// (`{"rows":..,"rowGroups":..,"columns":[{"name":..,"type":..}]}`), otherwise the error text.
 ///
 /// # Safety
-/// Paths and optional schema must be valid, NUL-terminated UTF-8 strings for this call.
-/// The input file must not change while mapped. The caller owns both paths and must remove
-/// the output on failure. The optional cancellation callback and context must remain valid
-/// for synchronous invocation. A non-null error buffer must be writable for its capacity.
+/// `input`, `output` and `options` (which may be null) must be valid NUL-terminated UTF-8 strings for
+/// the duration of the call. The input file must not change while mapped. The caller owns both paths
+/// and removes the output on failure. `is_cancelled` and `context` must stay valid for the call and are
+/// only ever invoked on the calling thread. A non-null `message` must be writable for `capacity` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fp_convert(
+pub unsafe extern "C" fn fp_convert_v2(
     input: *const c_char,
     output: *const c_char,
     format: i32,
-    schema: *const c_char,
-    level: i32,
+    options: *const c_char,
     is_cancelled: Option<CancelFn>,
     context: *mut c_void,
-    error: *mut c_char,
+    message: *mut c_char,
     capacity: usize,
 ) -> i32 {
-    let cancel = Cancellation {
-        callback: is_cancelled,
-        context,
-    };
+    let cancel = Cancel { callback: is_cancelled, context, flag: AtomicBool::new(false) };
     let result = catch_unwind(AssertUnwindSafe(|| {
-        if input.is_null() || output.is_null() {
-            return Err(Error::invalid("missing file path"));
-        }
-        let input = unsafe { CStr::from_ptr(input) }
-            .to_str()
-            .map_err(Error::invalid)?;
-        let output = unsafe { CStr::from_ptr(output) }
-            .to_str()
-            .map_err(Error::invalid)?;
-        let schema = if schema.is_null() {
-            None
-        } else {
-            Some(
-                unsafe { CStr::from_ptr(schema) }
-                    .to_str()
-                    .map_err(Error::invalid)?,
-            )
+        let text = |p: *const c_char, what: &str| -> Result<&str, Error> {
+            if p.is_null() {
+                return Err(Error::options(format!("missing {what}")));
+            }
+            unsafe { CStr::from_ptr(p) }.to_str().map_err(|_| Error::options(format!("{what} is not UTF-8")))
         };
-        let result = convert(
-            Path::new(input),
-            Path::new(output),
-            format,
-            schema,
-            level,
-            cancel,
-            BATCH_SIZE,
-        );
+        let input = text(input, "input path")?;
+        let output = text(output, "output path")?;
+        let options: Options = if options.is_null() {
+            Options::default()
+        } else {
+            serde_json::from_str(text(options, "options")?).map_err(|e| Error::options(format!("options: {e}")))?
+        };
+        let format = match format {
+            0 => Format::Json,
+            1 => Format::Csv,
+            _ => return Err(Error::options("unknown input format")),
+        };
+        let summary = convert_file(Path::new(input), Path::new(output), format, &options, &cancel)?;
         cancel.check()?;
-        result
+        Ok(summary)
     }))
-    .unwrap_or_else(|_| Err(Error::internal("native conversion failed")));
-    let (code, message) = match result {
-        Ok(()) => (0, String::new()),
-        Err(Error(code, message)) => (code, message),
+    .unwrap_or_else(|panic| {
+        let detail = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown panic");
+        Err(Error::internal(format!("native conversion failed: {detail}")))
+    });
+    let (code, text) = match result {
+        Ok(summary) => (0, summary.to_json()),
+        Err(e) => (e.kind as i32, e.message),
     };
-    if !error.is_null() && capacity > 0 {
-        let size = message.floor_char_boundary((capacity - 1).min(message.len()));
+    if !message.is_null() && capacity > 0 {
+        let size = text.floor_char_boundary((capacity - 1).min(text.len()));
         unsafe {
-            ptr::copy_nonoverlapping(message.as_ptr(), error.cast(), size);
-            *error.add(size) = 0;
+            ptr::copy_nonoverlapping(text.as_ptr(), message.cast(), size);
+            *message.add(size) = 0;
         }
     }
     code
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
-    use arrow_array::{Array, Decimal128Array};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use std::{
         fs,
@@ -196,9 +290,11 @@ mod tests {
     };
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    struct Scratch(PathBuf);
+
+    pub(crate) struct Scratch(pub(crate) PathBuf);
+
     impl Scratch {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
                 "finance-parquet-{}-{}",
                 std::process::id(),
@@ -207,148 +303,55 @@ mod tests {
             fs::create_dir(&path).unwrap();
             Self(path)
         }
-        fn run(&self, data: &[u8], format: i32, schema: Option<&str>) -> Result<usize, Error> {
+
+        pub(crate) fn convert(&self, data: &[u8], format: Format, options: &str) -> Result<Summary, Error> {
             let input = self.0.join("input");
-            let output = self.0.join("output");
+            let output = self.0.join("output.parquet");
+            let _ = fs::remove_file(&output);
             fs::write(&input, data).unwrap();
-            convert(
-                &input,
-                &output,
-                format,
-                schema,
-                3,
-                Cancellation {
-                    callback: None,
-                    context: ptr::null_mut(),
-                },
-                2,
-            )?;
-            let builder =
-                ParquetRecordBatchReaderBuilder::try_new(File::open(output).unwrap()).unwrap();
-            Ok(builder.metadata().file_metadata().num_rows() as usize)
+            let options: Options = serde_json::from_str(options).unwrap();
+            convert_file(&input, &output, format, &options, &Cancel::none())
+        }
+
+        pub(crate) fn batches(&self) -> Vec<arrow_array::RecordBatch> {
+            let file = File::open(self.0.join("output.parquet")).unwrap();
+            ParquetRecordBatchReaderBuilder::try_new(file)
+                .unwrap()
+                .build()
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        }
+
+        pub(crate) fn table(&self) -> arrow_array::RecordBatch {
+            let batches = self.batches();
+            let schema = batches
+                .first()
+                .map(|b| b.schema())
+                .unwrap_or_else(|| {
+                    let file = File::open(self.0.join("output.parquet")).unwrap();
+                    ParquetRecordBatchReaderBuilder::try_new(file).unwrap().schema().clone()
+                });
+            arrow_array::RecordBatch::try_new(
+                schema.clone(),
+                (0..schema.fields().len())
+                    .map(|c| {
+                        let parts: Vec<&dyn arrow_array::Array> = batches.iter().map(|b| b.column(c).as_ref()).collect();
+                        if parts.is_empty() {
+                            arrow_array::new_empty_array(schema.field(c).data_type())
+                        } else {
+                            arrow_select::concat::concat(&parts).unwrap()
+                        }
+                    })
+                    .collect(),
+            )
+            .unwrap()
         }
     }
+
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
-    }
-
-    #[test]
-    fn exact_money_and_nulls() {
-        let temp = Scratch::new();
-        let count = temp
-            .run(
-                br#"[{"v":123456789123456789.123456},{"v":null}]"#,
-                0,
-                Some(r#"{"v":"DECIMAL(38,6)"}"#),
-            )
-            .unwrap();
-        assert_eq!(count, 2);
-        let mut reader =
-            ParquetRecordBatchReaderBuilder::try_new(File::open(temp.0.join("output")).unwrap())
-                .unwrap()
-                .build()
-                .unwrap();
-        let batch = reader.next().unwrap().unwrap();
-        let values = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Decimal128Array>()
-            .unwrap();
-        assert_eq!(values.value(0), 123456789123456789123456);
-        assert!(values.is_null(1));
-    }
-
-    #[test]
-    fn infers_csv_json_and_wrapped_base64() {
-        assert_eq!(
-            Scratch::new()
-                .run(b"id,name\n1,\"a,b\"\n", 1, None)
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            Scratch::new()
-                .run(b"aWQs\nbmFtZQoxLGFiYwo=", 2, None)
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            Scratch::new()
-                .run(
-                    b"{\"id\":1,\"nested\":{\"k\":2}}\n{\"id\":2,\"nested\":null}\n",
-                    0,
-                    None
-                )
-                .unwrap(),
-            2
-        );
-        assert_eq!(
-            Scratch::new()
-                .run(b"[]", 0, Some(r#"{"id":"INTEGER"}"#))
-                .unwrap(),
-            0
-        );
-    }
-
-    #[test]
-    fn rejects_malformed_data() {
-        for data in [b"[{},]".as_slice(), b"{}{}", b"[1]", b"[{}"] {
-            assert!(
-                Scratch::new()
-                    .run(data, 0, Some(r#"{"id":"INTEGER"}"#))
-                    .is_err()
-            );
-        }
-        assert!(Scratch::new().run(b"not%base64!", 2, None).is_err());
-    }
-
-    #[test]
-    fn cancels_while_writing_batches() {
-        extern "C" fn probe(context: *mut c_void) -> i32 {
-            let checks = unsafe { &*(context as *const AtomicUsize) };
-            i32::from(checks.fetch_add(1, Ordering::Relaxed) >= 8)
-        }
-
-        let temp = Scratch::new();
-        let input = temp.0.join("input");
-        let output = temp.0.join("output");
-        fs::write(&input, format!("id\n{}", "1\n".repeat(2048))).unwrap();
-        let checks = AtomicUsize::new(0);
-        let result = convert(
-            &input,
-            &output,
-            1,
-            Some(r#"{"id":"INTEGER"}"#),
-            3,
-            Cancellation {
-                callback: Some(probe),
-                context: (&checks as *const AtomicUsize).cast_mut().cast(),
-            },
-            2,
-        );
-        assert_eq!(result.unwrap_err().0, 3);
-        assert!(output.exists());
-    }
-
-    #[test]
-    fn cancelled_before_opening_input() {
-        extern "C" fn cancelled(_: *mut c_void) -> i32 {
-            1
-        }
-        let result = convert(
-            Path::new("absent"),
-            Path::new("unused"),
-            1,
-            None,
-            3,
-            Cancellation {
-                callback: Some(cancelled),
-                context: ptr::null_mut(),
-            },
-            32,
-        );
-        assert_eq!(result.unwrap_err().0, 3);
     }
 }

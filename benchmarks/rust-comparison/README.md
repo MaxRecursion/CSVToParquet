@@ -1,5 +1,7 @@
 # Rust vs DuckDB.NET for ZSTD Parquet uploads
 
+> **Superseded.** These measurements describe the previous, single-threaded Rust converter (library 0.1). Version 0.2 converts a 500 MB CSV in 1.9 s end to end; see the [README](../../README.md#performance) and [REVIEW.md](../../REVIEW.md).
+
 For the 40,000-row financial workload, the Rust endpoint returned ZSTD Parquet in **50.2 ms from JSON**, **18.9 ms from CSV**, and **23.7 ms from Base64 CSV** at P50. DuckDB.NET took 108.9, 29.9 and 31.7 ms respectively. Rust also produced a **22.0% smaller file**. These measurements cover the HTTP upload, conversion and complete download on loopback.
 
 ![Warm median and 95th-percentile upload-to-download latency for Rust and DuckDB.NET](response-time.png)
@@ -91,7 +93,7 @@ python benchmarks/rust-comparison/plot.py
 
 The Release solution built with zero warnings and all 66 .NET tests passed. All nine Rust unit tests and seven HTTP integration tests passed. The four Chromium tests also passed, including a round trip from a real Rust upload response through the dashboard's DuckDB WASM worker. Its full snapshot and filtered Europe snapshot matched the JSON/LINQ result on 40,000 rows.
 
-For the browser suite, install the local browser assets, run the host with the benchmark client included (omit `-p:IncludeBenchmarkClient=false`), and keep both opt-in settings enabled.
+For the browser suite, install the local browser assets, run the host with the benchmark client included (pass `-p:IncludeBenchmarkClient=true`), and keep both opt-in settings enabled.
 
 ```sh
 npm ci --prefix benchmarks

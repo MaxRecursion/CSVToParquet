@@ -47,6 +47,66 @@ public sealed class LargeFileTests
         }
     }
 
+    [Theory]
+    [InlineData("/api/convert/csv-to-zstd-parquet", "text/csv")]
+    [InlineData("/api/convert/base64-csv-to-zstd-parquet", "text/plain")]
+    public async Task NativeRoutes_100MbCsv_StreamThroughKestrel_WithExactValues(string route, string media)
+    {
+        await using var app = new TestApp();
+        using var client = StartKestrel(app);
+
+        var folder = Path.Combine(Path.GetTempPath(), $"csv2parquet-native-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var csvPath = Path.Combine(folder, "large.csv");
+            var uploadPath = csvPath;
+            var parquetPath = Path.Combine(folder, "large.parquet");
+            var rows = await WriteCsvAsync(csvPath, 100L * 1024 * 1024);
+            if (media == "text/plain")
+            {
+                uploadPath = Path.Combine(folder, "large.b64");
+                await using var source = File.OpenRead(csvPath);
+                await using var target = File.Create(uploadPath);
+                await using var encoder = new System.Security.Cryptography.CryptoStream(target,
+                    new System.Security.Cryptography.ToBase64Transform(), System.Security.Cryptography.CryptoStreamMode.Write);
+                await source.CopyToAsync(encoder);
+            }
+
+            HttpStatusCode status;
+            string? rowHeader;
+            await using (var upload = File.OpenRead(uploadPath))
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Post, route) { Content = new StreamContent(upload) };
+                request.Content.Headers.ContentType = new MediaTypeHeaderValue(media);
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+                status = response.StatusCode;
+                rowHeader = response.Headers.TryGetValues("X-Parquet-Rows", out var values) ? values.Single() : null;
+                await using var parquet = File.Create(parquetPath);
+                await response.Content.CopyToAsync(parquet);
+            }
+
+            Assert.Equal(HttpStatusCode.OK, status);
+            Assert.Equal(rows.ToString(CultureInfo.InvariantCulture), rowHeader);
+            Assert.Equal(rows, TestApp.CountParquetRows(parquetPath));
+            var types = TestApp.ParquetColumnTypes(parquetPath);
+            Assert.Equal("DECIMAL(18,2)", types["amount"]);
+            Assert.Equal("DATE", types["day"]);
+            // amount = id * 1.25, so the exact total is 1.25 * n(n+1)/2.
+            var expected = (1.25m * rows * (rows + 1) / 2).ToString("F2", CultureInfo.InvariantCulture);
+            using var connection = new DuckDB.NET.Data.DuckDBConnection("Data Source=:memory:");
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = $"SELECT sum(amount)::VARCHAR FROM read_parquet('{parquetPath.Replace("'", "''")}')";
+            Assert.Equal(expected, command.ExecuteScalar());
+            Assert.Empty(await app.WaitForEmptyWorkDirectoryAsync());
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task T7_UploadOverMaxUploadBytes_Returns413()
     {

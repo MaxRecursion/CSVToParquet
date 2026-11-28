@@ -34,7 +34,8 @@ public static class JsonConvertEndpoint
             .ProducesProblem(StatusCodes.Status415UnsupportedMediaType)
             .ProducesProblem(StatusCodes.Status422UnprocessableEntity)
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable)
-            .RequireRateLimiting(ConvertEndpoint.RateLimiterPolicy);
+            .RequireRateLimiting(ConvertEndpoint.RateLimiterPolicy)
+            .RequireCors(NativeConversionEndpoints.CorsPolicy);
         return app;
     }
 

@@ -51,13 +51,33 @@ public sealed class ConversionOptions
     /// <summary>Rows per Parquet row group. null = DuckDB's default (122880).</summary>
     public long? ParquetRowGroupSize { get; set; }
 
+    /// <summary>Rows DuckDB reads to detect column types on <c>/api/convert</c>. -1 (the default) = every row.</summary>
+    /// <remarks>DuckDB's own default is 20,480, and with a sample a column whose first decimal or text value comes later is
+    /// typed from the sample: "12.5" in a column typed BIGINT is silently rounded to 13 and "007" loses its zeros. Reading
+    /// every row costs about 2-3x the conversion time; the native ZSTD routes always use every row and stay faster.</remarks>
+    public long DuckDbCsvSampleRows { get; set; } = -1;
+
     /// <summary>Maximum upload size in bytes; null = no limit.</summary>
     public long? MaxUploadBytes { get; set; }
 
-    /// <summary>Maximum raw JSON upload size. A smaller general upload limit still applies.</summary>
+    /// <summary>Maximum upload to the DuckDB JSON route (<c>/api/convert/json-to-parquet</c>). A smaller general upload limit still applies.</summary>
     public long MaxJsonUploadBytes { get; set; } = 256 * 1024 * 1024;
 
     public long EffectiveMaxJsonUploadBytes => Math.Min(MaxJsonUploadBytes, MaxUploadBytes ?? long.MaxValue);
+
+    /// <summary>Maximum HTTP body for the ZSTD routes served by the native converter (CSV, Base64 CSV, JSON): 2 GiB by default.
+    /// It bounds the whole body, including Base64 expansion and multipart framing. A smaller general upload limit still applies.</summary>
+    /// <remarks>The converter memory-maps the spooled upload and works through it in row-group-sized chunks, so memory use
+    /// does not grow with the upload; the limit protects the WorkDirectory drive.</remarks>
+    public long MaxNativeUploadBytes { get; set; } = 2L * 1024 * 1024 * 1024;
+
+    public long EffectiveMaxNativeUploadBytes => Math.Min(MaxNativeUploadBytes, MaxUploadBytes ?? long.MaxValue);
+
+    /// <summary>Worker threads of the native converter, shared by every conversion. 0 = one per CPU core.</summary>
+    public int NativeThreads { get; set; }
+
+    /// <summary>Path of a custom native converter build. Empty = the library bundled for this OS and architecture.</summary>
+    public string? NativeLibraryPath { get; set; }
 
     public static bool IsSupportedParquetCompression(string value) => Codecs.Contains(value, StringComparer.OrdinalIgnoreCase);
 
@@ -125,6 +145,22 @@ public sealed class ConversionOptions
         if (MaxJsonUploadBytes <= 0)
         {
             throw new InvalidOperationException("Conversion:MaxJsonUploadBytes must be positive.");
+        }
+
+        if (DuckDbCsvSampleRows is 0 or < -1)
+        {
+            throw new InvalidOperationException(
+                $"Conversion:DuckDbCsvSampleRows {DuckDbCsvSampleRows} must be -1 (every row) or a positive row count.");
+        }
+
+        if (MaxNativeUploadBytes <= 0)
+        {
+            throw new InvalidOperationException("Conversion:MaxNativeUploadBytes must be positive.");
+        }
+
+        if (NativeThreads < 0)
+        {
+            throw new InvalidOperationException($"Conversion:NativeThreads {NativeThreads} cannot be negative (0 = one per CPU core).");
         }
 
         if (ConversionQueueTimeoutSeconds is < 0 or > MaxConversionQueueTimeoutSeconds)

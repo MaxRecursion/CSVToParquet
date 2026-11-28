@@ -1,91 +1,169 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
-using Microsoft.Win32.SafeHandles;
+using System.Text.Json;
+using Microsoft.Extensions.Options;
 
 namespace CsvToParquet.Api;
 
-// Values are part of the C ABI exported by native/finance-parquet.
+/// <summary>How an upload arrives over HTTP. Base64 CSV is decoded while it is spooled, so the native library only sees CSV or JSON.</summary>
 internal enum NativeInputFormat { Json = 0, Csv = 1, Base64Csv = 2 }
 
-internal sealed class RustParquetConverter : IDisposable
-{
-    private readonly LibraryHandle _library;
-    private readonly ConvertFile _convert;
-    private static readonly CancellationProbe Probe = context =>
-        ((CancellationToken)GCHandle.FromIntPtr(context).Target!).IsCancellationRequested ? 1 : 0;
+/// <summary>A column of the written file, with its DuckDB type name.</summary>
+public sealed record NativeColumn(string Name, string Type);
 
-    public RustParquetConverter(IConfiguration config)
+/// <summary>What the native converter wrote.</summary>
+public sealed record NativeConversionResult(long Rows, int RowGroups, IReadOnlyList<NativeColumn> Columns);
+
+/// <summary>A conversion the native library refused: 422 when the data cannot be converted, 400 when the options are unusable.</summary>
+public sealed class NativeConversionException(int statusCode, string message) : Exception(message)
+{
+    public int StatusCode { get; } = statusCode;
+}
+
+/// <summary>
+/// Calls the bundled Rust library (<c>native/finance-parquet</c>) that converts CSV and JSON files to ZSTD Parquet with
+/// lossless whole-file type inference, parsing and encoding row groups in parallel on its own process-wide thread pool.
+/// </summary>
+/// <remarks>
+/// The library is loaded once at start-up. A library built for another ABI version (for example a stale DLL left in the
+/// IIS site folder) fails the start-up with a message naming the file, instead of crashing on the first request.
+/// The library is never unloaded: a conversion that outlives the host's shutdown timeout must not call into freed code.
+/// </remarks>
+internal sealed unsafe class RustParquetConverter
+{
+    public const int ExpectedAbiVersion = 2;
+
+    private readonly delegate* unmanaged[Cdecl]<byte*, byte*, int, byte*, delegate* unmanaged[Cdecl]<nint, int>, nint, byte*, nuint, int> _convert;
+
+    public string LibraryPath { get; }
+
+    public int Threads { get; }
+
+    public RustParquetConverter(IOptions<ConversionOptions> options, IConfiguration configuration, ILogger<RustParquetConverter> logger)
     {
-        var fileName = OperatingSystem.IsWindows() ? "finance_parquet.dll" :
-            OperatingSystem.IsMacOS() ? "libfinance_parquet.dylib" : "libfinance_parquet.so";
-        var overridePath = config["Conversion:NativeLibraryPath"] ?? config["NativeComparison:LibraryPath"];
-        var bundled = Path.Combine(AppContext.BaseDirectory, "runtimes", RuntimeInformation.RuntimeIdentifier, "native", fileName);
-        // Continue to support manually deployed libraries beside the application as well.
-        var path = overridePath is not null ? Path.GetFullPath(overridePath, AppContext.BaseDirectory) :
-            File.Exists(bundled) ? bundled : Path.Combine(AppContext.BaseDirectory, fileName);
-        _library = new(NativeLibrary.Load(path));
-        try
+        var settings = options.Value;
+        var candidates = Candidates(settings.NativeLibraryPath ?? configuration["NativeComparison:LibraryPath"]).ToList();
+        LibraryPath = candidates.FirstOrDefault(File.Exists)
+            ?? throw new InvalidOperationException(
+                "The native Parquet library was not found. Deploy the whole publish folder, including runtimes/<rid>/native, " +
+                "or set Conversion:NativeLibraryPath. Searched: " + string.Join("; ", candidates));
+
+        var library = NativeLibrary.Load(LibraryPath);
+        if (!NativeLibrary.TryGetExport(library, "fp_abi_version", out var versionExport))
         {
-            var address = NativeLibrary.GetExport(_library.DangerousGetHandle(), "fp_convert");
-            _convert = Marshal.GetDelegateForFunctionPointer<ConvertFile>(address);
+            throw new InvalidOperationException(
+                $"The native Parquet library '{LibraryPath}' is an older build without fp_abi_version. Redeploy it from this build.");
         }
-        catch
+
+        var version = ((delegate* unmanaged[Cdecl]<int>)versionExport)();
+        if (version != ExpectedAbiVersion)
         {
-            _library.Dispose();
-            throw;
+            throw new InvalidOperationException(
+                $"The native Parquet library '{LibraryPath}' implements ABI version {version}, but this build needs {ExpectedAbiVersion}. Redeploy it from this build.");
         }
+
+        _convert = (delegate* unmanaged[Cdecl]<byte*, byte*, int, byte*, delegate* unmanaged[Cdecl]<nint, int>, nint, byte*, nuint, int>)
+            NativeLibrary.GetExport(library, "fp_convert_v2");
+        var configure = (delegate* unmanaged[Cdecl]<int, int>)NativeLibrary.GetExport(library, "fp_configure");
+        Threads = configure(settings.NativeThreads);
+        logger.LogInformation("Native Parquet converter ready: {Path}, {Threads} worker threads", LibraryPath, Threads);
     }
 
-    // The shared converter admission limit bounds the number of dedicated native threads.
-    public Task ConvertAsync(string input, string output, NativeInputFormat format, string? schema, int level, CancellationToken ct) =>
-        Task.Factory.StartNew(() => Convert(input, output, format, schema, level, ct), ct,
-            TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    /// <summary>The configured path, else the bundled library for this OS and process architecture, else one beside the app.</summary>
+    /// <remarks>
+    /// The portable RID (win-x64, linux-x64, ...) is derived from the OS and architecture rather than taken from
+    /// <see cref="RuntimeInformation.RuntimeIdentifier"/>, which is a distro-specific RID such as <c>ubuntu.24.04-x64</c>
+    /// on Linux distributions' own .NET builds and would miss the bundled file.
+    /// </remarks>
+    private static IEnumerable<string> Candidates(string? configured)
+    {
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            yield return Path.GetFullPath(configured, AppContext.BaseDirectory);
+            yield break;
+        }
 
-    private void Convert(string input, string output, NativeInputFormat format, string? schema, int level, CancellationToken ct)
+        var file = OperatingSystem.IsWindows() ? "finance_parquet.dll"
+            : OperatingSystem.IsMacOS() ? "libfinance_parquet.dylib"
+            : "libfinance_parquet.so";
+        var os = OperatingSystem.IsWindows() ? "win" : OperatingSystem.IsMacOS() ? "osx" : "linux";
+        var arch = RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+        var portable = $"{os}-{arch}";
+        yield return Path.Combine(AppContext.BaseDirectory, "runtimes", portable, "native", file);
+        if (!string.Equals(RuntimeInformation.RuntimeIdentifier, portable, StringComparison.OrdinalIgnoreCase))
+        {
+            yield return Path.Combine(AppContext.BaseDirectory, "runtimes", RuntimeInformation.RuntimeIdentifier, "native", file);
+        }
+
+        yield return Path.Combine(AppContext.BaseDirectory, file);
+    }
+
+    /// <summary>Converts <paramref name="input"/> (CSV or JSON) to a new ZSTD Parquet file at <paramref name="output"/>.</summary>
+    /// <param name="optionsJson">The options object documented on <c>fp_convert_v2</c>, for example <c>{"zstdLevel":3}</c>.</param>
+    /// <remarks>
+    /// Runs on a thread of its own because the call blocks for the whole conversion; the conversion slots bound how many exist.
+    /// The parallel work happens on the library's shared pool, so concurrent conversions share the CPU instead of oversubscribing it.
+    /// </remarks>
+    public Task<NativeConversionResult> ConvertAsync(string input, string output, NativeInputFormat format, string optionsJson,
+        CancellationToken ct)
+    {
+        var nativeFormat = format == NativeInputFormat.Json ? 0 : 1;
+        return Task.Factory.StartNew(() => Convert(input, output, nativeFormat, optionsJson, ct), ct,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    }
+
+    private NativeConversionResult Convert(string input, string output, int format, string optionsJson, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var addedReference = false;
+        var message = new byte[64 * 1024];
         var handle = GCHandle.Alloc(ct);
+        int status;
         try
         {
-            // A conversion can outlive the host's graceful shutdown timeout.
-            _library.DangerousAddRef(ref addedReference);
-            var error = new byte[1024];
-            var status = _convert(input, output, (int)format, schema, level, Probe, GCHandle.ToIntPtr(handle),
-                error, (nuint)error.Length);
-            ct.ThrowIfCancellationRequested();
-            if (status == 0) return;
-            var end = Array.IndexOf(error, (byte)0);
-            var detail = Encoding.UTF8.GetString(error, 0, end < 0 ? error.Length : end);
-            if (status == 1) throw new InvalidDataException(detail);
-            if (status == 3) throw new OperationCanceledException(ct);
-            throw new IOException($"Rust conversion failed ({status}): {detail}");
+            fixed (byte* inputPath = Utf8(input))
+            fixed (byte* outputPath = Utf8(output))
+            fixed (byte* options = Utf8(optionsJson))
+            fixed (byte* text = message)
+            {
+                status = _convert(inputPath, outputPath, format, options, &IsCancelled, GCHandle.ToIntPtr(handle), text, (nuint)message.Length);
+            }
         }
         finally
         {
-            if (addedReference) _library.DangerousRelease();
             handle.Free();
         }
+
+        var length = Array.IndexOf(message, (byte)0);
+        var detail = Encoding.UTF8.GetString(message, 0, length < 0 ? message.Length : length);
+        return status switch
+        {
+            0 => ParseSummary(detail),
+            1 => throw new NativeConversionException(StatusCodes.Status422UnprocessableEntity, detail),
+            3 => throw new OperationCanceledException(ct),
+            4 => throw new NativeConversionException(StatusCodes.Status400BadRequest, detail),
+            _ => throw new IOException($"Native Parquet conversion failed ({status}): {detail}")
+        };
     }
 
-    public void Dispose() => _library.Dispose();
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int IsCancelled(nint context) =>
+        ((CancellationToken)GCHandle.FromIntPtr(context).Target!).IsCancellationRequested ? 1 : 0;
 
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int CancellationProbe(nint context);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int ConvertFile([MarshalAs(UnmanagedType.LPUTF8Str)] string input,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string output, int format,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string? schema, int zstdLevel,
-        CancellationProbe probe, nint context, [Out] byte[] error, nuint errorCapacity);
-
-    private sealed class LibraryHandle : SafeHandleZeroOrMinusOneIsInvalid
+    private static byte[] Utf8(string value)
     {
-        public LibraryHandle(nint value) : base(true) => SetHandle(value);
-        protected override bool ReleaseHandle()
-        {
-            NativeLibrary.Free(handle);
-            return true;
-        }
+        var bytes = new byte[Encoding.UTF8.GetByteCount(value) + 1];
+        Encoding.UTF8.GetBytes(value, bytes);
+        return bytes;
+    }
+
+    private static NativeConversionResult ParseSummary(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+        var columns = root.GetProperty("columns").EnumerateArray()
+            .Select(c => new NativeColumn(c.GetProperty("name").GetString()!, c.GetProperty("type").GetString()!))
+            .ToList();
+        return new NativeConversionResult(root.GetProperty("rows").GetInt64(), root.GetProperty("rowGroups").GetInt32(), columns);
     }
 }
