@@ -60,7 +60,7 @@ A strict CSV parser and a zero-copy strict JSON parser replace arrow-csv and arr
 - The loader derives the portable RID from the OS and architecture, checks `fp_abi_version` at start-up and fails naming the file.
 - Problem details carry the converter's message (line, column, value) for 400/413/415/422/500/507.
 - `MaxNativeUploadBytes` (2 GiB) replaces the 256 MiB cap on the ZSTD routes, plus the 507 disk check.
-- Base64 is decoded while it is spooled.
+- Base64 is decoded while it is spooled, by the BCL decoder, which skips line breaks itself at about 2.2 GB/s; the byte-by-byte line-break stripping it replaces ran at 0.7 GB/s.
 - New options: `delimiter` and `level`.
 - `X-Parquet-Rows` and `X-Parquet-Schema` (the written schema, in the request header's format) response headers, and optional CORS (`Cors:AllowedOrigins`) exposing them.
 - `NativeThreads` sizes the shared pool.
@@ -76,13 +76,13 @@ On a 4-core, 16 GB Linux container, end to end over HTTP:
 | | Before | After |
 |---|---:|---:|
 | 500 MB CSV, ZSTD route | 12.02 s | **1.91 s** |
-| 500 MB CSV as Base64 | 13.47 s | **2.90 s** |
+| 500 MB CSV as Base64 | 13.47 s | **1.74 s** |
 | 210 MB JSON | 3.87 s | **0.95 s** |
 | 500 MB CSV, DuckDB `/api/convert` | 3.06 s (sampled types) | 9.17 s (every row) |
 
 Every value of the 3.9M-row, 500 MB conversion matched the source; CSV, JSON and NDJSON of the same data produced identical Parquet. DuckDB-WASM 1.32.0 in headless Chromium read every inferred type, nested columns and a 100 MB file with exact values. Heap use stays flat as payloads grow.
 
-Tests: 130 .NET tests (including real-Kestrel 100 MB uploads to the CSV and Base64 routes with an exact-sum check, and CORS), 22 Rust tests, and Codex's 7 Python HTTP tests against the comparison routes, all passing.
+Tests: 147 .NET tests (including real-Kestrel 100 MB uploads to the CSV and Base64 routes with an exact-sum check, CORS, and a property test of the Base64 decoder against `Convert.FromBase64String` over every buffer and read size), 22 Rust tests, and Codex's 7 Python HTTP tests against the comparison routes, all passing.
 
 ## Not verified here, and follow-ups
 

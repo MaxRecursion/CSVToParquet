@@ -324,12 +324,13 @@ Measured on the 4-core, 16 GB Linux container used for this work, with synthetic
 | 100 MB CSV (785k rows) | **0.56 s** | 2.52 s | 1.07 s | 2.30 s |
 | 250 MB CSV (1.95M rows) | **1.17 s** | 6.08 s | 1.88 s | 5.22 s |
 | 500 MB CSV (3.9M rows) | **1.91 s** | 12.02 s | 3.06 s | 9.17 s |
-| 500 MB CSV as Base64 (675 MB) | **2.90 s** | 13.47 s | — | — |
+| 500 MB CSV as Base64 (675 MB, 76-character lines) | **1.74 s** | 13.47 s | — | — |
 | 210 MB JSON array of the 100 MB data | **0.95 s** | 3.87 s | 6.42 s (`json-to-parquet`) | — |
 
 - The native output is the smallest (126 MB for the 500 MB CSV, against 129 MB before and 133 MB from DuckDB) and the only one where every amount is an exact `DECIMAL`. All 3,899,745 rows of the 500 MB conversion were compared against the source CSV with DuckDB: every value, the row order and the amount total (to the cent) matched.
 - Four 100 MB conversions sent at once finished in 2.15 s, close to the throughput of one large file (500 MB in 1.9 s): the shared pool spreads the cores across requests instead of oversubscribing them.
 - A 500 MB conversion added about 20 MB of heap to the process (anonymous memory peaked at 233 MB against 212 MB idle). The memory-mapped upload shows up as reclaimable file cache, not heap.
+- Base64 costs no more than raw CSV on a fast link: the body is decoded while it is received, at about 2.2 GB/s with line breaks (the BCL decoder skips whitespace itself). On a real network, send raw CSV when you can, because Base64 is a third larger.
 - Inside the library alone, the 500 MB CSV converts in 1.24 s (the previous library took 8.9 s), and the 210 MB JSON in 0.77 s (previously 3.7 s).
 
 ### Build and deploy on Windows

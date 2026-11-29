@@ -165,6 +165,7 @@ See [REVIEW.md](REVIEW.md) for the findings and measurements.
 - [x] 11.3 `/api/convert` detects types from every row by default (`DuckDbCsvSampleRows`), removing silent rounding of late values.
 - [x] 11.4 Benchmark client opt-in, stale artifacts removed, `global.json` accepts any .NET 10 SDK.
 - [x] 11.5 Tests: `AccuracyTests`, native LargeFile tests, option, start-up and CORS tests; 130 .NET tests pass.
+- [x] 11.6 Base64 is decoded by the BCL decoder, which skips whitespace itself (2.2 GB/s with line breaks, against 0.7 GB/s for the byte-by-byte stripping it replaces); `Base64CsvTests` compares it with `Convert.FromBase64String` over every buffer and read size. 147 .NET tests pass.
 
 ## 6. Large-file safeguards
 
