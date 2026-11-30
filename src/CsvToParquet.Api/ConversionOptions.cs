@@ -73,11 +73,16 @@ public sealed class ConversionOptions
 
     public long EffectiveMaxNativeUploadBytes => Math.Min(MaxNativeUploadBytes, MaxUploadBytes ?? long.MaxValue);
 
-    /// <summary>Worker threads of the native converter, shared by every conversion. 0 = one per CPU core.</summary>
+    /// <summary>Worker threads of the native converters. 0 = one per CPU core.</summary>
+    /// <remarks>The Rust library runs every conversion on one shared pool of this size. The C library starts this many
+    /// threads per conversion and divides them between the conversions running at the same time.</remarks>
     public int NativeThreads { get; set; }
 
-    /// <summary>Path of a custom native converter build. Empty = the library bundled for this OS and architecture.</summary>
+    /// <summary>Path of a custom Rust converter build. Empty = the library bundled for this OS and architecture.</summary>
     public string? NativeLibraryPath { get; set; }
+
+    /// <summary>Path of a custom C converter build (<c>csvparquet</c>). Empty = the library bundled for this OS and architecture.</summary>
+    public string? CLibraryPath { get; set; }
 
     public static bool IsSupportedParquetCompression(string value) => Codecs.Contains(value, StringComparer.OrdinalIgnoreCase);
 

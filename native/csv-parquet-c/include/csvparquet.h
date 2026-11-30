@@ -1,0 +1,104 @@
+/*
+ * csvparquet: converts UTF-8 CSV to ZSTD-compressed Parquet with lossless whole-file type inference.
+ *
+ * The host (the ASP.NET Core service) memory-maps the spooled upload, passes the bytes in, and receives the Parquet
+ * file through a write callback, so this library does no file I/O and needs nothing from the OS beyond threads.
+ *
+ * Every entry point is safe to call concurrently. A conversion never aborts the process: every failure, including
+ * running out of memory, is returned as a status code with a message.
+ */
+#ifndef CSVPARQUET_H
+#define CSVPARQUET_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_WIN32)
+#  if defined(CSVPARQUET_BUILD)
+#    define CP_EXPORT __declspec(dllexport)
+#  else
+#    define CP_EXPORT
+#  endif
+#  define CP_CALL __cdecl
+#else
+#  define CP_EXPORT __attribute__((visibility("default")))
+#  define CP_CALL
+#endif
+
+/* Bumped whenever an exported signature, a struct layout or a code below changes. */
+#define CP_ABI_VERSION 1
+
+/* Status codes returned by cp_convert_csv. */
+#define CP_OK 0
+#define CP_INVALID_INPUT 1 /* the data cannot be converted (HTTP 422) */
+#define CP_INTERNAL 2      /* server-side failure, such as out of memory or a failed write (HTTP 500) */
+#define CP_CANCELLED 3
+#define CP_BAD_OPTIONS 4   /* unusable options (HTTP 400) */
+
+/* Column kinds for an explicit schema; the values are part of the ABI. */
+enum cp_kind {
+    CP_VARCHAR = 1,
+    CP_BOOLEAN = 2,
+    CP_TINYINT = 3,
+    CP_SMALLINT = 4,
+    CP_INTEGER = 5,
+    CP_BIGINT = 6,
+    CP_FLOAT = 7,
+    CP_DOUBLE = 8,
+    CP_DECIMAL = 9,       /* precision 1-38, scale 0-precision */
+    CP_DATE = 10,
+    CP_TIMESTAMP = 11,    /* microseconds, no time zone */
+    CP_TIMESTAMP_NS = 12, /* nanoseconds, no time zone */
+    CP_TIMESTAMPTZ = 13,  /* microseconds, UTC instant */
+    CP_TIME = 14          /* microseconds */
+};
+
+typedef struct cp_column_spec {
+    const char *name; /* NUL-terminated UTF-8; must match a CSV header name exactly */
+    int32_t kind;
+    int32_t precision;
+    int32_t scale;
+    int32_t reserved;
+} cp_column_spec;
+
+typedef struct cp_options {
+    int32_t struct_size;        /* sizeof(cp_options) */
+    int32_t zstd_level;         /* 1-22 */
+    int32_t delimiter;          /* one ASCII byte other than '"', '\r' or '\n' */
+    int32_t threads;            /* worker threads; 0 = one per logical CPU */
+    int64_t max_row_group_rows; /* 0 = 122880 */
+    int32_t schema_count;       /* 0 = infer every column from the data */
+    int32_t reserved;
+    const cp_column_spec *schema;
+} cp_options;
+
+/* Receives the Parquet file in order. Return 0 to continue; anything else stops the conversion with CP_INTERNAL.
+   Called only on the thread that called cp_convert_csv. */
+typedef int32_t (CP_CALL *cp_write_fn)(void *context, const uint8_t *data, size_t length);
+
+/* Returns non-zero once the request is cancelled. Called only on the calling thread, about every 50 ms. */
+typedef int32_t (CP_CALL *cp_cancel_fn)(void *context);
+
+CP_EXPORT int32_t CP_CALL cp_abi_version(void);
+
+/*
+ * Converts `length` bytes of UTF-8 CSV (with a header row) to ZSTD Parquet, written through `write`.
+ * On CP_OK, `message` receives a JSON summary: {"rows":N,"rowGroups":N,"columns":[{"name":"..","type":".."}]}, without
+ * "columns" when the summary would not fit in `message_capacity`. Otherwise it receives the error text, truncated to
+ * fit. `message` is always NUL-terminated when capacity > 0.
+ * `is_cancelled` may be NULL.
+ */
+CP_EXPORT int32_t CP_CALL cp_convert_csv(const uint8_t *data, uint64_t length, const cp_options *options,
+                                         cp_write_fn write, void *write_context,
+                                         cp_cancel_fn is_cancelled, void *cancel_context,
+                                         char *message, size_t message_capacity);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

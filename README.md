@@ -5,8 +5,10 @@ An internal ASP.NET Core 10 minimal API that converts CSV, Base64 CSV and JSON u
 **Use the ZSTD routes** (`/api/convert/csv-to-zstd-parquet`, `/api/convert/base64-csv-to-zstd-parquet`, `/api/convert/json-to-zstd-parquet`). They are served by a bundled Rust library that:
 
 - **infers every column's type from the whole file and only types a column when every value converts without loss**: money stays exact as `DECIMAL`, `00501` and `+14155551234` stay text, a `12.5` in row 30,001 is not rounded, invalid or ambiguous dates are never guessed ([rules](#exact-types));
-- **parses, converts and ZSTD-encodes row groups in parallel** on one process-wide thread pool: a 500 MB CSV converts in about 1.9 s end to end on 4 cores, 6x faster than the previous Rust converter and 1.6x faster than DuckDB ([measurements](#performance));
+- **parses, converts and ZSTD-encodes row groups in parallel** on one process-wide thread pool: a 500 MB CSV converts in about 1.6 s end to end on 4 cores. That is 7x faster than the previous Rust converter and 4.6x faster than DuckDB reading every row ([measurements](#performance));
 - keeps memory flat as payloads grow (the spooled upload is memory-mapped and processed in row-group-sized chunks) and reports bad input as a 422 naming the line, column and value.
+
+The same CSV routes also run on a **C engine**: `/api/convert/c/csv-to-zstd-parquet` and `/api/convert/c/base64-csv-to-zstd-parquet`. They are served by `csvparquet.dll`, a dependency-free C11 port of the Rust library's CSV path, and produce the same types, values and error messages ([details](#c-engine)).
 
 The original routes `POST /api/convert` (CSV) and `POST /api/convert/json-to-parquet` remain and use [DuckDB](https://duckdb.org): one `COPY` per request on a shared warm DuckDB instance, with a configurable codec. DuckDB types decimals and integers beyond 64 bits as `DOUBLE`, so prefer the ZSTD routes when exact numbers matter.
 
@@ -56,8 +58,9 @@ Settings live in the `Conversion` section of `appsettings.json`. Override them a
 | MaxUploadBytes | null | Upload cap for every route; null = no limit |
 | MaxNativeUploadBytes | 2147483648 (2 GiB) | Body cap for the ZSTD routes, including Base64 expansion and multipart framing; a smaller `MaxUploadBytes` wins |
 | MaxJsonUploadBytes | 268435456 (256 MiB) | Body cap for the DuckDB JSON route; a smaller `MaxUploadBytes` wins |
-| NativeThreads | 0 | Worker threads of the native converter, **shared by every conversion**; 0 = one per CPU core |
-| NativeLibraryPath | null | A custom native converter build; null = the one bundled for this OS and architecture |
+| NativeThreads | 0 | Worker threads of the native converters; 0 = one per CPU core. The Rust library **shares** one pool of this size between all conversions; the C library starts this many threads per conversion and divides them between the conversions running at once |
+| NativeLibraryPath | null | A custom Rust converter build; null = the one bundled for this OS and architecture |
+| CLibraryPath | null | A custom C converter build (`csvparquet`); null = the one bundled for this OS and architecture |
 
 `Cors:AllowedOrigins` (an array, empty by default) lets a browser app on another origin, such as the Blazor client, call the conversion routes and read the `X-Parquet-Schema`, `X-Parquet-Rows` and `Server-Timing` headers.
 
@@ -166,7 +169,7 @@ dotnet publish src/CsvToParquet.Api -c Release -r win-x64 --self-contained false
 - **IIS caps uploads at ~4 GB** (`maxAllowedContentLength` is a 32-bit value); request filtering rejects larger uploads with 404.13 before the app sees them. For larger files use Windows Service mode.
 - IIS may run **several worker processes** for one app pool (web gardens, overlapped recycles). Each has its own DuckDB instance and native thread pool, so `DuckDbThreads`, `DuckDbMemoryLimit` and `NativeThreads` apply per process, not per app pool. Keep one worker process per app pool.
 - Set the app pool's **Start Mode to AlwaysRunning** and enable **Preload** on the site (Application Initialization), and raise or disable the **Idle Time-out**, so the first conversion after a quiet period does not pay for process start, DuckDB start-up and loading the native library.
-- The publish folder's `runtimes\win-x64\native\finance_parquet.dll` must be deployed with the app. At start-up the service checks the library's ABI version and refuses to start against a stale copy, naming the file.
+- The publish folder's `runtimes\win-x64\native\finance_parquet.dll` and `csvparquet.dll` must be deployed with the app. At start-up the service checks each library's ABI version and refuses to start against a missing or stale copy, naming the file.
 - Uploads of 100-500 MB are well inside the limits: `maxAllowedContentLength` is ~4 GB and `MaxNativeUploadBytes` 2 GiB. Errors are returned as `application/problem+json`; the ASP.NET Core Module passes them through IIS custom error pages.
 
 ### Windows Service: no size cap
@@ -259,13 +262,15 @@ python benchmarks/verify-parquet.py
 
 The Playwright runner supports fresh browser contexts and CDP network throttling. See the [performance report](PERFORMANCE_REPORT.md) for the exact settings, raw files, timing boundaries and conclusions.
 
-## ZSTD routes (native converter)
+## ZSTD routes (native converters)
 
 | POST route | Request body | Content-Type |
 |---|---|---|
 | `/api/convert/csv-to-zstd-parquet` | UTF-8 CSV with a header row, raw or as one `.csv` file | `text/csv`, `application/octet-stream`, or `multipart/form-data` with field `file` |
 | `/api/convert/base64-csv-to-zstd-parquet` | Standard Base64 of a UTF-8 CSV, whitespace and line breaks allowed; decoded while it is received | `text/plain` or `application/octet-stream` |
 | `/api/convert/json-to-zstd-parquet` | UTF-8 JSON array of objects, or objects separated by whitespace (NDJSON) | `application/json`, `application/x-ndjson` or `application/ndjson` |
+| `/api/convert/c/csv-to-zstd-parquet` | As `csv-to-zstd-parquet`, converted by the C engine | As `csv-to-zstd-parquet` |
+| `/api/convert/c/base64-csv-to-zstd-parquet` | As `base64-csv-to-zstd-parquet`, converted by the C engine | As `base64-csv-to-zstd-parquet` |
 
 Query options: `level` (ZSTD 1-22, default 3) and, for CSV, `delimiter` (one character such as `;` or `|`, or `tab`; default `,`). The response is `converted.parquet` (`application/vnd.apache.parquet`) with these headers:
 
@@ -319,19 +324,57 @@ Register the downloaded bytes with DuckDB-WASM (`db.registerFileBuffer('data.par
 
 Measured on the 4-core, 16 GB Linux container used for this work, with synthetic financial CSVs of 12 columns (ids, dates, microsecond timestamps, accounts, regions, currencies, 2- and 6-place amounts, free text with quoted commas, ZIP codes with leading zeros, booleans). Times are end to end over HTTP on loopback (upload, conversion, download), best of three, at ZSTD level 3.
 
-| Upload | New native route | Previous Rust route | DuckDB `/api/convert` (sample of 20,480 rows) | DuckDB `/api/convert` (every row, the new default) |
+| Upload | Rust route | C route | DuckDB `/api/convert` (every row, the default) | DuckDB with a 20,480-row sample (can round, see [Exact types](#exact-types)) |
 |---|---:|---:|---:|---:|
-| 100 MB CSV (785k rows) | **0.56 s** | 2.52 s | 1.07 s | 2.30 s |
-| 250 MB CSV (1.95M rows) | **1.17 s** | 6.08 s | 1.88 s | 5.22 s |
-| 500 MB CSV (3.9M rows) | **1.91 s** | 12.02 s | 3.06 s | 9.17 s |
-| 500 MB CSV as Base64 (675 MB, 76-character lines) | **1.74 s** | 13.47 s | — | — |
-| 210 MB JSON array of the 100 MB data | **0.95 s** | 3.87 s | 6.42 s (`json-to-parquet`) | — |
+| 100 MB CSV (785k rows) | **0.39 s** | **0.39 s** | 1.83 s | 0.77 s |
+| 250 MB CSV (1.95M rows) | **0.84 s** | 0.89 s | 4.11 s | 1.25 s |
+| 500 MB CSV (3.9M rows) | 1.66 s | **1.60 s** | 7.64 s | 2.46 s |
+| 500 MB CSV as Base64 (675 MB, 76-character lines) | 1.69 s | **1.66 s** | — | — |
+| 210 MB JSON array of the 100 MB data | **0.81 s** | — | — | — |
 
-- The native output is the smallest (126 MB for the 500 MB CSV, against 129 MB before and 133 MB from DuckDB) and the only one where every amount is an exact `DECIMAL`. All 3,899,745 rows of the 500 MB conversion were compared against the source CSV with DuckDB: every value, the row order and the amount total (to the cent) matched.
-- Four 100 MB conversions sent at once finished in 2.15 s, close to the throughput of one large file (500 MB in 1.9 s): the shared pool spreads the cores across requests instead of oversubscribing them.
-- A 500 MB conversion added about 20 MB of heap to the process (anonymous memory peaked at 233 MB against 212 MB idle). The memory-mapped upload shows up as reclaimable file cache, not heap.
-- Base64 costs no more than raw CSV on a fast link: the body is decoded while it is received, at about 2.2 GB/s with line breaks (the BCL decoder skips whitespace itself). On a real network, send raw CSV when you can, because Base64 is a third larger.
-- Inside the library alone, the 500 MB CSV converts in 1.24 s (the previous library took 8.9 s), and the 210 MB JSON in 0.77 s (previously 3.7 s).
+- **Before this work** (measured the same way in an earlier session), the Rust converter took 2.52, 6.08 and 12.02 s for the three CSVs and 13.47 s for the Base64 one.
+- **Output and accuracy.** The native output is the smallest: 124.7 MB (C) or 126.3 MB (Rust) for the 500 MB CSV, against 133 MB from DuckDB. It is the only one where every amount is an exact `DECIMAL`. All 3,899,745 rows of the 500 MB conversion were compared against the source CSV with DuckDB: every value, the row order and the amount total (to the cent) matched.
+- **Concurrency.** Four 100 MB conversions sent at once finished in 1.19 s (Rust) and 1.20 s (C), about the throughput of one large file. Rust spreads the cores with a shared pool; C divides its threads between the conversions running at once.
+- **Memory.** One 500 MB conversion in a fresh process peaked at 194 MB (Rust) and 131 MB (C) of anonymous memory, against 18 MB idle. The memory-mapped upload shows up as reclaimable file cache, not heap.
+- **Base64** costs no more than raw CSV on a fast link: the body is decoded while it is received, at about 2.2 GB/s with line breaks (the BCL decoder skips whitespace itself). On a real network, send raw CSV when you can, because Base64 is a third larger.
+- **Library alone.** The 500 MB CSV converts in about 1.0 s with either engine; the previous library took 8.9 s.
+
+### C engine
+
+`/api/convert/c/csv-to-zstd-parquet` and `/api/convert/c/base64-csv-to-zstd-parquet` take the same requests, options and headers as the Rust CSV routes. They are served by `csvparquet` ([native/csv-parquet-c](native/csv-parquet-c/README.md)), a C11 library whose only dependency is zstd. It writes the Parquet file itself; .NET memory-maps the upload, hands it over and receives the bytes through a callback.
+
+**Same output as Rust.** Both engines produce the same types and values, and report the same errors in the same words.
+
+- **Checked against Rust:** 3,200 randomized files mixing every type with dirty values, quoting and explicit schemas, plus the .NET accuracy suite run against both routes.
+- **Checked by fuzzing:** about 45 minutes of libFuzzer under AddressSanitizer and UndefinedBehaviorSanitizer.
+- **Exact float parsing:** checked bit for bit against Python on about 1.27 million literals.
+- **Readable in the browser:** DuckDB-WASM 1.4.3 reads the output.
+
+It converts CSV only; JSON stays on the Rust route.
+
+**Speed and memory.** End to end, the C and Rust routes are within a few percent of each other ([Performance](#performance)).
+
+- **Library alone:** 500 MB takes 0.99-1.02 s with the GCC build of the C library (how the Windows x64 DLL is built), 1.03-1.07 s with the clang build (Linux), and 1.03-1.04 s for Rust.
+- **Where the time goes:** both engines spend it the same way, parsing and ZSTD compression. Expect the same speed from either.
+- **Memory:** the C route peaks at about a third less, 131 MB against 194 MB for a 500 MB conversion.
+
+### Faster still, without giving up accuracy
+
+Measured with the C library on the 500 MB CSV (1.11 s at the defaults):
+
+| Option | Time | Output | How |
+|---|---:|---:|---|
+| Explicit schema | 0.97 s (-13%) | same | Send `X-Parquet-Schema`; the inference pass is skipped. Values are still never rounded. |
+| ZSTD level 1 | 1.00 s (-10%) | 121.8 MB (smaller here) | `?level=1` |
+| Both | 0.81 s (-27%) | 121.8 MB | |
+| 1 / 2 / 4 threads | 4.04 / 2.16 / 1.11 s | same | The engines scale with cores (3.6x from one to four here), so a server with more cores converts faster. |
+
+Beyond the converter:
+
+- **Send raw CSV, not Base64, and compress it in transit.** The upload is a fifth to a quarter of the end-to-end time on loopback, and far more on a real network: 500 MB takes 4 s at 1 Gbit/s. Base64 adds a third. Accepting `Content-Encoding: gzip` or `zstd` uploads, which the service does not do yet, would cut that time the most. The synthetic benchmark CSV compresses about 3x with gzip; real exports with repetitive values usually compress more.
+- **Pin the types once.** Every response carries `X-Parquet-Schema`. Store it per data source and send it back on later uploads to get the explicit-schema speed.
+- **DuckDB is not the shortcut.** Even with an explicit schema it silently rounds a declared `DECIMAL(10,2)` value of `1.235` to `1.24`, and it types big integers and long decimals as `DOUBLE`.
+- **A pure C# converter** would deploy without native DLLs. It would still need a ZSTD encoder and SIMD parsing to compete, so expect it to be slower than either native engine.
 
 ### Build and deploy on Windows
 
@@ -341,6 +384,6 @@ From the repository root, publish the API. The .NET 10 SDK restores the NuGet pa
 dotnet publish src/CsvToParquet.Api -c Release -r win-x64 --self-contained false -o publish
 ```
 
-Deploy the **entire publish folder** to the IIS site, including `runtimes\win-x64\native\finance_parquet.dll` and `duckdb.dll`; IIS needs the ASP.NET Core 10 Hosting Bundle (see [Deployment](#deployment)). For a Windows ARM64 server use `-r win-arm64`. To check a deployed library, compare `Get-FileHash .\runtimes\win-x64\native\finance_parquet.dll` with the table in [native/README.md](native/README.md), which also explains how the binaries are built.
+Deploy the **entire publish folder** to the IIS site, including `runtimes\win-x64\native\finance_parquet.dll`, `runtimes\win-x64\native\csvparquet.dll` and `duckdb.dll`; IIS needs the ASP.NET Core 10 Hosting Bundle (see [Deployment](#deployment)). For a Windows ARM64 server use `-r win-arm64`. To check the deployed libraries, compare `Get-FileHash .\runtimes\win-x64\native\*.dll` with the table in [native/README.md](native/README.md), which also explains how the binaries are built. The Windows binaries were cross-compiled and inspected but not run in the build container, so run `dotnet test -c Release` once on a Windows machine.
 
 The opt-in Blazor benchmark client is no longer part of the default build or publish; add `-p:IncludeBenchmarkClient=true` to include it (see [Financial analytics benchmark](#financial-analytics-benchmark)). The opt-in comparison routes (`--NativeComparison:Enabled=true`) and their [report](benchmarks/rust-comparison/README.md) describe the previous Rust converter; the measurements above supersede them.

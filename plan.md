@@ -167,6 +167,16 @@ See [REVIEW.md](REVIEW.md) for the findings and measurements.
 - [x] 11.5 Tests: `AccuracyTests`, native LargeFile tests, option, start-up and CORS tests; 130 .NET tests pass.
 - [x] 11.6 Base64 is decoded by the BCL decoder, which skips whitespace itself (2.2 GB/s with line breaks, against 0.7 GB/s for the byte-by-byte stripping it replaces); `Base64CsvTests` compares it with `Convert.FromBase64String` over every buffer and read size. 147 .NET tests pass.
 
+### Phase 12: C engine
+See [native/csv-parquet-c/README.md](native/csv-parquet-c/README.md) and the follow-up in [REVIEW.md](REVIEW.md).
+- [x] 12.1 `csvparquet` (C11, zstd 1.6.0, ABI 1): the Rust library's CSV path ported with the same type rules, exact decimal and float conversion, error messages and Parquet layout; ordered parallel scheduler; Win32 and pthreads.
+- [x] 12.2 Tests: 1,876 unit checks under ASan/UBSan (including chunked against serial parses at every chunk size), about 45 minutes of libFuzzer with the same property, row-group statistics checked against the data, DuckDB-WASM 1.4.3 reading every type, and 3,200 randomized files compared with the Rust library.
+- [x] 12.3 Both engines validate UTF-8 in a pass before parsing (the reported error no longer depends on chunking), omit the column list from a summary that would not fit (wide CSVs no longer come back as 422), and keep DuckDB's infinity sentinels out of `TIMESTAMP_NS`. 23 Rust tests.
+- [x] 12.4 API: `CParquetConverter` (memory-mapped input, write callback, ABI check at start-up, threads split between concurrent conversions, `CLibraryPath`); `/api/convert/c/csv-to-zstd-parquet` and `/api/convert/c/base64-csv-to-zstd-parquet`; schema types validated before the upload is read.
+- [x] 12.5 `build.sh` stops on any error and checks each binary's exports; MinGW builds use C99 printf. Rebuilt all six prebuilt binaries.
+- [x] 12.6 .NET tests: the accuracy suite and the 100 MB Kestrel tests run against both engines; `CEngineTests` compares C and Rust output value for value.
+- [x] 12.7 Speed: 64-bit decimal fast path, eight-byte quote counting, SSE2 field scanning. 500 MB: C library 0.99-1.07 s, Rust 1.03 s; end to end the routes tie, and the C route uses about a third less memory.
+
 ## 6. Large-file safeguards
 
 - [x] S1: Body size limit lifted per request via `IHttpMaxRequestBodySizeFeature`, before the body is read (Phase 4). Implemented by task 4.2.

@@ -90,6 +90,52 @@ public sealed class ConversionOptionsTests
     }
 
     [Fact]
+    public async Task MissingCLibrary_FailsStartupNamingThePath()
+    {
+        await using var app = new TestApp { Settings = { ["CLibraryPath"] = "/nonexistent/libcsvparquet.so" } };
+        var ex = Assert.ThrowsAny<Exception>(() => app.CreateClient());
+        Assert.Contains("/nonexistent/libcsvparquet.so", ex.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AnotherLibraryInPlaceOfTheCLibrary_FailsStartup()
+    {
+        var rust = NativeLibraryLocator.Candidates(null, "finance_parquet").First(File.Exists);
+        await using var app = new TestApp { Settings = { ["CLibraryPath"] = rust } };
+        var ex = Assert.ThrowsAny<Exception>(() => app.CreateClient());
+        Assert.Contains("is not the C Parquet library", ex.ToString(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("decimal(18, 2)", 9, 18, 2)]
+    [InlineData("NUMERIC(10)", 9, 10, 0)]
+    [InlineData("decimal", 9, 18, 3)]
+    [InlineData("timestamp with  time zone", 13, 0, 0)]
+    [InlineData("int8", 6, 0, 0)]
+    [InlineData("Text", 1, 0, 0)]
+    public void CSchemaTypes_FollowTheRustRules(string type, int kind, int precision, int scale)
+    {
+        var spec = Assert.Single(CParquetConverter.ParseSchema(new Dictionary<string, string> { ["c"] = type }));
+        Assert.Equal((kind, precision, scale), (spec.Kind, spec.Precision, spec.Scale));
+        Assert.Equal("c\0"u8.ToArray(), spec.Name);
+    }
+
+    [Theory]
+    [InlineData("DECIMAL(39,2)", "DECIMAL needs precision 1-38 and scale 0-precision")]
+    [InlineData("DECIMAL(5,6)", "DECIMAL needs precision 1-38 and scale 0-precision")]
+    [InlineData("DECIMAL(300,2)", "bad DECIMAL precision in \"DECIMAL(300,2)\"")]
+    [InlineData("DECIMAL(5,200)", "bad DECIMAL scale in \"DECIMAL(5,200)\"")]
+    [InlineData("BLOB", "unsupported type \"BLOB\"")]
+    [InlineData("dec\u0131mal", "unsupported type")] // dotless i: only ASCII letters are case-folded, as in Rust
+    public void CSchemaTypes_RejectWhatRustRejects(string type, string expected)
+    {
+        var ex = Assert.Throws<NativeConversionException>(() =>
+            CParquetConverter.ParseSchema(new Dictionary<string, string> { ["c"] = type }));
+        Assert.Equal(400, ex.StatusCode);
+        Assert.StartsWith($"schema column \"c\": {expected}", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void LongestQueueTimeoutIsAccepted() =>
         new ConversionOptions { ConversionQueueTimeoutSeconds = ConversionOptions.MaxConversionQueueTimeoutSeconds }.Validate();
 

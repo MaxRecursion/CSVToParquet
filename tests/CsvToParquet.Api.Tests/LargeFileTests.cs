@@ -50,6 +50,8 @@ public sealed class LargeFileTests
     [Theory]
     [InlineData("/api/convert/csv-to-zstd-parquet", "text/csv")]
     [InlineData("/api/convert/base64-csv-to-zstd-parquet", "text/plain")]
+    [InlineData("/api/convert/c/csv-to-zstd-parquet", "text/csv")]
+    [InlineData("/api/convert/c/base64-csv-to-zstd-parquet", "text/plain")]
     public async Task NativeRoutes_100MbCsv_StreamThroughKestrel_WithExactValues(string route, string media)
     {
         await using var app = new TestApp();

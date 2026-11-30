@@ -13,7 +13,8 @@ using Microsoft.OpenApi;
 namespace CsvToParquet.Api;
 
 /// <summary>
-/// The ZSTD Parquet routes: CSV (raw or a multipart file), Base64 CSV and JSON, all converted by the native Rust library.
+/// The ZSTD Parquet routes: CSV (raw or a multipart file), Base64 CSV and JSON converted by the native Rust library, and
+/// the same CSV and Base64 CSV routes under <c>/api/convert/c/</c> converted by the native C library.
 /// </summary>
 internal static class NativeConversionEndpoints
 {
@@ -54,14 +55,25 @@ internal static class NativeConversionEndpoints
             .WithName("ConvertCsvToZstdParquet").WithSummary("Convert a CSV file to ZSTD Parquet")
             .WithDescription("Send UTF-8 CSV with a header row (RFC 4180 quoting), raw or as one .csv file in the multipart form field named file. Use `delimiter` for `;`, `|` or `tab`.\n\n" + TypesDescription)
             .Accepts<Stream>("multipart/form-data", "text/csv", "application/octet-stream");
+
+        MapConversion(app, "/api/convert/c/base64-csv-to-zstd-parquet", "c", NativeInputFormat.Base64Csv, core: true)
+            .WithName("ConvertBase64CsvToZstdParquetWithC").WithSummary("Convert Base64-encoded CSV to ZSTD Parquet with the C engine")
+            .WithDescription("The Base64 CSV route, converted by the C library (`csvparquet`) instead of the Rust one: the same output types, values and error messages. The body is decoded while it is received.\n\n" + TypesDescription)
+            .Accepts<string>("text/plain", "application/octet-stream");
+
+        MapConversion(app, "/api/convert/c/csv-to-zstd-parquet", "c", NativeInputFormat.Csv, core: true)
+            .WithName("ConvertCsvToZstdParquetWithC").WithSummary("Convert a CSV file to ZSTD Parquet with the C engine")
+            .WithDescription("The CSV route, converted by the C library (`csvparquet`) instead of the Rust one: the same output types, values and error messages. Send UTF-8 CSV with a header row (RFC 4180 quoting), raw or as one .csv file in the multipart form field named file. Use `delimiter` for `;`, `|` or `tab`.\n\n" + TypesDescription)
+            .Accepts<Stream>("multipart/form-data", "text/csv", "application/octet-stream");
     }
 
-    /// <summary>Opt-in benchmark routes comparing the Rust library with DuckDB on the same uploads.</summary>
+    /// <summary>Opt-in benchmark routes comparing the C and Rust libraries with DuckDB on the same uploads.</summary>
     public static void MapNativeComparison(this WebApplication app)
     {
-        foreach (var engine in new[] { "duckdb", "rust" })
+        foreach (var engine in new[] { "duckdb", "rust", "c" })
         foreach (var format in Enum.GetValues<NativeInputFormat>())
         {
+            if (engine == "c" && format == NativeInputFormat.Json) continue; // the C library converts CSV only
             var slug = format.ToString().ToLowerInvariant();
             MapConversion(app, $"/api/convert/{engine}/{slug}-to-parquet", engine, format, core: false);
         }
@@ -70,9 +82,9 @@ internal static class NativeConversionEndpoints
     private static RouteHandlerBuilder MapConversion(WebApplication app, string path, string engine,
         NativeInputFormat format, bool core)
     {
-        var route = app.MapPost(path, (HttpContext http, ParquetConverter duck, RustParquetConverter rust,
+        var route = app.MapPost(path, (HttpContext http, ParquetConverter duck, RustParquetConverter rust, CParquetConverter c,
                 IOptions<ConversionOptions> options, ILoggerFactory logs, int? level, string? delimiter) =>
-                ConvertAsync(http, options.Value, duck, rust, engine, format, core, level ?? 3, delimiter,
+                ConvertAsync(http, options.Value, duck, rust, c, engine, format, core, level ?? 3, delimiter,
                     logs.CreateLogger(typeof(NativeConversionEndpoints).FullName!)))
             .WithTags("ZSTD conversion")
             .RequireRateLimiting(ConvertEndpoint.RateLimiterPolicy)
@@ -156,8 +168,8 @@ internal static class NativeConversionEndpoints
         Results.Problem(statusCode: status, title: title, detail: detail);
 
     private static async Task<IResult> ConvertAsync(HttpContext http, ConversionOptions options, ParquetConverter duck,
-        RustParquetConverter rust, string engine, NativeInputFormat format, bool core, int level, string? delimiterText,
-        ILogger logger)
+        RustParquetConverter rust, CParquetConverter c, string engine, NativeInputFormat format, bool core, int level,
+        string? delimiterText, ILogger logger)
     {
         var ct = http.RequestAborted;
         if (level is < 1 or > 22) return Problem(400, "Invalid compression level", "level must be between 1 and 22.");
@@ -165,7 +177,7 @@ internal static class NativeConversionEndpoints
         string? delimiter = null;
         if (delimiterText is not null)
         {
-            if (format == NativeInputFormat.Json || engine != "rust")
+            if (format == NativeInputFormat.Json || engine == "duckdb")
                 return Problem(400, "Invalid option", "delimiter only applies to CSV uploads.");
             delimiter = delimiterText.Equals("tab", StringComparison.OrdinalIgnoreCase) || delimiterText == "\\t" ? "\t" : delimiterText;
             if (delimiter.Length != 1 || delimiter[0] > 127 || delimiter[0] is '"' or '\r' or '\n')
@@ -209,6 +221,13 @@ internal static class NativeConversionEndpoints
         {
             try { schema = JsonConvertEndpoint.ParseSchema(header.ToString()); }
             catch (JsonException) { return Problem(400, "Invalid X-Parquet-Schema", "Send a JSON object mapping column names to DuckDB type names."); }
+
+            // Both native libraries use these type rules, so a bad type is a 400 before the upload is read.
+            if (engine != "duckdb")
+            {
+                try { _ = CParquetConverter.ParseSchema(schema); }
+                catch (NativeConversionException ex) { return Problem(400, "Invalid conversion options", ex.Message); }
+            }
         }
 
         var stem = Path.Combine(options.WorkDirectory, $"native-{Guid.NewGuid():N}");
@@ -251,10 +270,14 @@ internal static class NativeConversionEndpoints
             var uploadMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
 
             NativeConversionResult? result = null;
-            var time = engine == "rust"
-                ? await duck.RunInConversionSlotAsync(async () =>
-                    result = await rust.ConvertAsync(input, output, format, NativeOptions(level, delimiter, schema), ct), ct)
-                : await duck.ExportZstdAsync(SelectInput(input, format, json, schema), output, level, ct);
+            var time = engine switch
+            {
+                "rust" => await duck.RunInConversionSlotAsync(async () =>
+                    result = await rust.ConvertAsync(input, output, format, NativeOptions(level, delimiter, schema), ct), ct),
+                "c" => await duck.RunInConversionSlotAsync(async () =>
+                    result = await c.ConvertAsync(input, output, level, delimiter, schema, ct), ct),
+                _ => await duck.ExportZstdAsync(SelectInput(input, format, json, schema), output, level, ct)
+            };
             if (time is not { } elapsed)
                 return ConvertEndpoint.ServerBusy(http,
                     $"All {options.EffectiveMaxConcurrentConversions} conversion slots were busy for {options.ConversionQueueTimeoutSeconds} seconds.");
@@ -271,8 +294,10 @@ internal static class NativeConversionEndpoints
             {
                 headers[RowsHeader] = result.Rows.ToString(CultureInfo.InvariantCulture);
                 // The default encoder escapes non-ASCII and control characters, so the value is a valid header.
-                var written = JsonSerializer.Serialize(result.Columns.ToDictionary(c => c.Name, c => c.Type));
-                if (written.Length <= MaxSchemaHeaderLength) headers[SchemaHeader] = written;
+                var written = result.Columns is { } columns
+                    ? JsonSerializer.Serialize(columns.ToDictionary(column => column.Name, column => column.Type))
+                    : null;
+                if (written is { Length: <= MaxSchemaHeaderLength }) headers[SchemaHeader] = written;
             }
 
             logger.LogInformation(

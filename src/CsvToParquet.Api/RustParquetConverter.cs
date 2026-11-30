@@ -12,8 +12,23 @@ internal enum NativeInputFormat { Json = 0, Csv = 1, Base64Csv = 2 }
 /// <summary>A column of the written file, with its DuckDB type name.</summary>
 public sealed record NativeColumn(string Name, string Type);
 
-/// <summary>What the native converter wrote.</summary>
-public sealed record NativeConversionResult(long Rows, int RowGroups, IReadOnlyList<NativeColumn> Columns);
+/// <summary>What a native converter wrote.</summary>
+/// <param name="Columns">The written schema, or null when it was too long for the summary (thousands of columns).</param>
+public sealed record NativeConversionResult(long Rows, int RowGroups, IReadOnlyList<NativeColumn>? Columns)
+{
+    /// <summary>Reads the JSON summary both native libraries return: <c>{"rows":N,"rowGroups":N,"columns":[...]}</c>.</summary>
+    internal static NativeConversionResult Parse(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+        var columns = root.TryGetProperty("columns", out var list)
+            ? list.EnumerateArray()
+                .Select(c => new NativeColumn(c.GetProperty("name").GetString()!, c.GetProperty("type").GetString()!))
+                .ToList()
+            : null;
+        return new NativeConversionResult(root.GetProperty("rows").GetInt64(), root.GetProperty("rowGroups").GetInt32(), columns);
+    }
+}
 
 /// <summary>A conversion the native library refused: 422 when the data cannot be converted, 400 when the options are unusable.</summary>
 public sealed class NativeConversionException(int statusCode, string message) : Exception(message)
@@ -43,7 +58,8 @@ internal sealed unsafe class RustParquetConverter
     public RustParquetConverter(IOptions<ConversionOptions> options, IConfiguration configuration, ILogger<RustParquetConverter> logger)
     {
         var settings = options.Value;
-        var candidates = Candidates(settings.NativeLibraryPath ?? configuration["NativeComparison:LibraryPath"]).ToList();
+        var candidates = NativeLibraryLocator.Candidates(
+            settings.NativeLibraryPath ?? configuration["NativeComparison:LibraryPath"], "finance_parquet").ToList();
         LibraryPath = candidates.FirstOrDefault(File.Exists)
             ?? throw new InvalidOperationException(
                 "The native Parquet library was not found. Deploy the whole publish folder, including runtimes/<rid>/native, " +
@@ -68,35 +84,6 @@ internal sealed unsafe class RustParquetConverter
         var configure = (delegate* unmanaged[Cdecl]<int, int>)NativeLibrary.GetExport(library, "fp_configure");
         Threads = configure(settings.NativeThreads);
         logger.LogInformation("Native Parquet converter ready: {Path}, {Threads} worker threads", LibraryPath, Threads);
-    }
-
-    /// <summary>The configured path, else the bundled library for this OS and process architecture, else one beside the app.</summary>
-    /// <remarks>
-    /// The portable RID (win-x64, linux-x64, ...) is derived from the OS and architecture rather than taken from
-    /// <see cref="RuntimeInformation.RuntimeIdentifier"/>, which is a distro-specific RID such as <c>ubuntu.24.04-x64</c>
-    /// on Linux distributions' own .NET builds and would miss the bundled file.
-    /// </remarks>
-    private static IEnumerable<string> Candidates(string? configured)
-    {
-        if (!string.IsNullOrWhiteSpace(configured))
-        {
-            yield return Path.GetFullPath(configured, AppContext.BaseDirectory);
-            yield break;
-        }
-
-        var file = OperatingSystem.IsWindows() ? "finance_parquet.dll"
-            : OperatingSystem.IsMacOS() ? "libfinance_parquet.dylib"
-            : "libfinance_parquet.so";
-        var os = OperatingSystem.IsWindows() ? "win" : OperatingSystem.IsMacOS() ? "osx" : "linux";
-        var arch = RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
-        var portable = $"{os}-{arch}";
-        yield return Path.Combine(AppContext.BaseDirectory, "runtimes", portable, "native", file);
-        if (!string.Equals(RuntimeInformation.RuntimeIdentifier, portable, StringComparison.OrdinalIgnoreCase))
-        {
-            yield return Path.Combine(AppContext.BaseDirectory, "runtimes", RuntimeInformation.RuntimeIdentifier, "native", file);
-        }
-
-        yield return Path.Combine(AppContext.BaseDirectory, file);
     }
 
     /// <summary>Converts <paramref name="input"/> (CSV or JSON) to a new ZSTD Parquet file at <paramref name="output"/>.</summary>
@@ -138,7 +125,7 @@ internal sealed unsafe class RustParquetConverter
         var detail = Encoding.UTF8.GetString(message, 0, length < 0 ? message.Length : length);
         return status switch
         {
-            0 => ParseSummary(detail),
+            0 => NativeConversionResult.Parse(detail),
             1 => throw new NativeConversionException(StatusCodes.Status422UnprocessableEntity, detail),
             3 => throw new OperationCanceledException(ct),
             4 => throw new NativeConversionException(StatusCodes.Status400BadRequest, detail),
@@ -155,15 +142,5 @@ internal sealed unsafe class RustParquetConverter
         var bytes = new byte[Encoding.UTF8.GetByteCount(value) + 1];
         Encoding.UTF8.GetBytes(value, bytes);
         return bytes;
-    }
-
-    private static NativeConversionResult ParseSummary(string json)
-    {
-        using var document = JsonDocument.Parse(json);
-        var root = document.RootElement;
-        var columns = root.GetProperty("columns").EnumerateArray()
-            .Select(c => new NativeColumn(c.GetProperty("name").GetString()!, c.GetProperty("type").GetString()!))
-            .ToList();
-        return new NativeConversionResult(root.GetProperty("rows").GetInt64(), root.GetProperty("rowGroups").GetInt32(), columns);
     }
 }

@@ -73,20 +73,43 @@ A strict CSV parser and a zero-copy strict JSON parser replace arrow-csv and arr
 
 On a 4-core, 16 GB Linux container, end to end over HTTP:
 
-| | Before | After |
-|---|---:|---:|
-| 500 MB CSV, ZSTD route | 12.02 s | **1.91 s** |
-| 500 MB CSV as Base64 | 13.47 s | **1.74 s** |
-| 210 MB JSON | 3.87 s | **0.95 s** |
-| 500 MB CSV, DuckDB `/api/convert` | 3.06 s (sampled types) | 9.17 s (every row) |
+| | Before | After (Rust route) | After (C route) |
+|---|---:|---:|---:|
+| 500 MB CSV, ZSTD route | 12.02 s | **1.66 s** | **1.60 s** |
+| 500 MB CSV as Base64 | 13.47 s | **1.69 s** | **1.66 s** |
+| 210 MB JSON | 3.87 s | **0.81 s** | — |
+| 500 MB CSV, DuckDB `/api/convert` | 2.46 s (sampled types) | 7.64 s (every row) | |
 
-Every value of the 3.9M-row, 500 MB conversion matched the source; CSV, JSON and NDJSON of the same data produced identical Parquet. DuckDB-WASM 1.32.0 in headless Chromium read every inferred type, nested columns and a 100 MB file with exact values. Heap use stays flat as payloads grow.
+("Before" was measured in an earlier session; the rest were re-measured together after the C engine was added.) Every value of the 3.9M-row, 500 MB conversion matched the source; CSV, JSON and NDJSON of the same data produced identical Parquet. DuckDB-WASM 1.32.0 in headless Chromium read every inferred type, nested columns and a 100 MB file with exact values. Heap use stays flat as payloads grow.
 
 Tests: 147 .NET tests (including real-Kestrel 100 MB uploads to the CSV and Base64 routes with an exact-sum check, CORS, and a property test of the Base64 decoder against `Convert.FromBase64String` over every buffer and read size), 22 Rust tests, and Codex's 7 Python HTTP tests against the comparison routes, all passing.
 
+## Follow-up: the C engine
+
+A second native engine, `csvparquet` (`native/csv-parquet-c`, portable C11 with zstd as its only dependency), now serves `/api/convert/c/csv-to-zstd-parquet` and `/api/convert/c/base64-csv-to-zstd-parquet`. It ports the Rust library's CSV path with the same type rules, exact conversions and error messages, and writes the Parquet file itself (Thrift footer, RLE/bit-packed definition levels, dictionary pages, ZSTD pages, statistics). The host memory-maps the upload, passes it in as one span and receives the file through a write callback, so the library does no I/O. `CParquetConverter` loads it at start-up with an ABI check, like the Rust library.
+
+Building it surfaced four defects, three of which the Rust library shared:
+
+- **Which error was reported depended on chunking.** Each chunk validated its UTF-8 before parsing, so a file with invalid UTF-8 late and a syntax or conversion error earlier reported one or the other depending on chunk size, and so on file size and core count. Both engines now validate every chunk's UTF-8 in a pass before any record is parsed. The fuzzer found this in its first minute by comparing chunked parses with serial ones.
+- **A wide CSV's success was reported as a 422.** The JSON summary passed back in a 64 KiB buffer was truncated for files with roughly 1,500 or more columns, the API failed to parse it and answered 422. Both engines now leave out the column list when it would not fit, and the API omits `X-Parquet-Schema`, which could not have held it anyway.
+- **One nanosecond timestamp read back as `infinity`.** DuckDB reserves the largest and smallest 64-bit values for +/-infinity, so `2262-04-11 23:47:16.854775807`, the last `TIMESTAMP_NS` instant, came back from DuckDB-WASM as `infinity`. Both engines now treat those instants as outside the range, so such a column stays text.
+- **The C build script could ship a broken Windows DLL.** A compile error (MinGW checks `%zu` against `msvcrt`'s printf) went unnoticed inside a command substitution and the DLL linked without its exports. The script now stops on any error, checks each binary's exports, and the MinGW build uses MinGW's C99 printf so `%zu` formats correctly at run time.
+
+Verification of the C engine:
+
+- 1,876 unit checks under ASan and UBSan, including chunked-versus-serial parses at every chunk size from one byte.
+- About 45 minutes of libFuzzer on 3 workers after the fix (2.7 million inputs), with the same chunked-versus-serial property plus Parquet framing, failing-writer and cancellation checks.
+- Correctly rounded float parsing against Python on about 1.27 million literals.
+- Statistics checked against the data of every row group.
+- 3,200 randomized files converted by both engines with identical statuses, messages, schemas and values.
+- DuckDB-WASM 1.4.3 in headless Chromium read every type from the C output with exact values.
+- .NET tests running the accuracy suite and a 100 MB Kestrel upload against both engines.
+
+Speed: profiling showed 128-bit arithmetic in decimal parsing, byte-at-a-time quote counting and field scanning as the gaps to Rust. With a 64-bit decimal fast path, eight-byte quote counting and SSE2 field scanning, the C library converts the 500 MB CSV in 0.99-1.07 s against Rust's 1.03 s. End to end over HTTP the two routes are within a few percent of each other, and the C route peaks at 131 MB of anonymous memory against Rust's 194 MB. Both are 4-5x faster than DuckDB reading every row. The README lists what else makes the service faster without giving up accuracy.
+
 ## Not verified here, and follow-ups
 
-- The Windows DLLs were cross-compiled and inspected but not executed (Wine does not run in the build container). Run `dotnet test -c Release` on the Windows/IIS host once.
+- The Windows DLLs, Rust and C, were cross-compiled and inspected but not executed (Wine does not run in the build container), so the C library's Win32 threading code has only been compiled. Run `dotnet test -c Release` on the Windows/IIS host once.
 - IIS itself was not exercised; the publish output (`web.config` in-process, 4 GB request limit, `runtimes\win-x64\native\finance_parquet.dll`) was checked.
 - `PERFORMANCE_REPORT.md` and `benchmarks/rust-comparison/` describe the previous converter and the browser benchmark; they were not re-run.
 - Open from the original plan: the 507 check is per request, so simultaneous uploads all pass it against the same free space (plan task 10.10).

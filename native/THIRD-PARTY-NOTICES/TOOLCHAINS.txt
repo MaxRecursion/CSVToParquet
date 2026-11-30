@@ -12,3 +12,16 @@ win-arm64  aarch64-pc-windows-gnullvm, Rust 1.97.0, Zig 0.17.1 as the C compiler
 linux-x64  x86_64-unknown-linux-gnu targeting glibc 2.28, Rust 1.97.0, Zig 0.17.1 via cargo-zigbuild.
 
 The crate licenses under crates/ cover every crate linked into these binaries (cargo tree -e normal).
+
+Toolchains used for the bundled csvparquet 1.0.0 (C) binaries
+=============================================================
+
+All three compile zstd 1.6.0 into the library (csvparquet/zstd-LICENSE.txt, BSD).
+
+win-x64    MinGW-w64 GCC 13 (Ubuntu 24.04 mingw-w64 11.0.1) with __USE_MINGW_ANSI_STDIO=1. Statically links
+           libgcc under the GCC Runtime Library Exception (rust/GCC-exception-3.1.txt, rust/GPL-3.0-or-later.txt)
+           and parts of the MinGW-w64 runtime (llvm-mingw/COPYING.MinGW-w64-runtime.txt). Imports only
+           kernel32 and msvcrt.
+win-arm64  Zig 0.17.1 (clang, aarch64-windows-gnu), which bundles the MinGW-w64 runtime and LLVM compiler-rt
+           (llvm-mingw/LICENSE.TXT and the MinGW-w64 files above). Imports kernel32 and the Universal CRT.
+linux-x64  Zig 0.17.1 (clang, x86_64-linux-gnu.2.28). Needs glibc 2.28 or later.

@@ -7,13 +7,19 @@ using DuckDB.NET.Data;
 namespace CsvToParquet.Api.Tests;
 
 /// <summary>
-/// Values must come back exactly as sent, on every route, read back with DuckDB (the engine the Blazor client queries with).
+/// Values must come back exactly as sent, on every route and from both native engines (Rust and C), read back with DuckDB
+/// (the engine the Blazor client queries with).
 /// </summary>
 public sealed class AccuracyTests(TestApp app) : IClassFixture<TestApp>
 {
     private const string CsvRoute = "/api/convert/csv-to-zstd-parquet";
     private const string Base64Route = "/api/convert/base64-csv-to-zstd-parquet";
     private const string JsonRoute = "/api/convert/json-to-zstd-parquet";
+    private const string CCsvRoute = "/api/convert/c/csv-to-zstd-parquet";
+    private const string CBase64Route = "/api/convert/c/base64-csv-to-zstd-parquet";
+
+    /// <summary>The CSV route of each engine.</summary>
+    private static readonly string[] CsvRoutes = [CsvRoute, CCsvRoute];
 
     /// <summary>Each case: the column's values as CSV text and the DuckDB type the column must get.</summary>
     public static TheoryData<string, string[], string> InferenceCases => new()
@@ -43,7 +49,7 @@ public sealed class AccuracyTests(TestApp app) : IClassFixture<TestApp>
     public async Task CsvAndBase64_InferLosslessTypes(string column, string[] values, string expectedType)
     {
         var csv = $"id,{column}\n" + string.Concat(values.Select((v, i) => $"{i},{v}\n"));
-        foreach (var route in new[] { CsvRoute, Base64Route })
+        foreach (var route in new[] { CsvRoute, Base64Route, CCsvRoute, CBase64Route })
         {
             using var response = await PostAsync(route, csv);
             await TestApp.InspectParquetAsync(response, path =>
@@ -63,7 +69,7 @@ public sealed class AccuracyTests(TestApp app) : IClassFixture<TestApp>
         var csv = new StringBuilder("v,code\n");
         for (var i = 0; i < 30_000; i++) csv.Append(i).Append(',').Append(i + 1).Append('\n');
         csv.Append("12.5,007\n");
-        foreach (var route in new[] { CsvRoute, "/api/convert" })
+        foreach (var route in new[] { CsvRoute, CCsvRoute, "/api/convert" })
         {
             using var response = await PostAsync(route, csv.ToString());
             await TestApp.InspectParquetAsync(response, path =>
@@ -109,18 +115,23 @@ public sealed class AccuracyTests(TestApp app) : IClassFixture<TestApp>
             {"id":1,"amount":10.50,"day":"2025-01-01","label":"a"}
             {"id":2,"amount":-3.25,"day":"2025-02-28","label":"b"}
             """;
-        Dictionary<string, string>? fromCsv = null, fromJson = null;
+        Dictionary<string, string>? fromCsv = null, fromC = null, fromJson = null;
         using (var response = await PostAsync(CsvRoute, csv))
             await TestApp.InspectParquetAsync(response, path => fromCsv = TestApp.ParquetColumnTypes(path));
+        using (var response = await PostAsync(CCsvRoute, csv))
+            await TestApp.InspectParquetAsync(response, path => fromC = TestApp.ParquetColumnTypes(path));
         using (var response = await PostAsync(JsonRoute, ndjson, "application/x-ndjson"))
             await TestApp.InspectParquetAsync(response, path => fromJson = TestApp.ParquetColumnTypes(path));
         Assert.Equal(fromCsv, fromJson);
+        Assert.Equal(fromCsv, fromC);
     }
 
-    [Fact]
-    public async Task DeclaredSchema_NeverRounds_AndExplainsWhere()
+    [Theory]
+    [InlineData(CsvRoute)]
+    [InlineData(CCsvRoute)]
+    public async Task DeclaredSchema_NeverRounds_AndExplainsWhere(string route)
     {
-        using var response = await PostAsync(CsvRoute, "id,amount\n1,1.20\n2,1.235\n",
+        using var response = await PostAsync(route, "id,amount\n1,1.20\n2,1.235\n",
             schema: """{"id":"BIGINT","amount":"DECIMAL(10,2)"}""");
         Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
         var problem = await Problem(response);
@@ -136,11 +147,18 @@ public sealed class AccuracyTests(TestApp app) : IClassFixture<TestApp>
     [InlineData("id,ID\n1,2\n", "repeats")]
     public async Task MalformedCsv_Returns422WithLocation(string csv, string expected)
     {
-        using var response = await PostAsync(CsvRoute, csv);
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
-        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
-        Assert.Contains(expected, await Problem(response));
-        Assert.Empty(await app.WaitForEmptyWorkDirectoryAsync());
+        var details = new List<string>();
+        foreach (var route in CsvRoutes)
+        {
+            using var response = await PostAsync(route, csv);
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+            Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+            details.Add(await Problem(response));
+            Assert.Contains(expected, details[^1]);
+            Assert.Empty(await app.WaitForEmptyWorkDirectoryAsync());
+        }
+
+        Assert.Equal(details[0], details[1]); // both engines explain the problem in the same words
     }
 
     [Fact]
@@ -149,9 +167,12 @@ public sealed class AccuracyTests(TestApp app) : IClassFixture<TestApp>
         using var content = new ByteArrayContent([.. "id,name\n1,"u8, 0xFF, (byte)'\n']);
         content.Headers.ContentType = new MediaTypeHeaderValue("text/csv");
         using var client = app.CreateClient();
-        using var response = await client.PostAsync(CsvRoute, content);
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
-        Assert.Contains("UTF-8", await Problem(response));
+        foreach (var route in CsvRoutes)
+        {
+            using var response = await client.PostAsync(route, content);
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+            Assert.Contains("UTF-8", await Problem(response));
+        }
     }
 
     [Theory]
@@ -160,12 +181,15 @@ public sealed class AccuracyTests(TestApp app) : IClassFixture<TestApp>
     [InlineData("|", "id|amount\n1|2,5\n")]
     public async Task Delimiter_IsConfigurable(string delimiter, string csv)
     {
-        using var response = await PostAsync($"{CsvRoute}?delimiter={Uri.EscapeDataString(delimiter)}", csv);
-        await TestApp.InspectParquetAsync(response, path =>
+        foreach (var route in CsvRoutes)
         {
-            Assert.Equal("VARCHAR", TestApp.ParquetColumnTypes(path)["amount"]);
-            Assert.Equal("2,5", Query(path, "SELECT amount FROM read_parquet('{0}')"));
-        });
+            using var response = await PostAsync($"{route}?delimiter={Uri.EscapeDataString(delimiter)}", csv);
+            await TestApp.InspectParquetAsync(response, path =>
+            {
+                Assert.Equal("VARCHAR", TestApp.ParquetColumnTypes(path)["amount"]);
+                Assert.Equal("2,5", Query(path, "SELECT amount FROM read_parquet('{0}')"));
+            });
+        }
     }
 
     [Theory]
@@ -173,6 +197,8 @@ public sealed class AccuracyTests(TestApp app) : IClassFixture<TestApp>
     [InlineData(CsvRoute + "?delimiter=ab", "text/csv")]
     [InlineData(CsvRoute + "?delimiter=%22", "text/csv")]
     [InlineData(JsonRoute + "?delimiter=;", "application/json")]
+    [InlineData(CCsvRoute + "?level=23", "text/csv")]
+    [InlineData(CCsvRoute + "?delimiter=%0A", "text/csv")]
     public async Task BadOptions_Return400(string route, string media)
     {
         using var response = await PostAsync(route, media == "text/csv" ? "id\n1\n" : "[{\"id\":1}]", media);
@@ -180,12 +206,23 @@ public sealed class AccuracyTests(TestApp app) : IClassFixture<TestApp>
         Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
     }
 
-    [Fact]
-    public async Task UnsupportedSchemaType_Returns400()
+    [Theory]
+    [InlineData("""{"id":"BLOB"}""", "unsupported type \"BLOB\"")]
+    [InlineData("""{"id":"DECIMAL(39,2)"}""", "DECIMAL needs precision 1-38")]
+    [InlineData("""{"id":"DECIMAL(5,6)"}""", "DECIMAL needs precision 1-38")]
+    [InlineData("""{"id":"DECIMAL(x,2)"}""", "bad DECIMAL precision")]
+    public async Task UnsupportedSchemaType_Returns400(string schema, string expected)
     {
-        using var response = await PostAsync(CsvRoute, "id\n1\n", schema: """{"id":"BLOB"}""");
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-        Assert.Contains("BLOB", await Problem(response));
+        var details = new List<string>();
+        foreach (var route in CsvRoutes)
+        {
+            using var response = await PostAsync(route, "id\n1\n", schema: schema);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            details.Add(await Problem(response));
+            Assert.Contains(expected, details[^1]);
+        }
+
+        Assert.Equal(details[0], details[1]);
     }
 
     [Fact]
@@ -200,26 +237,30 @@ public sealed class AccuracyTests(TestApp app) : IClassFixture<TestApp>
             csv.Append(i).Append(',').Append(amount.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
         }
 
-        using var response = await PostAsync(CsvRoute, csv.ToString());
-        await TestApp.InspectParquetAsync(response, path =>
+        foreach (var route in CsvRoutes)
         {
-            Assert.Equal(total.ToString("F2", System.Globalization.CultureInfo.InvariantCulture),
-                Query(path, "SELECT sum(amount)::VARCHAR FROM read_parquet('{0}')"));
-            Assert.Equal("0", Query(path,
-                "SELECT count(*)::VARCHAR FROM read_parquet('{0}', file_row_number = true) WHERE id <> file_row_number"));
-            Assert.True(long.Parse(Query(path, "SELECT count(*)::VARCHAR FROM parquet_metadata('{0}') WHERE column_id = 0")) > 1);
-        });
+            using var response = await PostAsync(route, csv.ToString());
+            await TestApp.InspectParquetAsync(response, path =>
+            {
+                Assert.Equal(total.ToString("F2", System.Globalization.CultureInfo.InvariantCulture),
+                    Query(path, "SELECT sum(amount)::VARCHAR FROM read_parquet('{0}')"));
+                Assert.Equal("0", Query(path,
+                    "SELECT count(*)::VARCHAR FROM read_parquet('{0}', file_row_number = true) WHERE id <> file_row_number"));
+                Assert.True(long.Parse(Query(path, "SELECT count(*)::VARCHAR FROM parquet_metadata('{0}') WHERE column_id = 0")) > 1);
+            });
+        }
     }
 
     private async Task<HttpResponseMessage> PostAsync(string route, string body, string media = "text/csv", string? schema = null)
     {
         var client = app.CreateClient();
-        var payload = route.StartsWith(Base64Route, StringComparison.Ordinal)
+        var base64 = route.Contains("/base64-csv-", StringComparison.Ordinal);
+        var payload = base64
             ? Convert.ToBase64String(Encoding.UTF8.GetBytes(body), Base64FormattingOptions.InsertLineBreaks)
             : body;
         using var request = new HttpRequestMessage(HttpMethod.Post, route)
         {
-            Content = new StringContent(payload, Encoding.UTF8, route.StartsWith(Base64Route, StringComparison.Ordinal) ? "text/plain" : media)
+            Content = new StringContent(payload, Encoding.UTF8, base64 ? "text/plain" : media)
         };
         if (schema is not null) request.Headers.Add("X-Parquet-Schema", schema);
         return await client.SendAsync(request);

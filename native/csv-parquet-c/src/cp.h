@@ -1,0 +1,306 @@
+/* Internal declarations shared by the csvparquet sources. */
+#ifndef CP_INTERNAL_H
+#define CP_INTERNAL_H
+
+#include <limits.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "csvparquet.h"
+
+#if defined(__FLT_EVAL_METHOD__) && __FLT_EVAL_METHOD__ != 0
+#error "csvparquet needs IEEE double arithmetic without excess precision (x64 or ARM64)"
+#endif
+
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "csvparquet writes little-endian Parquet values directly and needs a little-endian target"
+#endif
+
+#define CP_MSG 600
+#define CP_DEFAULT_ROW_GROUP_ROWS 122880
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * Errors
+ * ------------------------------------------------------------------------------------------------------------- */
+typedef struct cp_error {
+    int code;
+    char msg[CP_MSG];
+} cp_error;
+
+/* MinGW GCC builds use MinGW's own C99 printf (__USE_MINGW_ANSI_STDIO=1, see build.sh), checked as gnu_printf. */
+#if defined(__MINGW32__) && !defined(__clang__)
+#define CP_PRINTF(f, a) __attribute__((format(gnu_printf, f, a)))
+#elif defined(__GNUC__)
+#define CP_PRINTF(f, a) __attribute__((format(printf, f, a)))
+#else
+#define CP_PRINTF(f, a)
+#endif
+
+void cp_fail(cp_error *e, int code, const char *fmt, ...) CP_PRINTF(3, 4);
+#define CP_OOM(e) cp_fail((e), CP_INTERNAL, "out of memory")
+
+/* Appends `value` to `out` as a quoted, escaped, length-limited preview for error messages. */
+void cp_preview(char *out, size_t cap, const uint8_t *value, size_t n);
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * Growable byte buffer with a sticky failure flag: callers write freely and check `failed` once.
+ * ------------------------------------------------------------------------------------------------------------- */
+typedef struct cp_buf {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+    int failed;
+} cp_buf;
+
+int cp_buf_reserve(cp_buf *b, size_t extra); /* 0 on success; -1 sets failed */
+void cp_buf_free(cp_buf *b);
+static inline void cp_buf_put(cp_buf *b, const void *p, size_t n) {
+    if (n == 0 || cp_buf_reserve(b, n) != 0) return;
+    memcpy(b->data + b->len, p, n);
+    b->len += n;
+}
+static inline void cp_buf_byte(cp_buf *b, uint8_t v) {
+    if (cp_buf_reserve(b, 1) != 0) return;
+    b->data[b->len++] = v;
+}
+static inline void cp_buf_u32le(cp_buf *b, uint32_t v) {
+    uint8_t t[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
+    cp_buf_put(b, t, 4);
+}
+
+/* Multiplication and addition of sizes with overflow detection (return 0 on overflow). */
+static inline int cp_mul_size(size_t a, size_t b, size_t *out) {
+    if (a != 0 && b > SIZE_MAX / a) return 0;
+    *out = a * b;
+    return 1;
+}
+void *cp_alloc_array(size_t count, size_t size);                     /* malloc with overflow check */
+void *cp_grow_array(void *p, size_t *cap, size_t need, size_t size); /* realloc to >= need; NULL on failure */
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * Arena of fixed blocks: pointers stay valid until cp_arena_free.
+ * ------------------------------------------------------------------------------------------------------------- */
+typedef struct cp_arena_block cp_arena_block;
+typedef struct cp_arena {
+    cp_arena_block *head;
+    size_t used;
+    size_t size;
+} cp_arena;
+uint8_t *cp_arena_alloc(cp_arena *a, size_t n);
+void cp_arena_free(cp_arena *a);
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * 128-bit two's-complement integers for DECIMAL(19..38).
+ * ------------------------------------------------------------------------------------------------------------- */
+typedef struct cp_i128 {
+    uint64_t lo;
+    uint64_t hi; /* two's complement high word */
+} cp_i128;
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * Types
+ * ------------------------------------------------------------------------------------------------------------- */
+typedef struct cp_type {
+    int kind; /* enum cp_kind */
+    int precision;
+    int scale;
+} cp_type;
+
+/* Writes the DuckDB name of a type, such as DECIMAL(18,2). */
+void cp_type_name(cp_type t, char *out, size_t cap);
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * Lossless type inference (identical rules to the Rust converter).
+ * ------------------------------------------------------------------------------------------------------------- */
+typedef struct cp_infer {
+    uint16_t bits;
+    uint8_t seen;
+    uint8_t int_digits;
+    uint8_t scale;
+    uint8_t frac;
+    uint8_t ns_overflow;
+    uint8_t reserved;
+} cp_infer;
+
+void cp_infer_init(cp_infer *s);
+void cp_infer_text(cp_infer *s, const uint8_t *v, size_t n);
+void cp_infer_merge(cp_infer *into, const cp_infer *from);
+cp_type cp_infer_finish(const cp_infer *s);
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * Exact scalar parsers. Each returns 0 on success, or writes the end of an error sentence to `why`.
+ * ------------------------------------------------------------------------------------------------------------- */
+int cp_parse_bool(const uint8_t *s, size_t n, uint8_t *out);
+int cp_parse_decimal(const uint8_t *s, size_t n, int precision, int scale, cp_i128 *out, const char **why);
+int cp_parse_integer(const uint8_t *s, size_t n, int64_t min, int64_t max, int64_t *out, const char **why);
+int cp_parse_double(const uint8_t *s, size_t n, double *out, const char **why);
+int cp_parse_float(const uint8_t *s, size_t n, float *out, const char **why);
+int cp_parse_date(const uint8_t *s, size_t n, int32_t *days);
+int cp_parse_time(const uint8_t *s, size_t n, int64_t *nanos, int *frac_digits);
+
+typedef struct cp_timestamp {
+    int64_t seconds;
+    uint32_t nanos;
+    int frac_digits;
+    int has_offset;
+} cp_timestamp;
+int cp_parse_timestamp(const uint8_t *s, size_t n, cp_timestamp *t);
+int cp_parse_timestamp_or_date(const uint8_t *s, size_t n, cp_timestamp *t);
+int cp_timestamp_micros(const cp_timestamp *t, int64_t *out);
+int cp_timestamp_nanos(const cp_timestamp *t, int64_t *out);
+
+/* Exact decimal-to-binary conversion (floatparse.c). `digits` holds `ndigits` ASCII digits with no leading zeros
+   (ndigits == 0 means zero), the value is digits x 10^exp10. `truncated` means nonzero digits were dropped after
+   `ndigits`. Returns 0 on success, -1 if the result overflows. mantissa_bits is 53 (double) or 24 (float). */
+int cp_decimal_to_binary(const char *digits, int ndigits, int64_t exp10, int truncated, int mantissa_bits,
+                         double *out);
+
+/* Strict JSON-grammar parse used by inference: finite, exact-round-trip doubles only. */
+int cp_shape_double(const uint8_t *s, size_t n, double *out);
+
+/* UTF-8: the length of the longest valid prefix (n when the whole input is valid). */
+size_t cp_utf8_valid_prefix(const uint8_t *s, size_t n);
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * Thrift compact protocol writer (enough for Parquet metadata).
+ * ------------------------------------------------------------------------------------------------------------- */
+#define TH_BOOL_TRUE 1
+#define TH_BOOL_FALSE 2
+#define TH_BYTE 3
+#define TH_I16 4
+#define TH_I32 5
+#define TH_I64 6
+#define TH_BINARY 8
+#define TH_LIST 9
+#define TH_STRUCT 12
+
+typedef struct cp_thrift {
+    cp_buf *out;
+    int16_t last[32];
+    int depth;
+} cp_thrift;
+
+void th_init(cp_thrift *t, cp_buf *out);
+void th_field_i32(cp_thrift *t, int16_t id, int32_t v);
+void th_field_i64(cp_thrift *t, int16_t id, int64_t v);
+void th_field_i16(cp_thrift *t, int16_t id, int16_t v);
+void th_field_byte(cp_thrift *t, int16_t id, int8_t v);
+void th_field_bool(cp_thrift *t, int16_t id, int v);
+void th_field_binary(cp_thrift *t, int16_t id, const void *p, size_t n);
+void th_field_struct(cp_thrift *t, int16_t id); /* begins a nested struct; close with th_end */
+void th_field_list(cp_thrift *t, int16_t id, int elem_type, size_t count);
+void th_list_i32(cp_thrift *t, int32_t v);
+void th_list_binary(cp_thrift *t, const void *p, size_t n);
+void th_list_struct(cp_thrift *t); /* begins a struct element; close with th_end */
+void th_end(cp_thrift *t);         /* writes STOP and pops one struct level */
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * Columns and Parquet encoding (parquet.c).
+ * ------------------------------------------------------------------------------------------------------------- */
+typedef struct cp_str {
+    const uint8_t *p;
+    uint32_t n;
+} cp_str;
+
+enum cp_physical { PQ_BOOLEAN = 0, PQ_INT32 = 1, PQ_INT64 = 2, PQ_FLOAT = 4, PQ_DOUBLE = 5, PQ_BYTE_ARRAY = 6, PQ_FLBA = 7 };
+
+typedef struct cp_column {
+    cp_type type;
+    int physical;
+    int flba_length;
+    uint8_t *def; /* 1 = value present, 0 = NULL; one per row */
+    size_t rows;
+    size_t def_cap;
+    void *values; /* non-null values only, in row order */
+    size_t count;
+    size_t cap;
+    size_t value_size;
+} cp_column;
+
+int cp_physical_of(cp_type t, int *flba_length);
+int cp_column_init(cp_column *c, cp_type t, size_t expected_rows);
+void cp_column_free(cp_column *c);
+
+#define CP_STAT_BYTES 64
+typedef struct cp_chunk_meta {
+    int64_t dictionary_offset; /* relative to the start of the encoded chunk; -1 when there is none */
+    int64_t data_offset;
+    int64_t compressed;
+    int64_t uncompressed;
+    int64_t values;
+    int64_t nulls;
+    int dictionary;
+    int has_minmax;
+    uint32_t min_len;
+    uint32_t max_len;
+    uint8_t min[CP_STAT_BYTES];
+    uint8_t max[CP_STAT_BYTES];
+} cp_chunk_meta;
+
+typedef struct cp_rowgroup_meta {
+    int64_t rows;
+    int64_t offset; /* relative while encoding, absolute once written */
+    int64_t uncompressed;
+    int64_t compressed;
+    cp_chunk_meta *columns;
+} cp_rowgroup_meta;
+
+typedef struct cp_encoder {
+    void *zstd; /* ZSTD_CCtx */
+    int level;
+    cp_buf body;    /* uncompressed page body */
+    cp_buf packed;  /* compressed page body */
+    cp_buf scratch; /* dictionary page values */
+    uint32_t *indices;
+    size_t indices_cap;
+    uint32_t *table; /* dictionary hash table */
+    uint64_t *hashes;
+    size_t table_cap;
+    cp_str *uniques;
+    size_t uniques_cap;
+} cp_encoder;
+
+int cp_encoder_init(cp_encoder *enc, int level);
+void cp_encoder_free(cp_encoder *enc);
+
+/* Appends the pages of rows [row0,row0+rows) of `col`, whose non-null values start at index `value0`, to `out`. */
+int cp_encode_column(cp_encoder *enc, const cp_column *col, size_t row0, size_t rows, size_t value0, cp_buf *out,
+                     cp_chunk_meta *meta, cp_error *err);
+
+/* Serialises the footer (FileMetaData) and the trailing length and magic. */
+int cp_write_footer(cp_buf *out, const char *const *names, const cp_column *columns, size_t ncols,
+                    const cp_rowgroup_meta *groups, size_t ngroups, int64_t rows);
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * Threads and the ordered parallel scheduler (threads.c).
+ * ------------------------------------------------------------------------------------------------------------- */
+typedef struct cp_stop cp_stop;
+/* Non-zero once this task's result can no longer matter (cancelled, or an earlier task failed). */
+int cp_stop_requested(const cp_stop *s, size_t index);
+
+typedef int (*cp_task_fn)(void *ctx, size_t index, int worker, const cp_stop *stop, void **result, cp_error *err);
+typedef int (*cp_consume_fn)(void *ctx, size_t index, void *result, cp_error *err);
+typedef void (*cp_discard_fn)(void *ctx, void *result);
+
+typedef struct cp_cancel {
+    cp_cancel_fn fn;
+    void *context;
+    volatile int cancelled;
+} cp_cancel;
+
+/* Runs task(i) for i in [0,n) on `threads` workers and hands results to consume() in index order on the calling
+   thread. At most `window` results are outstanding. Reports the error of the lowest failing index, like a serial
+   loop. Falls back to running serially if no thread can be created. */
+int cp_run_ordered(size_t n, int threads, size_t window, cp_task_fn task, cp_consume_fn consume,
+                   cp_discard_fn discard, void *ctx, cp_cancel *cancel, cp_error *err);
+int cp_cpu_count(void);
+int cp_poll_cancel(cp_cancel *c);
+
+#ifdef CP_TESTING
+extern size_t cp_testing_chunk_target; /* non-zero: chunk size in bytes, for tests only */
+#endif
+
+#endif

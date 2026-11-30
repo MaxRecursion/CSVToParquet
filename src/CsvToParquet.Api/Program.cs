@@ -14,6 +14,7 @@ builder.Host.UseWindowsService(); // no-op unless started by the Service Control
 builder.Services.Configure<ConversionOptions>(builder.Configuration.GetSection(ConversionOptions.SectionName));
 builder.Services.AddSingleton<ParquetConverter>();
 builder.Services.AddSingleton<RustParquetConverter>();
+builder.Services.AddSingleton<CParquetConverter>();
 builder.Services.AddSingleton<FinancialParquetSource>();
 builder.Services.AddOpenApi();
 
@@ -73,8 +74,9 @@ PrepareWorkDirectory(app.Services.GetRequiredService<IOptions<ConversionOptions>
 // Opens the shared DuckDB instance now, so the first request does not pay for it and a bad setting fails at start-up.
 _ = app.Services.GetRequiredService<ParquetConverter>();
 
-// Loads the native converter now: a missing or stale library (wrong ABI version) fails the start-up, not a request.
+// Loads the native converters now: a missing or stale library (wrong ABI version) fails the start-up, not a request.
 _ = app.Services.GetRequiredService<RustParquetConverter>();
+_ = app.Services.GetRequiredService<CParquetConverter>();
 
 app.UseCors();
 app.UseRateLimiter();

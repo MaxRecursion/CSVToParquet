@@ -22,7 +22,7 @@
              Condition="'$(RuntimeIdentifier)' != ''"
              Link="runtimes/$(RuntimeIdentifier)/native/%(Filename)%(Extension)"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
-    <Content Include="../../native/THIRD-PARTY-NOTICES.zip" Link="finance-parquet-NOTICES.zip"
+    <Content Include="../../native/THIRD-PARTY-NOTICES.zip" Link="native-NOTICES.zip"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
