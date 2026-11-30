@@ -123,9 +123,11 @@ impl Infer {
         let int_digits = if n.int == b"0" { 0 } else { n.int.len() };
         let frac = n.frac.len();
         if n.exp {
-            // Scientific notation is float notation: DOUBLE is what the producer meant.
+            // Scientific notation is float notation: DOUBLE, when the double shows exactly the digits sent. That holds
+            // for up to 15 significant digits in the normal range; zero, subnormal or overflowing results do not.
+            let digits = n.stripped_digits();
             return match std::str::from_utf8(s).ok().and_then(|t| t.parse::<f64>().ok()) {
-                Some(v) if v.is_finite() => F64,
+                Some(v) if digits <= 15 && (v.is_normal() || (v == 0.0 && digits == 0)) => F64,
                 _ => 0,
             };
         }
@@ -270,6 +272,16 @@ impl<'a> NumberShape<'a> {
             exp = true;
         }
         (i == s.len()).then_some(Self { int, frac, exp, negative })
+    }
+
+    /// Significant digits without leading or trailing zeros: what a shortest representation shows.
+    fn stripped_digits(&self) -> usize {
+        let digit = |k: usize| if k < self.int.len() { self.int[k] } else { self.frac[k - self.int.len()] };
+        let total = self.int.len() + self.frac.len();
+        match (0..total).find(|&k| digit(k) != b'0') {
+            Some(first) => (0..total).rev().find(|&k| digit(k) != b'0').map_or(0, |last| last - first + 1),
+            None => 0,
+        }
     }
 
     fn significant_digits(&self) -> usize {
@@ -418,12 +430,29 @@ pub(crate) fn parse_decimal(s: &[u8], precision: u8, scale: i8) -> Result<i128, 
     Ok(if negative { -value } else { value })
 }
 
-pub(crate) fn parse_f64(s: &[u8]) -> Option<f64> {
-    std::str::from_utf8(trim(s)).ok()?.parse::<f64>().ok()
+fn is_infinity_literal(t: &str) -> bool {
+    let t = t.strip_prefix(['+', '-']).unwrap_or(t);
+    t.eq_ignore_ascii_case("inf") || t.eq_ignore_ascii_case("infinity")
 }
 
-pub(crate) fn parse_f32(s: &[u8]) -> Option<f32> {
-    std::str::from_utf8(trim(s)).ok()?.parse::<f32>().ok()
+/// Rust's float syntax (including inf and NaN), correctly rounded. A finite literal that overflows is an error rather
+/// than infinity.
+pub(crate) fn parse_f64(s: &[u8]) -> Result<f64, &'static str> {
+    let t = std::str::from_utf8(trim(s)).map_err(|_| "is not a number")?;
+    let v = t.parse::<f64>().map_err(|_| "is not a number")?;
+    if v.is_infinite() && !is_infinity_literal(t) {
+        return Err("is out of range for DOUBLE");
+    }
+    Ok(v)
+}
+
+pub(crate) fn parse_f32(s: &[u8]) -> Result<f32, &'static str> {
+    let t = std::str::from_utf8(trim(s)).map_err(|_| "is not a number")?;
+    let v = t.parse::<f32>().map_err(|_| "is not a number")?;
+    if v.is_infinite() && !is_infinity_literal(t) {
+        return Err("is out of range for FLOAT");
+    }
+    Ok(v)
 }
 
 #[inline]
@@ -535,8 +564,11 @@ impl Timestamp {
         self.seconds.checked_mul(1_000_000)?.checked_add((self.nanos / 1000) as i64)
     }
 
+    /// Nanoseconds since the epoch. DuckDB reads `i64::MAX` and `-i64::MAX` as +/-infinity and `i64::MIN` is no
+    /// instant, so those three are out of range rather than read back as something else.
     pub(crate) fn to_nanos(&self) -> Option<i64> {
-        self.seconds.checked_mul(1_000_000_000)?.checked_add(self.nanos as i64)
+        let v = self.seconds.checked_mul(1_000_000_000)?.checked_add(self.nanos as i64)?;
+        (v > -i64::MAX && v < i64::MAX).then_some(v)
     }
 }
 
@@ -647,6 +679,13 @@ mod tests {
         assert_eq!(infer(&["1e5", "2.5E-3", "7"]), DataType::Float64);
         // Scientific notation cannot hold a value that would need more than 15 significant digits.
         assert_eq!(infer(&["1e5", "1.23456789012345678"]), DataType::Utf8);
+        // ... and an exponent value only when a double shows exactly its digits.
+        assert_eq!(infer(&["1.5e300", "1.50000000000000000e3"]), DataType::Float64);
+        assert_eq!(infer(&["1.23456789012345678901e5"]), DataType::Utf8);
+        assert_eq!(infer(&["1e-400"]), DataType::Utf8);
+        assert_eq!(infer(&["1e-310"]), DataType::Utf8);
+        assert_eq!(infer(&["1e309"]), DataType::Utf8);
+        assert_eq!(infer(&["0e0", "1e5"]), DataType::Float64);
         // Decimal stats from different rows can overflow 38 digits together.
         assert_eq!(infer(&["123456789012345678901234567890", "0.123456789"]), DataType::Utf8);
     }
@@ -690,6 +729,11 @@ mod tests {
         assert_eq!(t.seconds, 1_738_297_800);
         let t = parse_timestamp(b"1970-01-01 00:00:00.000000001").unwrap();
         assert_eq!(t.to_nanos(), Some(1));
+        // DuckDB's infinity sentinels are not instants.
+        assert_eq!(parse_timestamp(b"2262-04-11 23:47:16.854775807").unwrap().to_nanos(), None);
+        assert_eq!(parse_timestamp(b"2262-04-11 23:47:16.854775806").unwrap().to_nanos(), Some(i64::MAX - 1));
+        assert_eq!(parse_timestamp(b"1677-09-21 00:12:43.145224193").unwrap().to_nanos(), None);
+        assert_eq!(parse_timestamp(b"1677-09-21 00:12:44").unwrap().to_nanos(), Some(-9_223_372_036_000_000_000));
         assert_eq!(t.to_micros(), None);
         assert_eq!(parse_date(b"1970-01-01"), Some(0));
         assert_eq!(parse_date(b"0001-01-01"), Some(-719_162));

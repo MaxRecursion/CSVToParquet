@@ -137,13 +137,19 @@ pub(crate) struct Summary {
 }
 
 impl Summary {
-    fn to_json(&self) -> String {
+    /// The JSON summary. "columns" is left out when the whole summary would not fit in `capacity` bytes with its
+    /// NUL (a CSV with thousands of columns), so the caller never receives truncated JSON.
+    fn to_json(&self, capacity: usize) -> String {
         let columns: Vec<_> = self
             .columns
             .iter()
             .map(|(name, ty)| serde_json::json!({ "name": name, "type": ty }))
             .collect();
-        serde_json::json!({ "rows": self.rows, "rowGroups": self.row_groups, "columns": columns }).to_string()
+        let full = serde_json::json!({ "rows": self.rows, "rowGroups": self.row_groups, "columns": columns }).to_string();
+        if full.len() < capacity {
+            return full;
+        }
+        serde_json::json!({ "rows": self.rows, "rowGroups": self.row_groups }).to_string()
     }
 }
 
@@ -215,7 +221,8 @@ pub extern "C" fn fp_configure(threads: i32) -> i32 {
 ///
 /// Returns 0 on success, 1 for input that cannot be converted, 2 for a server-side failure,
 /// 3 when cancelled and 4 for unusable options. On success `message` receives a JSON summary
-/// (`{"rows":..,"rowGroups":..,"columns":[{"name":..,"type":..}]}`), otherwise the error text.
+/// (`{"rows":..,"rowGroups":..,"columns":[{"name":..,"type":..}]}`, without "columns" when that would not fit in
+/// `capacity`), otherwise the error text, truncated to fit.
 ///
 /// # Safety
 /// `input`, `output` and `options` (which may be null) must be valid NUL-terminated UTF-8 strings for
@@ -266,7 +273,7 @@ pub unsafe extern "C" fn fp_convert_v2(
         Err(Error::internal(format!("native conversion failed: {detail}")))
     });
     let (code, text) = match result {
-        Ok(summary) => (0, summary.to_json()),
+        Ok(summary) => (0, summary.to_json(capacity)),
         Err(e) => (e.kind as i32, e.message),
     };
     if !message.is_null() && capacity > 0 {

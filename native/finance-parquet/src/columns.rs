@@ -116,8 +116,8 @@ impl Builder {
                 };
                 b.append_value(v)
             }
-            Self::F32(b) => b.append_value(scalar::parse_f32(s).ok_or("is not a number")?),
-            Self::F64(b) => b.append_value(scalar::parse_f64(s).ok_or("is not a number")?),
+            Self::F32(b) => b.append_value(scalar::parse_f32(s)?),
+            Self::F64(b) => b.append_value(scalar::parse_f64(s)?),
             Self::Dec(b, p, sc) => b.append_value(
                 scalar::parse_decimal(s, *p, *sc).map_err(|e| format!("{e} (DECIMAL({p},{sc}))"))?,
             ),

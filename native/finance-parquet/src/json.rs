@@ -405,7 +405,7 @@ fn struct_fields(fields: &[(String, Node)], path: &str) -> Result<Fields, Error>
             if name.is_empty() {
                 return Err(Error::invalid(format!("a JSON key under {path:?} is empty")));
             }
-            if !lower.insert(name.to_lowercase()) {
+            if !lower.insert(name.to_ascii_lowercase()) {
                 return Err(Error::invalid(format!(
                     "JSON keys {full:?} and another differ only in case; DuckDB column names are case-insensitive"
                 )));

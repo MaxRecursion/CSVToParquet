@@ -262,10 +262,14 @@ pub(crate) fn convert(
                 "the CSV header contains a carriage return: lines must end with LF or CRLF, not CR alone; save the file as CSV UTF-8",
             ));
         }
-        if name.trim().is_empty() {
+        if name.contains('\0') {
+            return Err(Error::invalid(format!("CSV header column {} contains a NUL character", i + 1)));
+        }
+        if name.trim_ascii().is_empty() {
             return Err(Error::invalid(format!("CSV header column {} has no name", i + 1)));
         }
-        if !seen.insert(name.to_lowercase()) {
+        // DuckDB folds ASCII letters only: "A" and "a" collide, "Ä" and "ä" do not.
+        if !seen.insert(name.to_ascii_lowercase()) {
             return Err(Error::invalid(format!(
                 "CSV header repeats column {name:?} (DuckDB column names are case-insensitive)"
             )));
@@ -286,6 +290,13 @@ pub(crate) fn convert(
         ))
     };
 
+    // Every chunk's UTF-8 is validated before any record is parsed, so invalid UTF-8 anywhere is the reported error
+    // however the file is chunked. Chunks end at line feeds, so no sequence spans two chunks.
+    let utf8 = |i: usize, _: &Stop<'_>| -> Result<(), Error> {
+        let (start, end) = range(i);
+        validate_utf8(bytes, body_start + start, &body[start..end])
+    };
+
     // Output columns: (input column, field).
     let (columns, row_counts): (Vec<(usize, Field)>, Option<Vec<usize>>) = match explicit {
         Some(schema) => {
@@ -300,15 +311,16 @@ pub(crate) fn convert(
                 })?;
                 columns.push((index, field));
             }
+            pipeline::run_ordered(chunks, &utf8, |_, ()| Ok(()), cancel)?;
             (columns, None)
         }
         None => {
+            pipeline::run_ordered(chunks, &utf8, |_, ()| Ok(()), cancel)?;
             let mut merged = vec![Infer::default(); width];
             let mut counts = Vec::with_capacity(chunks);
             let infer = |i: usize, stop: &Stop<'_>| -> Result<(Vec<Infer>, usize), Error> {
                 let (start, end) = range(i);
                 let data = &body[start..end];
-                validate_utf8(bytes, body_start + start, data)?;
                 let mut parser = Parser::new(data, delimiter);
                 let mut fields = Vec::with_capacity(width);
                 let mut scratch = Vec::new();
@@ -361,9 +373,6 @@ pub(crate) fn convert(
     let build = |i: usize, stop: &Stop<'_>| -> Result<Vec<RecordBatch>, Error> {
         let (start, end) = range(i);
         let data = &body[start..end];
-        if row_counts.is_none() {
-            validate_utf8(bytes, body_start + start, data)?;
-        }
         let capacity = row_counts.as_ref().map_or(1024, |c| c[i]);
         let mut builders = columns
             .iter()
@@ -383,7 +392,7 @@ pub(crate) fn convert(
                 if f.is_null() {
                     builder.append_null();
                 } else if builder.is_text() {
-                    // UTF-8 was validated for the whole chunk, and fields end on ASCII bytes.
+                    // Every chunk's UTF-8 was validated before the build, and fields end on ASCII bytes.
                     builder.append_str(unsafe { std::str::from_utf8_unchecked(f.value(&mut scratch)) });
                 } else if f.raw.is_empty() {
                     builder.append_null();
@@ -551,11 +560,32 @@ mod tests {
         assert!(e.message.contains("UTF-8") && e.message.contains("line 2"), "{}", e.message);
         let e = s.convert(b"a,A\n1,2\n", Format::Csv, "{}").unwrap_err();
         assert!(e.message.contains("repeats"), "{}", e.message);
+        s.convert("\u{c4},\u{e4}\n1,2\n".as_bytes(), Format::Csv, "{}").unwrap();
+        let e = s.convert(b"a,b\0c\n1,2\n", Format::Csv, "{}").unwrap_err();
+        assert!(e.message.contains("NUL"), "{}", e.message);
         assert!(s.convert(b"\n \n", Format::Csv, "{}").is_err());
         let e = s.convert(b"id,name\r1,a\r2,b\r", Format::Csv, "{}").unwrap_err();
         assert!(e.message.contains("CR alone"), "{}", e.message);
         let e = s.convert(b"\xff\xfei\x00d\x00", Format::Csv, "{}").unwrap_err();
         assert!(e.message.contains("UTF-16"), "{}", e.message);
+    }
+
+    #[test]
+    fn invalid_utf8_outranks_earlier_errors_however_the_file_is_chunked() {
+        // About 50 chunks of 64 KiB: the earlier error and the invalid byte land in different chunks.
+        let s = Scratch::new();
+        let mut csv = b"a,b\n1,\"x\"y\n".to_vec();
+        for i in 0..300_000 {
+            csv.extend_from_slice(format!("{i},{i}\n").as_bytes());
+        }
+        csv.extend_from_slice(b"9,\xff\n");
+        let e = s.convert(&csv, Format::Csv, r#"{"maxRowGroupRows":1000}"#).unwrap_err();
+        assert!(e.message.contains("UTF-8") && e.message.contains("line 300003"), "{}", e.message);
+        csv[6..9].copy_from_slice(b"1,x");
+        let e = s
+            .convert(&csv, Format::Csv, r#"{"maxRowGroupRows":1000,"schema":{"b":"INTEGER"}}"#)
+            .unwrap_err();
+        assert!(e.message.contains("UTF-8") && e.message.contains("line 300003"), "{}", e.message);
     }
 
     #[test]

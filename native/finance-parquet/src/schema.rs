@@ -17,7 +17,7 @@ pub(crate) fn parse(map: &Map<String, Value>) -> Result<Vec<Field>, Error> {
             if name.is_empty() {
                 return Err(Error::options("schema column names cannot be empty"));
             }
-            if !names.insert(name.to_lowercase()) {
+            if !names.insert(name.to_ascii_lowercase()) {
                 return Err(Error::options(format!(
                     "schema column {name:?} is repeated (DuckDB column names are case-insensitive)"
                 )));
