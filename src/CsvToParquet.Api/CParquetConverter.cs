@@ -15,14 +15,16 @@ namespace CsvToParquet.Api;
 /// <para>The library does no file I/O: the spooled upload is memory-mapped and handed over as one span, and the Parquet
 /// bytes come back through a write callback that appends them to the output file. It never terminates the process:
 /// every failure, out-of-memory included, comes back as a status code and a message.</para>
-/// <para>Each conversion runs its own worker threads. The threads are split between the conversions running at the same
-/// time, so concurrent uploads share the CPU instead of each claiming every core.</para>
+/// <para>Every conversion runs on the library's one process-wide worker pool, started here at start-up with
+/// <c>Conversion:NativeThreads</c> workers (0 = one per logical processor, in every processor group on Windows). Work is
+/// split into small tasks (about a megabyte of CSV to parse, one column of a row group to encode), so a single upload
+/// keeps every core busy and concurrent uploads fill each other's gaps instead of oversubscribing the machine.</para>
 /// <para>The library is loaded once at start-up, and a missing library or one built for another ABI version fails the
 /// start-up. It is never unloaded, so a conversion that outlives the host's shutdown timeout never calls freed code.</para>
 /// </remarks>
 internal sealed unsafe class CParquetConverter
 {
-    public const int ExpectedAbiVersion = 1;
+    public const int ExpectedAbiVersion = 2;
 
     private const int StatusOk = 0, StatusInvalidInput = 1, StatusCancelled = 3, StatusBadOptions = 4;
 
@@ -74,8 +76,8 @@ internal sealed unsafe class CParquetConverter
     private readonly delegate* unmanaged[Cdecl]<byte*, ulong, Options*, delegate* unmanaged[Cdecl]<nint, byte*, nuint, int>,
         nint, delegate* unmanaged[Cdecl]<nint, int>, nint, byte*, nuint, int> _convert;
 
-    private readonly int _threads;
-    private int _running;
+    /// <summary>Workers in the library's shared pool.</summary>
+    public int Threads { get; }
 
     public string LibraryPath { get; }
 
@@ -101,8 +103,9 @@ internal sealed unsafe class CParquetConverter
 
         _convert = (delegate* unmanaged[Cdecl]<byte*, ulong, Options*, delegate* unmanaged[Cdecl]<nint, byte*, nuint, int>,
             nint, delegate* unmanaged[Cdecl]<nint, int>, nint, byte*, nuint, int>)NativeLibrary.GetExport(library, "cp_convert_csv");
-        _threads = settings.NativeThreads > 0 ? settings.NativeThreads : Environment.ProcessorCount;
-        logger.LogInformation("C Parquet converter ready: {Path}, up to {Threads} threads per conversion", LibraryPath, _threads);
+        var configure = (delegate* unmanaged[Cdecl]<int, int>)NativeLibrary.GetExport(library, "cp_configure");
+        Threads = configure(settings.NativeThreads);
+        logger.LogInformation("C Parquet converter ready: {Path}, {Threads} worker threads", LibraryPath, Threads);
     }
 
     /// <summary>Converts the CSV file at <paramref name="input"/> to a new ZSTD Parquet file at <paramref name="output"/>.</summary>
@@ -129,55 +132,47 @@ internal sealed unsafe class CParquetConverter
         (byte[] Name, int Kind, int Precision, int Scale)[]? specs, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var running = Interlocked.Increment(ref _running);
+        var message = new byte[64 * 1024];
+        var status = -1;
+        var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024 * 1024);
+        var state = new CallbackState(file, ct);
         try
         {
-            var message = new byte[64 * 1024];
-            var status = -1;
-            var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024 * 1024);
-            var state = new CallbackState(file, ct);
+            var handle = GCHandle.Alloc(state);
             try
             {
-                var handle = GCHandle.Alloc(state);
-                try
-                {
-                    status = Run(input, level, delimiter, Math.Max(1, _threads / running), specs, handle, message);
-                }
-                finally
-                {
-                    handle.Free();
-                }
-
-                if (status == StatusOk) file.Flush();
+                status = Run(input, level, delimiter, specs, handle, message);
             }
             finally
             {
-                // The caller deletes the partial file of a failed conversion; failing to flush it must not hide why.
-                try { file.Dispose(); }
-                catch (Exception ex) when (status != StatusOk && ex is IOException or UnauthorizedAccessException) { }
+                handle.Free();
             }
 
-            if (state.WriteError is { } error)
-                throw new IOException($"Writing the Parquet file failed: {error.Message}", error);
-
-            var length = Array.IndexOf(message, (byte)0);
-            var detail = Encoding.UTF8.GetString(message, 0, length < 0 ? message.Length : length);
-            return status switch
-            {
-                StatusOk => NativeConversionResult.Parse(detail),
-                StatusInvalidInput => throw new NativeConversionException(StatusCodes.Status422UnprocessableEntity, detail),
-                StatusCancelled => throw new OperationCanceledException(ct),
-                StatusBadOptions => throw new NativeConversionException(StatusCodes.Status400BadRequest, detail),
-                _ => throw new IOException($"C Parquet conversion failed ({status}): {detail}")
-            };
+            if (status == StatusOk) file.Flush();
         }
         finally
         {
-            Interlocked.Decrement(ref _running);
+            // The caller deletes the partial file of a failed conversion; failing to flush it must not hide why.
+            try { file.Dispose(); }
+            catch (Exception ex) when (status != StatusOk && ex is IOException or UnauthorizedAccessException) { }
         }
+
+        if (state.WriteError is { } error)
+            throw new IOException($"Writing the Parquet file failed: {error.Message}", error);
+
+        var length = Array.IndexOf(message, (byte)0);
+        var detail = Encoding.UTF8.GetString(message, 0, length < 0 ? message.Length : length);
+        return status switch
+        {
+            StatusOk => NativeConversionResult.Parse(detail),
+            StatusInvalidInput => throw new NativeConversionException(StatusCodes.Status422UnprocessableEntity, detail),
+            StatusCancelled => throw new OperationCanceledException(ct),
+            StatusBadOptions => throw new NativeConversionException(StatusCodes.Status400BadRequest, detail),
+            _ => throw new IOException($"C Parquet conversion failed ({status}): {detail}")
+        };
     }
 
-    private int Run(string input, int level, char delimiter, int threads,
+    private int Run(string input, int level, char delimiter,
         (byte[] Name, int Kind, int Precision, int Scale)[]? specs, GCHandle state, byte[] message)
     {
         var columns = specs?.Length ?? 0;
@@ -202,7 +197,7 @@ internal sealed unsafe class CParquetConverter
                 StructSize = sizeof(Options),
                 ZstdLevel = level,
                 Delimiter = delimiter,
-                Threads = threads,
+                Threads = 0, // the whole shared pool
                 SchemaCount = columns,
                 Schema = columns > 0 ? schema : null
             };

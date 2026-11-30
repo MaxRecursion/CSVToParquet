@@ -275,29 +275,40 @@ int cp_write_footer(cp_buf *out, const char *const *names, const cp_column *colu
                     const cp_rowgroup_meta *groups, size_t ngroups, int64_t rows);
 
 /* ---------------------------------------------------------------------------------------------------------------
- * Threads and the ordered parallel scheduler (threads.c).
+ * The shared worker pool (threads.c).
  * ------------------------------------------------------------------------------------------------------------- */
-typedef struct cp_stop cp_stop;
-/* Non-zero once this task's result can no longer matter (cancelled, or an earlier task failed). */
-int cp_stop_requested(const cp_stop *s, size_t index);
-
-typedef int (*cp_task_fn)(void *ctx, size_t index, int worker, const cp_stop *stop, void **result, cp_error *err);
-typedef int (*cp_consume_fn)(void *ctx, size_t index, void *result, cp_error *err);
-typedef void (*cp_discard_fn)(void *ctx, void *result);
-
 typedef struct cp_cancel {
     cp_cancel_fn fn;
     void *context;
     volatile int cancelled;
 } cp_cancel;
 
-/* Runs task(i) for i in [0,n) on `threads` workers and hands results to consume() in index order on the calling
-   thread. At most `window` results are outstanding. Reports the error of the lowest failing index, like a serial
-   loop. Falls back to running serially if no thread can be created. */
-int cp_run_ordered(size_t n, int threads, size_t window, cp_task_fn task, cp_consume_fn consume,
-                   cp_discard_fn discard, void *ctx, cp_cancel *cancel, cp_error *err);
 int cp_cpu_count(void);
+uint64_t cp_now_ms(void);
+/* Calls the host's cancellation callback; only the calling thread of a conversion may. */
 int cp_poll_cancel(cp_cancel *c);
+
+/* Sizes the process-wide pool before it starts (0 = one worker per logical processor) and starts it. Returns the
+   number of workers, which never changes afterwards; 0 means tasks run inline on the thread that submits them. */
+int cp_pool_configure(int threads);
+int cp_pool_workers(void);
+
+/* A conversion's queue of tasks on the pool. Tasks with lower keys run first; tasks of older jobs run before those of
+   newer ones; at most `limit` tasks of a job run at once (0 or more than the pool = every worker). */
+typedef struct cp_job cp_job;
+typedef void (*cp_task_fn)(cp_job *job, void *ctx, uint64_t arg, int worker);
+cp_job *cp_job_create(void *ctx, int limit);
+void cp_job_destroy(cp_job *job); /* waits for the job's queued and running tasks first */
+int cp_job_workers(const cp_job *job);
+/* 0, or -1 when out of memory. A task may submit further tasks. */
+int cp_job_submit(cp_job *job, uint64_t key, cp_task_fn fn, uint64_t arg);
+
+/* The pool lock guards the job counters and whatever state tasks share with their driver. */
+void cp_pool_lock(void);
+void cp_pool_unlock(void);
+size_t cp_job_outstanding_locked(const cp_job *job);
+/* With the pool lock held: sleeps until one of the job's tasks finishes, or `ms` pass. */
+void cp_job_wait_locked(cp_job *job, unsigned ms);
 
 #ifdef CP_TESTING
 extern size_t cp_testing_chunk_target; /* non-zero: chunk size in bytes, for tests only */

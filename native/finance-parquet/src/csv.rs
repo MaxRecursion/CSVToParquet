@@ -12,6 +12,8 @@
 
 use std::{collections::HashSet, path::Path, sync::Arc};
 
+use rayon::prelude::*;
+
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema};
 use memchr::{memchr, memchr2, memchr3};
@@ -169,27 +171,26 @@ fn count_quotes(s: &[u8]) -> usize {
     s.iter().filter(|&&b| b == b'"').count()
 }
 
-/// Chunk boundaries (offsets into `body`) at record starts, roughly `target` bytes apart.
-fn chunk_bounds(body: &[u8], target: usize) -> Vec<usize> {
+/// Fine chunk boundaries (offsets into `body`): the first record start at or after every multiple of
+/// `block`. Block quote counts (counted in parallel) give the quote parity at each block start, and
+/// each scan ends where the next can begin, so the whole search is linear in the body.
+fn chunk_bounds(body: &[u8], block: usize) -> Vec<usize> {
     let len = body.len();
-    if len <= target {
+    if len <= block {
         return vec![0, len];
     }
-    const BLOCK: usize = 1 << 20;
-    let blocks = len.div_ceil(BLOCK);
-    let counts = pipeline::parallel_map(blocks, &|b| count_quotes(&body[b * BLOCK..((b + 1) * BLOCK).min(len)]));
-    let mut parity_before = Vec::with_capacity(blocks);
-    let mut parity = 0usize;
-    for c in &counts {
-        parity_before.push(parity & 1);
-        parity += c;
-    }
+    let blocks = len.div_ceil(block);
+    let counts = pipeline::parallel_map(blocks, &|b| count_quotes(&body[b * block..((b + 1) * block).min(len)]));
     let mut bounds = vec![0];
-    let mut target_at = target;
-    while target_at < len {
-        let block = target_at / BLOCK;
-        let mut odd = (parity_before[block] + count_quotes(&body[block * BLOCK..target_at])) & 1 == 1;
-        let mut i = target_at;
+    let (mut quotes, mut last) = (0usize, 0usize);
+    for b in 1..blocks {
+        quotes += counts[b - 1];
+        let pos = b * block;
+        if pos < last {
+            continue;
+        }
+        let mut odd = quotes & 1 == 1;
+        let mut i = pos;
         let boundary = loop {
             match memchr2(b'"', b'\n', &body[i..]) {
                 None => break len,
@@ -207,21 +208,57 @@ fn chunk_bounds(body: &[u8], target: usize) -> Vec<usize> {
         if boundary >= len {
             break;
         }
-        bounds.push(boundary);
-        target_at = boundary + target;
+        if boundary > *bounds.last().unwrap_or(&0) {
+            bounds.push(boundary);
+        }
+        last = boundary;
     }
     bounds.push(len);
     bounds
 }
 
-/// Bytes per chunk: about one row group of rows, small enough to keep every worker busy.
-fn chunk_target(body: &[u8], max_rows: usize) -> usize {
-    let sample = &body[..body.len().min(4 << 20)];
-    let lines = sample.iter().filter(|&&b| b == b'\n').count().max(1);
-    let row_bytes = sample.len().div_ceil(lines).max(1);
-    let by_rows = row_bytes.saturating_mul(max_rows);
-    let by_threads = body.len() / (pipeline::threads() * 2).max(1);
-    by_rows.min(16 << 20).min(by_threads.max(1 << 20)).max(64 << 10)
+/// Bytes per fine chunk: a power of two from 64 KiB to 1 MiB, at least eight chunks per worker
+/// when the body is small, so every pass ends with little idle time.
+fn block_size(len: usize) -> usize {
+    let per = len / (pipeline::threads() * 8 + 1);
+    let mut block = 64 << 10;
+    while block < per && block < (1 << 20) {
+        block <<= 1;
+    }
+    block
+}
+
+/// Row groups of whole chunks: up to `max_rows` rows when inference counted them, else about
+/// `max_rows` rows' worth of bytes (a larger group is split when it is written).
+fn plan_groups(bounds: &[usize], rows: Option<&[usize]>, body: &[u8], max_rows: usize) -> Vec<(usize, usize)> {
+    let chunks = bounds.len() - 1;
+    let target_bytes = rows.is_none().then(|| {
+        let sample = &body[..body.len().min(4 << 20)];
+        let lines = sample.iter().filter(|&&b| b == b'\n').count();
+        let row_bytes = if lines == 0 { sample.len().max(1) } else { sample.len().div_ceil(lines) };
+        row_bytes.saturating_mul(max_rows)
+    });
+    let mut groups = Vec::new();
+    let mut k = 0;
+    while k < chunks {
+        let first = k;
+        let (mut group_rows, mut group_bytes) = (0usize, 0usize);
+        while k < chunks {
+            let (r, b) = (rows.map_or(0, |x| x[k]), bounds[k + 1] - bounds[k]);
+            let full = match target_bytes {
+                None => group_rows + r > max_rows,
+                Some(target) => group_bytes + b > target,
+            };
+            if k > first && full {
+                break;
+            }
+            group_rows += r;
+            group_bytes += b;
+            k += 1;
+        }
+        groups.push((first, k));
+    }
+    groups
 }
 
 pub(crate) fn convert(
@@ -279,7 +316,7 @@ pub(crate) fn convert(
     let width = names.len();
     let body_start = header_parser.pos;
     let body = &bytes[body_start..];
-    let bounds = chunk_bounds(body, chunk_target(body, writer.max_row_group_rows));
+    let bounds = chunk_bounds(body, block_size(body.len()));
     let chunks = bounds.len() - 1;
     let range = |i: usize| (bounds[i], bounds[i + 1]);
     let field_count_error = |base: usize, found: usize| {
@@ -370,7 +407,7 @@ pub(crate) fn convert(
     for (out, (input, _)) in columns.iter().enumerate() {
         target[*input] = Some(out);
     }
-    let build = |i: usize, stop: &Stop<'_>| -> Result<Vec<RecordBatch>, Error> {
+    let parse_chunk = |i: usize, stop: &Stop<'_>| -> Result<RecordBatch, Error> {
         let (start, end) = range(i);
         let data = &body[start..end];
         let capacity = row_counts.as_ref().map_or(1024, |c| c[i]);
@@ -415,10 +452,26 @@ pub(crate) fn convert(
             }
         }
         let arrays = builders.iter_mut().map(Builder::finish).collect();
-        let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)?;
-        Ok(pipeline::split_rows(batch, writer.max_row_group_rows))
+        Ok(RecordBatch::try_new(Arc::clone(&schema), arrays)?)
     };
-    let (rows, row_groups) = pipeline::write_parquet(output, Arc::clone(&schema), writer, chunks, &build, cancel)?;
+    // The earliest failing chunk of a row group decides its error, as in a serial parse; see `nested` below for
+    // when its chunks are parsed in parallel.
+    let groups = plan_groups(&bounds, row_counts.as_deref(), body, writer.max_row_group_rows);
+    // With fewer row groups than workers (small files) a row group's chunks are also parsed in parallel; otherwise
+    // the row groups in flight already occupy every worker, and nesting would only make waiting tasks steal others.
+    let nested = groups.len() < pipeline::threads();
+    let build = |g: usize, stop: &Stop<'_>| -> Result<Vec<Vec<RecordBatch>>, Error> {
+        let (first, last) = groups[g];
+        let parsed: Vec<Result<RecordBatch, Error>> = if nested {
+            (first..last).into_par_iter().map(|k| parse_chunk(k, stop)).collect()
+        } else {
+            (first..last).map(|k| parse_chunk(k, stop)).collect()
+        };
+        let batches = parsed.into_iter().collect::<Result<Vec<_>, Error>>()?;
+        Ok(pipeline::split_groups(batches, writer.max_row_group_rows))
+    };
+    let (rows, row_groups) =
+        pipeline::write_parquet(output, Arc::clone(&schema), writer, groups.len(), &build, cancel)?;
     Ok(Summary {
         rows,
         row_groups,

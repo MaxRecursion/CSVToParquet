@@ -105,11 +105,41 @@ Verification of the C engine:
 - DuckDB-WASM 1.4.3 in headless Chromium read every type from the C output with exact values.
 - .NET tests running the accuracy suite and a 100 MB Kestrel upload against both engines.
 
-Speed: profiling showed 128-bit arithmetic in decimal parsing, byte-at-a-time quote counting and field scanning as the gaps to Rust. With a 64-bit decimal fast path, eight-byte quote counting and SSE2 field scanning, the C library converts the 500 MB CSV in 0.99-1.07 s against Rust's 1.03 s. End to end over HTTP the two routes are within a few percent of each other, and the C route peaks at 131 MB of anonymous memory against Rust's 194 MB. Both are 4-5x faster than DuckDB reading every row. The README lists what else makes the service faster without giving up accuracy.
+Speed: profiling showed 128-bit arithmetic in decimal parsing, byte-at-a-time quote counting and field scanning as the gaps to Rust. With a 64-bit decimal fast path, eight-byte quote counting and SSE2 field scanning, the C library converts the 500 MB CSV in 0.99-1.07 s against Rust's 1.03 s. End to end over HTTP the two routes are within a few percent of each other, and the C route peaked at 131 MB of anonymous memory against Rust's 194 MB (262 MB after the multicore changes below). Both are 4-5x faster than DuckDB reading every row. The README lists what else makes the service faster without giving up accuracy.
+
+## Follow-up: using every core
+
+Both engines already ran on worker pools, but each task was a whole row group. On 4 cores, a 100 MB conversion kept the cores only 74-81% busy in its inference and build passes: each pass ended with workers waiting on the last large chunks. More cores made it worse, and the libraries compensated by cutting smaller row groups, so the file layout depended on the server.
+
+**Changes**
+
+- **Small tasks.** Both engines now split the work:
+  - quote counting, UTF-8 validation and inference over chunks of 64 KiB to 1 MiB, at least eight per worker;
+  - per row group of up to 122,880 rows, parsing by chunk, then encoding and compressing by column.
+
+  Row groups keep the same size on any core count.
+- **C: one shared pool.** The library has one process-wide pool (`cp_configure`, ABI 2), and each conversion queues prioritised tasks on it. Concurrent conversions fill each other's gaps instead of each starting threads that the API then had to ration between them.
+- **Windows processor groups.** Both pools spread their workers over every processor group, for servers with more than 64 logical processors.
+
+Two measurement-driven fixes along the way:
+- **False sharing in C inference.** Workers' 96-byte inference states shared cache lines, which cost 70% more CPU. They are now private copies padded to whole cache lines.
+- **Rust nested parallelism.** Parsing every row group's chunks in parallel made waiting tasks steal whole row groups and run 35% slower. Chunks are now parsed in parallel only when there are fewer row groups than workers.
+
+**Results (4 cores)**
+
+- **Utilisation:** 94-99% in the C engine's inference and build passes.
+- **Library alone:** 2-9% faster across 100-500 MB for both engines.
+- **End to end:** four concurrent 100 MB uploads on the C route take 19% less time.
+- **Small files:** a 10 MB file is a few milliseconds slower, because it is now one well-sized row group.
+
+**Verification**
+
+- ThreadSanitizer is clean on the C unit tests, which now include six concurrent conversions.
+- ASan/UBSan, the fuzzer, and the C-against-Rust comparison on single and multi-row-group files all pass.
 
 ## Not verified here, and follow-ups
 
-- The Windows DLLs, Rust and C, were cross-compiled and inspected but not executed (Wine does not run in the build container), so the C library's Win32 threading code has only been compiled. Run `dotnet test -c Release` on the Windows/IIS host once.
+- The Windows DLLs, Rust and C, were cross-compiled and inspected but not executed (Wine does not run in the build container), so the C library's Win32 threading code and both libraries' processor-group placement have only been compiled. Run `dotnet test -c Release` on the Windows/IIS host once.
 - IIS itself was not exercised; the publish output (`web.config` in-process, 4 GB request limit, `runtimes\win-x64\native\finance_parquet.dll`) was checked.
 - `PERFORMANCE_REPORT.md` and `benchmarks/rust-comparison/` describe the previous converter and the browser benchmark; they were not re-run.
 - Open from the original plan: the 507 check is per request, so simultaneous uploads all pass it against the same free space (plan task 10.10).

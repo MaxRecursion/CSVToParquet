@@ -2,7 +2,7 @@
 
 The ZSTD routes are served by two native libraries with the same type rules, values and error messages:
 
-- **`finance-parquet`** (Rust) backs `/api/convert/csv-to-zstd-parquet`, `/api/convert/base64-csv-to-zstd-parquet` and `/api/convert/json-to-zstd-parquet`. It converts CSV and JSON on one process-wide thread pool.
+- **`finance-parquet`** (Rust) backs `/api/convert/csv-to-zstd-parquet`, `/api/convert/base64-csv-to-zstd-parquet` and `/api/convert/json-to-zstd-parquet`. It converts CSV and JSON on one process-wide rayon pool.
 - **`csvparquet`** (C11, in `csv-parquet-c/`) backs `/api/convert/c/csv-to-zstd-parquet` and `/api/convert/c/base64-csv-to-zstd-parquet`. It converts CSV only and depends on nothing but zstd. See [csv-parquet-c/README.md](csv-parquet-c/README.md).
 
 See the [README](../README.md#zstd-routes-native-converters) for the type rules and measurements.
@@ -11,12 +11,12 @@ The API project ships the Release binaries under `prebuilt/` as content. Ordinar
 
 | .NET RID | File under `prebuilt/<rid>/` | SHA-256 |
 |---|---|---|
-| win-x64 | finance_parquet.dll | `8373138ac0acca5695eda92ca84e032e76a023a0366aa726e146b40cd71ea335` |
-| win-x64 | csvparquet.dll | `9d5f28ff94b5a156a0d5f5200b12600520b1066cd4b0af1069ba04ea5d2ab174` |
-| win-arm64 | finance_parquet.dll | `1a1f8bd73db943f4f2ff294f220f40a8c162ab204c77994635a443f9aefbe186` |
-| win-arm64 | csvparquet.dll | `b1debdfa94f99b5084f07e0e87c57e76c0ebefcecf350d773c868cc9c79f85bc` |
-| linux-x64 (glibc 2.28+) | libfinance_parquet.so | `7920ba53e32aec49ceeea15dd6028b5572c8e00b39d452beab4661ac43f06db5` |
-| linux-x64 (glibc 2.28+) | libcsvparquet.so | `d84003c42cd2fb3969ab9f0e3aaaca3db5ea1b92b4b363a8f3bcea823cb45e9f` |
+| win-x64 | finance_parquet.dll | `6f13eb34aa2f40f87eb1805e1a1385dd7a066ca758e98e7d2460691ec4205521` |
+| win-x64 | csvparquet.dll | `820b0293c8fc2d5b75f5566c3d97da72024c29dffe7df026686fba8ac6073d42` |
+| win-arm64 | finance_parquet.dll | `6dc7c27514e83d7c548d28abe60193eb52a02e351dc8649392c5a51d45111d1c` |
+| win-arm64 | csvparquet.dll | `dacc21f03a3ff905fa79ada077796981be49128456c5ca11ecb2ac32efe62255` |
+| linux-x64 (glibc 2.28+) | libfinance_parquet.so | `852f0e366980eae1f8192b9c91cb2eab0205e7d0fa27a5f8baef777290690a17` |
+| linux-x64 (glibc 2.28+) | libcsvparquet.so | `faa79e33f7944c3160947efdc1f97290a58ff8ccc277a5ee83e5c77e90a44b2d` |
 
 To check a deployed copy on Windows, run `Get-FileHash .\runtimes\win-x64\native\*.dll` in the site folder and compare it with the table.
 
@@ -40,9 +40,23 @@ To check a deployed copy on Windows, run `Get-FileHash .\runtimes\win-x64\native
 
 The library memory-maps the input, which the host keeps unchanged for the duration of the call. It calls `is_cancelled` only on the calling thread, roughly every 50 ms. Base64 is decoded by the host while the upload is received, so neither library reads Base64.
 
-## C ABI (version 1)
+## C ABI (version 2)
 
-`cp_abi_version()` returns 1. `cp_convert_csv(data, length, options, write, write_context, is_cancelled, cancel_context, message, capacity)` converts a memory-mapped span and writes the Parquet file through `write`. `csv-parquet-c/include/csvparquet.h` documents the options struct, the column kinds of an explicit schema, and the status codes, which match the Rust ones. The C library starts `Conversion:NativeThreads` threads per conversion; the host divides them between the conversions running at the same time.
+`cp_abi_version()` returns 2. `cp_configure(threads)` starts the library's process-wide worker pool (`Conversion:NativeThreads`; 0 = one per logical processor) and returns its size; the host calls it at start-up. `cp_convert_csv(data, length, options, write, write_context, is_cancelled, cancel_context, message, capacity)` converts a memory-mapped span on that pool and writes the Parquet file through `write`. `csv-parquet-c/include/csvparquet.h` documents the options struct, the column kinds of an explicit schema, and the status codes, which match the Rust ones.
+
+## How both libraries use every core
+
+Both split a conversion into small tasks on their shared pool:
+- quote counting, UTF-8 validation and type inference over chunks of 64 KiB to 1 MiB, at least eight per worker;
+- per row group, parsing chunk by chunk, then encoding and compressing each column separately;
+- writing row groups in order on the calling thread.
+
+This design has three effects:
+- **The cores stay busy to the end of each pass.** No task is longer than a megabyte of parsing or one column chunk.
+- **Row groups keep DuckDB's 122,880-row size whatever the core count.** Before, the libraries made row groups smaller to occupy more cores.
+- **Concurrent uploads share one pool** instead of oversubscribing the machine.
+
+On Windows both pools place their workers in every processor group, so servers with more than 64 logical processors use all of them on Windows versions that do not do this by default. See the [README](../README.md#how-the-native-converters-use-every-core) for measurements.
 
 ## How the Rust binaries were built
 
@@ -69,11 +83,11 @@ Copy `target/<target>/release/<file>` to the matching `prebuilt/<rid>/` folder a
 
 ```sh
 cd native/csv-parquet-c
-./build.sh test       # 1,876 checks under AddressSanitizer and UndefinedBehaviorSanitizer
+./build.sh test       # 1,883 checks under AddressSanitizer and UndefinedBehaviorSanitizer
 ./build.sh prebuilt   # MinGW-w64 GCC 13 for win-x64, Zig 0.17.1 for win-arm64 and linux-x64
 ```
 
-`build.sh` stops on any compiler warning in the library's own sources and checks that each binary exports exactly `cp_abi_version` and `cp_convert_csv`.
+`build.sh` stops on any compiler warning in the library's own sources and checks that each binary exports exactly `cp_abi_version`, `cp_configure` and `cp_convert_csv`.
 
 - **win-x64** imports only `kernel32` and `msvcrt`. It uses MinGW's own C99 `printf`, because `msvcrt.dll` cannot format `%zu`.
 - **win-arm64** imports `kernel32` and the Universal CRT.

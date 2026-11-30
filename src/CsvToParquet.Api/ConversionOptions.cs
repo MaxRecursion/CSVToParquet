@@ -73,9 +73,10 @@ public sealed class ConversionOptions
 
     public long EffectiveMaxNativeUploadBytes => Math.Min(MaxNativeUploadBytes, MaxUploadBytes ?? long.MaxValue);
 
-    /// <summary>Worker threads of the native converters. 0 = one per CPU core.</summary>
-    /// <remarks>The Rust library runs every conversion on one shared pool of this size. The C library starts this many
-    /// threads per conversion and divides them between the conversions running at the same time.</remarks>
+    /// <summary>Worker threads of each native converter's process-wide pool. 0 = one per logical processor.</summary>
+    /// <remarks>The Rust and C libraries each run every conversion on one pool of this size, created at start-up. Work is
+    /// split into small tasks, so one upload uses every worker and concurrent uploads share them. On Windows the workers
+    /// are spread over every processor group, so servers with more than 64 logical processors use all of them.</remarks>
     public int NativeThreads { get; set; }
 
     /// <summary>Path of a custom Rust converter build. Empty = the library bundled for this OS and architecture.</summary>

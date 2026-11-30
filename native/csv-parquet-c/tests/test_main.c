@@ -462,6 +462,59 @@ static void test_chunk_boundaries(void) {
     }
 }
 
+/* Conversions running at the same time share the pool and keep their data apart. */
+#include <pthread.h>
+typedef struct concurrent_case {
+    char *csv;
+    size_t len;
+    int index;
+    int rc;
+    char msg[512];
+    size_t out_len;
+} concurrent_case;
+
+static void *convert_concurrently(void *arg) {
+    concurrent_case *k = (concurrent_case *)arg;
+    sink s = {{0}, -1};
+    k->rc = convert(k->csv, k->len, k->index % 3, 7000, NULL, 0, k->msg, sizeof k->msg, &s);
+    k->out_len = valid_parquet(&s.out) ? s.out.len : 0;
+    cp_buf_free(&s.out);
+    return NULL;
+}
+
+static void test_concurrent_conversions(void) {
+    CHECK(cp_configure(0) >= 1);
+    enum { N = 6 };
+    concurrent_case cases[N];
+    pthread_t threads[N];
+    for (int i = 0; i < N; i++) {
+        cp_buf b = {0};
+        cp_buf_put(&b, "tag,amount\n", 11);
+        for (int r = 0; r < 40000 + 5000 * i; r++) {
+            char line[64];
+            int n = snprintf(line, sizeof line, "t%d,%d.%02d\n", i, r, r % 100);
+            cp_buf_put(&b, line, (size_t)n);
+        }
+        if (i == N - 1) cp_buf_put(&b, "late\n", 5); /* this one fails on its last line */
+        cases[i].csv = (char *)b.data;
+        cases[i].len = b.len;
+        cases[i].index = i;
+    }
+    for (int i = 0; i < N; i++) pthread_create(&threads[i], NULL, convert_concurrently, &cases[i]);
+    for (int i = 0; i < N; i++) pthread_join(threads[i], NULL);
+    for (int i = 0; i < N; i++) {
+        char rows[64];
+        snprintf(rows, sizeof rows, "\"rows\":%d", 40000 + 5000 * i);
+        if (i < N - 1) {
+            CHECK(cases[i].rc == CP_OK && cases[i].out_len > 0 && strstr(cases[i].msg, rows) &&
+                  strstr(cases[i].msg, "\"amount\",\"type\":\"DECIMAL(18,2)\""));
+        } else {
+            CHECK(cases[i].rc == CP_INVALID_INPUT && strstr(cases[i].msg, "has 1 fields but the header has 2"));
+        }
+        free(cases[i].csv);
+    }
+}
+
 static int parse_lines(int as_float) {
     char line[4096];
     while (fgets(line, sizeof line, stdin)) {
@@ -499,6 +552,7 @@ int main(int argc, char **argv) {
     test_conversions();
     test_wide_summary();
     test_chunk_boundaries();
+    test_concurrent_conversions();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

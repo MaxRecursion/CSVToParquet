@@ -813,7 +813,7 @@ pub(crate) fn convert(
 
     let schema = Arc::new(Schema::new(fields));
     let record_type = DataType::Struct(schema.fields().clone());
-    let build = |i: usize, stop: &Stop<'_>| -> Result<Vec<RecordBatch>, Error> {
+    let build = |i: usize, stop: &Stop<'_>| -> Result<Vec<Vec<RecordBatch>>, Error> {
         let capacity = counts.as_ref().map_or(1024, |c| c[i]);
         let mut builder = JBuilder::new(&record_type, capacity)?;
         let mut r = reader(i);
@@ -828,7 +828,7 @@ pub(crate) fn convert(
             arrays,
             &arrow_array::RecordBatchOptions::new().with_row_count(Some(rows)),
         )?;
-        Ok(pipeline::split_rows(batch, writer.max_row_group_rows))
+        Ok(pipeline::split_groups(vec![batch], writer.max_row_group_rows))
     };
     let (rows, row_groups) = pipeline::write_parquet(output, Arc::clone(&schema), writer, chunks, &build, cancel)?;
     Ok(Summary {

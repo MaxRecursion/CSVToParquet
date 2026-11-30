@@ -2,8 +2,11 @@
 //!
 //! Work runs on one process-wide thread pool shared by every conversion, so concurrent requests
 //! share the CPU instead of each oversubscribing it. Each conversion keeps a bounded window of
-//! chunks in flight; finished chunks are consumed strictly in input order on the calling thread,
-//! which is also the only thread that polls the host for cancellation.
+//! row groups in flight; inside each, chunks are parsed and columns encoded in parallel (rayon's
+//! nested parallelism), and finished row groups are consumed strictly in input order on the
+//! calling thread, which is also the only thread that polls the host for cancellation. On Windows
+//! the workers are spread over every processor group, so machines with more than 64 logical
+//! processors use all of them.
 
 use std::{
     collections::BTreeMap,
@@ -23,12 +26,12 @@ use arrow_schema::SchemaRef;
 use parquet::{
     arrow::{
         ArrowWriter,
-        arrow_writer::{ArrowColumnChunk, ArrowRowGroupWriterFactory, compute_leaves},
+        arrow_writer::{ArrowColumnChunk, ArrowLeafColumn, ArrowRowGroupWriterFactory, compute_leaves},
     },
     basic::{Compression, ZstdLevel},
     file::properties::{EnabledStatistics, WriterProperties, WriterVersion},
 };
-use rayon::{ThreadPool, ThreadPoolBuilder};
+use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 
 use crate::{Cancel, Error, Kind};
 
@@ -46,17 +49,76 @@ pub(crate) fn configure(threads: usize) -> usize {
 pub(crate) fn pool() -> &'static ThreadPool {
     POOL.get_or_init(|| {
         let requested = REQUESTED_THREADS.load(Ordering::Relaxed);
-        let threads = if requested > 0 {
-            requested
-        } else {
-            std::thread::available_parallelism().map_or(4, |n| n.get())
-        };
-        ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("parquet-worker-{i}"))
-            .build()
-            .expect("create the conversion thread pool")
+        let threads = if requested > 0 { requested } else { logical_processors() };
+        let builder = ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("parquet-worker-{i}"));
+        #[cfg(windows)]
+        let builder = builder.start_handler(processor_groups::spread);
+        builder.build().expect("create the conversion thread pool")
     })
+}
+
+/// Logical processors available to the process; on Windows, across every processor group.
+fn logical_processors() -> usize {
+    #[cfg(windows)]
+    {
+        let n = processor_groups::logical_processors();
+        if n > 0 {
+            return n;
+        }
+    }
+    std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+
+/// Windows confines a process to one group of at most 64 logical processors unless its threads are
+/// placed in other groups (Windows 11 and Server 2022 spread them by default; earlier versions do
+/// not). Worker k goes to the group holding the k-th logical processor, so the pool covers them all.
+#[cfg(windows)]
+mod processor_groups {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct GroupAffinity {
+        mask: usize,
+        group: u16,
+        reserved: [u16; 3],
+    }
+
+    const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetActiveProcessorGroupCount() -> u16;
+        fn GetActiveProcessorCount(group: u16) -> u32;
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadGroupAffinity(thread: *mut c_void, affinity: *const GroupAffinity, previous: *mut GroupAffinity) -> i32;
+    }
+
+    pub(super) fn logical_processors() -> usize {
+        // SAFETY: plain query of the processor topology.
+        unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) as usize }
+    }
+
+    pub(super) fn spread(index: usize) {
+        // SAFETY: affinity of the calling (new pool) thread; on failure it keeps its default group.
+        unsafe {
+            let groups = GetActiveProcessorGroupCount();
+            let total = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) as usize;
+            if groups <= 1 || total == 0 {
+                return;
+            }
+            let mut position = index % total;
+            for group in 0..groups {
+                let count = GetActiveProcessorCount(group) as usize;
+                if position < count {
+                    let mask = if count >= usize::BITS as usize { usize::MAX } else { (1usize << count) - 1 };
+                    let affinity = GroupAffinity { mask, group, reserved: [0; 3] };
+                    SetThreadGroupAffinity(GetCurrentThread(), &affinity, std::ptr::null_mut());
+                    return;
+                }
+                position -= count;
+            }
+        }
+    }
 }
 
 pub(crate) fn threads() -> usize {
@@ -183,7 +245,6 @@ pub(crate) fn run_ordered<T: Send>(
 
 /// Splits `0..len` into `parts` contiguous ranges and maps them in parallel (no ordering needs).
 pub(crate) fn parallel_map<T: Send>(parts: usize, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
-    use rayon::prelude::*;
     pool().install(|| (0..parts).into_par_iter().map(f).collect())
 }
 
@@ -212,14 +273,16 @@ pub(crate) struct Encoded {
     rows: usize,
 }
 
-/// Writes a Parquet file whose row groups are produced, in order, by `build(chunk)` for every chunk,
-/// encoding and compressing the row groups in parallel.
+/// Writes a Parquet file whose row groups are produced, in order, by `build(unit)` for every unit.
+/// Each produced row group is a list of batches that are written one after the other into the same
+/// column chunks. Units are built in parallel, and so are the columns of each row group: every
+/// column is encoded and compressed by its own task.
 pub(crate) fn write_parquet(
     output: &Path,
     schema: SchemaRef,
     config: &WriterConfig,
-    chunks: usize,
-    build: &(dyn Fn(usize, &Stop<'_>) -> Result<Vec<RecordBatch>, Error> + Sync),
+    units: usize,
+    build: &(dyn Fn(usize, &Stop<'_>) -> Result<Vec<Vec<RecordBatch>>, Error> + Sync),
     cancel: &Cancel,
 ) -> Result<(u64, usize), Error> {
     let file = File::create_new(output)?;
@@ -233,30 +296,42 @@ pub(crate) fn write_parquet(
     let mut rows = 0u64;
     let mut row_groups = 0usize;
     let encode = |index: usize, stop: &Stop<'_>| -> Result<Vec<Encoded>, Error> {
-        let batches = build(index, stop)?;
-        let mut encoded = Vec::with_capacity(batches.len());
-        for batch in batches {
+        let groups = build(index, stop)?;
+        let mut encoded = Vec::with_capacity(groups.len());
+        for batches in groups {
             stop.check()?;
-            if batch.num_rows() == 0 {
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            if rows == 0 {
                 continue;
             }
-            let mut writers = factory.create_column_writers(index)?;
-            let mut leaves = writers.iter_mut();
-            for (array, field) in batch.columns().iter().zip(schema.fields()) {
-                for leaf in compute_leaves(field, array)? {
-                    leaves
-                        .next()
-                        .ok_or_else(|| Error::internal("column writer count mismatch"))?
-                        .write(&leaf)?;
+            let writers = factory.create_column_writers(index)?;
+            // leaves[l]: leaf column l of every batch, in row order.
+            let mut leaves: Vec<Vec<ArrowLeafColumn>> =
+                (0..writers.len()).map(|_| Vec::with_capacity(batches.len())).collect();
+            for batch in &batches {
+                let mut slots = leaves.iter_mut();
+                for (array, field) in batch.columns().iter().zip(schema.fields()) {
+                    for leaf in compute_leaves(field, array)? {
+                        slots.next().ok_or_else(|| Error::internal("column writer count mismatch"))?.push(leaf);
+                    }
                 }
             }
-            let chunks = writers.into_iter().map(|w| w.close()).collect::<Result<Vec<_>, _>>()?;
-            encoded.push(Encoded { chunks, rows: batch.num_rows() });
+            let chunks = writers
+                .into_par_iter()
+                .zip(leaves.into_par_iter())
+                .map(|(mut writer, leaves)| -> Result<ArrowColumnChunk, Error> {
+                    for leaf in &leaves {
+                        writer.write(leaf)?;
+                    }
+                    Ok(writer.close()?)
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            encoded.push(Encoded { chunks, rows });
         }
         Ok(encoded)
     };
     run_ordered(
-        chunks,
+        units,
         &encode,
         |_, groups| {
             for group in groups {
@@ -277,13 +352,30 @@ pub(crate) fn write_parquet(
     Ok((rows, row_groups))
 }
 
-/// Splits a batch built for one chunk into row groups of at most `max_rows` rows.
-pub(crate) fn split_rows(batch: RecordBatch, max_rows: usize) -> Vec<RecordBatch> {
-    if batch.num_rows() <= max_rows {
-        return vec![batch];
+/// Splits consecutive batches into row groups of at most `max_rows` rows, slicing where needed.
+pub(crate) fn split_groups(batches: Vec<RecordBatch>, max_rows: usize) -> Vec<Vec<RecordBatch>> {
+    let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    if total <= max_rows {
+        return vec![batches];
     }
-    (0..batch.num_rows())
-        .step_by(max_rows)
-        .map(|start| batch.slice(start, max_rows.min(batch.num_rows() - start)))
-        .collect()
+    let mut groups = Vec::with_capacity(total.div_ceil(max_rows));
+    let mut current = Vec::new();
+    let mut room = max_rows;
+    for batch in batches {
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            let take = room.min(batch.num_rows() - offset);
+            current.push(batch.slice(offset, take));
+            offset += take;
+            room -= take;
+            if room == 0 {
+                groups.push(std::mem::take(&mut current));
+                room = max_rows;
+            }
+        }
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    groups
 }

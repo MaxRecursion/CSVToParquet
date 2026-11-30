@@ -24,15 +24,15 @@ objects() { # dir compiler flags... -> compiles our sources (warnings are errors
   for f in $ZSTD; do $cc $OPT $INCLUDES $DEFINES -w "$@" -c "$f" -o "$dir/zstd_$(basename "$f").o"; done
 }
 
-check_exports() { # library -> fails unless it exports exactly cp_abi_version and cp_convert_csv
+check_exports() { # library -> fails unless it exports exactly cp_abi_version, cp_configure and cp_convert_csv
   local exports
   case "$1" in
     *.dll) exports=$(${READOBJ:-llvm-readobj-18} --coff-exports "$1" | awk '$1=="Name:"{print $2}') ;;
     *.dylib) exports=$(nm -gU "$1" | awk '$2=="T"{sub(/^_/, "", $3); print $3}') ;;
     *) exports=$(nm -D --defined-only "$1" | awk '$2=="T"{print $3}') ;;
   esac
-  if [ "$(echo "$exports" | sort | tr '\n' ' ')" != "cp_abi_version cp_convert_csv " ]; then
-    echo "$1 exports [$exports], expected cp_abi_version and cp_convert_csv" >&2; exit 1
+  if [ "$(echo "$exports" | sort | tr '\n' ' ')" != "cp_abi_version cp_configure cp_convert_csv " ]; then
+    echo "$1 exports [$exports], expected cp_abi_version, cp_configure and cp_convert_csv" >&2; exit 1
   fi
 }
 

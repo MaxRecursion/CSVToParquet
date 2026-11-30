@@ -58,7 +58,7 @@ Settings live in the `Conversion` section of `appsettings.json`. Override them a
 | MaxUploadBytes | null | Upload cap for every route; null = no limit |
 | MaxNativeUploadBytes | 2147483648 (2 GiB) | Body cap for the ZSTD routes, including Base64 expansion and multipart framing; a smaller `MaxUploadBytes` wins |
 | MaxJsonUploadBytes | 268435456 (256 MiB) | Body cap for the DuckDB JSON route; a smaller `MaxUploadBytes` wins |
-| NativeThreads | 0 | Worker threads of the native converters; 0 = one per CPU core. The Rust library **shares** one pool of this size between all conversions; the C library starts this many threads per conversion and divides them between the conversions running at once |
+| NativeThreads | 0 | Workers in each native converter's process-wide pool (Rust and C), **shared by every conversion**; 0 = one per logical processor, in every processor group on Windows |
 | NativeLibraryPath | null | A custom Rust converter build; null = the one bundled for this OS and architecture |
 | CLibraryPath | null | A custom C converter build (`csvparquet`); null = the one bundled for this OS and architecture |
 
@@ -167,7 +167,7 @@ dotnet publish src/CsvToParquet.Api -c Release -r win-x64 --self-contained false
 - Install the ASP.NET Core 10 Hosting Bundle. Use an app pool with *No Managed Code* and 64-bit, because DuckDB ships no 32-bit Windows binary.
 - The included `web.config` uses in-process hosting (out-of-process adds a 2-minute request timeout) and sets `maxAllowedContentLength="4294967295"`. Compression is off because Parquet is already compressed.
 - **IIS caps uploads at ~4 GB** (`maxAllowedContentLength` is a 32-bit value); request filtering rejects larger uploads with 404.13 before the app sees them. For larger files use Windows Service mode.
-- IIS may run **several worker processes** for one app pool (web gardens, overlapped recycles). Each has its own DuckDB instance and native thread pool, so `DuckDbThreads`, `DuckDbMemoryLimit` and `NativeThreads` apply per process, not per app pool. Keep one worker process per app pool.
+- IIS may run **several worker processes** for one app pool (web gardens, overlapped recycles). Each has its own DuckDB instance and native thread pools, so `DuckDbThreads`, `DuckDbMemoryLimit` and `NativeThreads` apply per process, not per app pool. Keep one worker process per app pool.
 - Set the app pool's **Start Mode to AlwaysRunning** and enable **Preload** on the site (Application Initialization), and raise or disable the **Idle Time-out**, so the first conversion after a quiet period does not pay for process start, DuckDB start-up and loading the native library.
 - The publish folder's `runtimes\win-x64\native\finance_parquet.dll` and `csvparquet.dll` must be deployed with the app. At start-up the service checks each library's ABI version and refuses to start against a missing or stale copy, naming the file.
 - Uploads of 100-500 MB are well inside the limits: `maxAllowedContentLength` is ~4 GB and `MaxNativeUploadBytes` 2 GiB. Errors are returned as `application/problem+json`; the ASP.NET Core Module passes them through IIS custom error pages.
@@ -326,18 +326,19 @@ Measured on the 4-core, 16 GB Linux container used for this work, with synthetic
 
 | Upload | Rust route | C route | DuckDB `/api/convert` (every row, the default) | DuckDB with a 20,480-row sample (can round, see [Exact types](#exact-types)) |
 |---|---:|---:|---:|---:|
-| 100 MB CSV (785k rows) | **0.39 s** | **0.39 s** | 1.83 s | 0.77 s |
-| 250 MB CSV (1.95M rows) | **0.84 s** | 0.89 s | 4.11 s | 1.25 s |
-| 500 MB CSV (3.9M rows) | 1.66 s | **1.60 s** | 7.64 s | 2.46 s |
-| 500 MB CSV as Base64 (675 MB, 76-character lines) | 1.69 s | **1.66 s** | — | — |
+| 100 MB CSV (785k rows) | 0.40 s | **0.38 s** | 1.53 s | 0.77 s |
+| 250 MB CSV (1.95M rows) | 0.87 s | **0.79 s** | 3.66 s | 1.25 s |
+| 500 MB CSV (3.9M rows) | **1.64 s** | **1.64 s** | 6.66 s | 2.46 s |
+| 500 MB CSV as Base64 (675 MB, 76-character lines) | **1.64 s** | 1.70 s | — | — |
 | 210 MB JSON array of the 100 MB data | **0.81 s** | — | — | — |
 
 - **Before this work** (measured the same way in an earlier session), the Rust converter took 2.52, 6.08 and 12.02 s for the three CSVs and 13.47 s for the Base64 one.
 - **Output and accuracy.** The native output is the smallest: 124.7 MB (C) or 126.3 MB (Rust) for the 500 MB CSV, against 133 MB from DuckDB. It is the only one where every amount is an exact `DECIMAL`. All 3,899,745 rows of the 500 MB conversion were compared against the source CSV with DuckDB: every value, the row order and the amount total (to the cent) matched.
-- **Concurrency.** Four 100 MB conversions sent at once finished in 1.19 s (Rust) and 1.20 s (C), about the throughput of one large file. Rust spreads the cores with a shared pool; C divides its threads between the conversions running at once.
-- **Memory.** One 500 MB conversion in a fresh process peaked at 194 MB (Rust) and 131 MB (C) of anonymous memory, against 18 MB idle. The memory-mapped upload shows up as reclaimable file cache, not heap.
+- **Concurrency.** Four 100 MB conversions sent at once finished in 1.08 s (Rust) and 1.09 s (C), about the throughput of one large file: both engines share one worker pool between conversions ([details](#how-the-native-converters-use-every-core)).
+- **Memory.** One 500 MB conversion in a fresh process peaked at 262 MB (Rust) and 131 MB (C) of anonymous memory, against 18 MB idle. The memory-mapped upload shows up as reclaimable file cache, not heap.
 - **Base64** costs no more than raw CSV on a fast link: the body is decoded while it is received, at about 2.2 GB/s with line breaks (the BCL decoder skips whitespace itself). On a real network, send raw CSV when you can, because Base64 is a third larger.
 - **Library alone.** The 500 MB CSV converts in about 1.0 s with either engine; the previous library took 8.9 s.
+- The DuckDB columns with a 20,480-row sample, and the JSON row, were measured in the previous session; the rest after the multicore changes.
 
 ### C engine
 
@@ -356,7 +357,35 @@ It converts CSV only; JSON stays on the Rust route.
 
 - **Library alone:** 500 MB takes 0.99-1.02 s with the GCC build of the C library (how the Windows x64 DLL is built), 1.03-1.07 s with the clang build (Linux), and 1.03-1.04 s for Rust.
 - **Where the time goes:** both engines spend it the same way, parsing and ZSTD compression. Expect the same speed from either.
-- **Memory:** the C route peaks at about a third less, 131 MB against 194 MB for a 500 MB conversion.
+- **Memory:** the C route peaks at about half, 131 MB against 262 MB for a 500 MB conversion.
+
+### How the native converters use every core
+
+Both libraries run every conversion on one **process-wide worker pool** each. The pool has one worker per logical processor, or `NativeThreads`, and on Windows its workers are spread over every processor group, so servers with more than 64 logical processors use all of them. A conversion is split into small tasks:
+
+1. **Quote counting.** One task per block of 64 KiB to 1 MiB, at least eight blocks per worker, places record-aligned chunk boundaries.
+2. **UTF-8 validation and type inference.** One task per chunk, so each pass ends within about a millisecond of its last task instead of waiting on one large chunk.
+3. **Build, per row group of up to 122,880 rows.** One task per chunk parses and converts it; then one task per column encodes and compresses that column chunk. Several row groups are in flight, and the calling thread writes them in order.
+
+This has three effects:
+- **The cores stay busier.** Measured per pass of the C library on 4 cores, the inference and build passes went from 74-95% to 94-99% busy.
+- **Row groups keep DuckDB's size on any server.** Before, the libraries cut a 100 MB file into more, smaller row groups the more cores there were. Now the layout is the same on 4 cores or 64, which also keeps the file efficient to query in DuckDB-WASM.
+- **Concurrent uploads share the pool.** Before, the C library started its own threads per conversion. Now concurrent uploads fill each other's idle moments.
+
+Measured on the 4-core container, old build against new, median of several best-of-three runs:
+
+| | Rust route | C route |
+|---|---:|---:|
+| 100 MB CSV, end to end | 0.374 → 0.342 s (-9%) | 0.355 → 0.353 s |
+| 250 MB CSV, end to end | 0.896 → 0.829 s (-7%) | 0.865 → 0.818 s (-5%) |
+| 500 MB CSV, end to end | 1.630 → 1.640 s | 1.660 → 1.609 s (-3%) |
+| Four 100 MB uploads at once | 1.114 → 1.101 s | **1.338 → 1.085 s (-19%)** |
+| Library alone, 100 / 250 / 500 MB | -9% / -7% / -2% | -8% / -9% / -5% |
+
+- **Uploads are unchanged.** Receiving the body is a fifth to a quarter of the end-to-end time, and this change does not touch it.
+- **Small files are a few milliseconds slower.** A 10 MB file is now one well-sized row group rather than eight small ones, so its encoding has less to spread: 0.043 → 0.052 s on the C route and 0.056 → 0.062 s on Rust.
+- **Bigger servers gain the most.** On 4 cores the old scheduler already kept a 500 MB conversion about 94% busy, so most of the headroom shows up with more cores and concurrent requests, which this container cannot show.
+- **Rust memory rose.** Rust now encodes all of a row group's columns at once, so a 500 MB conversion peaks at 262 MB of anonymous memory instead of 194 MB. The C route stays at 131 MB.
 
 ### Faster still, without giving up accuracy
 

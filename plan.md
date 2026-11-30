@@ -177,6 +177,13 @@ See [native/csv-parquet-c/README.md](native/csv-parquet-c/README.md) and the fol
 - [x] 12.6 .NET tests: the accuracy suite and the 100 MB Kestrel tests run against both engines; `CEngineTests` compares C and Rust output value for value.
 - [x] 12.7 Speed: 64-bit decimal fast path, eight-byte quote counting, SSE2 field scanning. 500 MB: C library 0.99-1.07 s, Rust 1.03 s; end to end the routes tie, and the C route uses about a third less memory.
 
+### Phase 13: Every core, in both native engines
+- [x] 13.1 C: process-wide worker pool with prioritised per-conversion task queues (`cp_configure`, ABI 2); the API configures it at start-up and no longer splits threads per request.
+- [x] 13.2 Both: chunks of 64 KiB to 1 MiB for quote counting, UTF-8 and inference; row groups of up to 122,880 rows whatever the core count; parsing by chunk and encoding by column within each row group.
+- [x] 13.3 C: per-worker inference states (private copies, cache-line padded) and a window of `4 + workers / 4` row groups. Rust: nested chunk parsing only when row groups are fewer than workers.
+- [x] 13.4 Both: workers spread over every Windows processor group.
+- [x] 13.5 Verified with ASan/UBSan and TSan (1,883 C checks, including six concurrent conversions), fuzzing, 23 Rust tests, C-against-Rust value comparisons, and 181 .NET tests; measured old against new in the library and end to end.
+
 ## 6. Large-file safeguards
 
 - [x] S1: Body size limit lifted per request via `IHttpMaxRequestBodySizeFeature`, before the body is read (Phase 4). Implemented by task 4.2.

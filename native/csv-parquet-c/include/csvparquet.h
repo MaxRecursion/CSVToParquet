@@ -30,7 +30,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever an exported signature, a struct layout or a code below changes. */
-#define CP_ABI_VERSION 1
+#define CP_ABI_VERSION 2
 
 /* Status codes returned by cp_convert_csv. */
 #define CP_OK 0
@@ -69,7 +69,7 @@ typedef struct cp_options {
     int32_t struct_size;        /* sizeof(cp_options) */
     int32_t zstd_level;         /* 1-22 */
     int32_t delimiter;          /* one ASCII byte other than '"', '\r' or '\n' */
-    int32_t threads;            /* worker threads; 0 = one per logical CPU */
+    int32_t threads;            /* most of this conversion's tasks running at once; 0 = the whole shared pool */
     int64_t max_row_group_rows; /* 0 = 122880 */
     int32_t schema_count;       /* 0 = infer every column from the data */
     int32_t reserved;
@@ -84,6 +84,14 @@ typedef int32_t (CP_CALL *cp_write_fn)(void *context, const uint8_t *data, size_
 typedef int32_t (CP_CALL *cp_cancel_fn)(void *context);
 
 CP_EXPORT int32_t CP_CALL cp_abi_version(void);
+
+/*
+ * Starts the process-wide worker pool that every conversion shares, with `threads` workers (0 = one per logical
+ * processor, across every processor group on Windows), and returns its size. Call it once before the first conversion
+ * to choose the size; later calls, and conversions, keep the existing pool. The pool lives as long as the process, so
+ * never unload the library.
+ */
+CP_EXPORT int32_t CP_CALL cp_configure(int32_t threads);
 
 /*
  * Converts `length` bytes of UTF-8 CSV (with a header row) to ZSTD Parquet, written through `write`.
