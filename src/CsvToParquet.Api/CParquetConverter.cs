@@ -1,6 +1,4 @@
 using System.Globalization;
-using System.IO.MemoryMappedFiles;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Extensions.Options;
@@ -12,21 +10,18 @@ namespace CsvToParquet.Api;
 /// the same lossless whole-file type inference, error messages and schema rules as the Rust library.
 /// </summary>
 /// <remarks>
-/// <para>The library does no file I/O: the spooled upload is memory-mapped and handed over as one span, and the Parquet
-/// bytes come back through a write callback that appends them to the output file. It never terminates the process:
-/// every failure, out-of-memory included, comes back as a status code and a message.</para>
+/// <para>Conversions are sessions fed while the upload arrives: the library chunks, validates and type-checks what has
+/// arrived (and with a known schema builds row groups) on its pool, and finishes once the last byte is in. It does no
+/// file I/O: the spooled upload is memory-mapped, and the Parquet bytes come back through callbacks. It never
+/// terminates the process: every failure, out-of-memory included, comes back as a status code and a message.</para>
 /// <para>Every conversion runs on the library's one process-wide worker pool, started here at start-up with
-/// <c>Conversion:NativeThreads</c> workers (0 = one per logical processor, in every processor group on Windows). Work is
-/// split into small tasks (about a megabyte of CSV to parse, one column of a row group to encode), so a single upload
-/// keeps every core busy and concurrent uploads fill each other's gaps instead of oversubscribing the machine.</para>
+/// <c>Conversion:NativeThreads</c> workers (0 = one per logical processor, in every processor group on Windows).</para>
 /// <para>The library is loaded once at start-up, and a missing library or one built for another ABI version fails the
 /// start-up. It is never unloaded, so a conversion that outlives the host's shutdown timeout never calls freed code.</para>
 /// </remarks>
-internal sealed unsafe class CParquetConverter
+internal sealed unsafe class CParquetConverter : ICsvEngine
 {
-    public const int ExpectedAbiVersion = 2;
-
-    private const int StatusOk = 0, StatusInvalidInput = 1, StatusCancelled = 3, StatusBadOptions = 4;
+    public const int ExpectedAbiVersion = 3;
 
     /// <summary><c>cp_column_spec</c></summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -49,8 +44,9 @@ internal sealed unsafe class CParquetConverter
         public int Threads;
         public long MaxRowGroupRows;
         public int SchemaCount;
-        public int Reserved;
+        public int SchemaMode;
         public ColumnSpec* Schema;
+        public long ExpectedLength;
     }
 
     /// <summary>The column kinds of <c>enum cp_kind</c>, by DuckDB type name.</summary>
@@ -73,8 +69,12 @@ internal sealed unsafe class CParquetConverter
 
     private const int DecimalKind = 9;
 
-    private readonly delegate* unmanaged[Cdecl]<byte*, ulong, Options*, delegate* unmanaged[Cdecl]<nint, byte*, nuint, int>,
-        nint, delegate* unmanaged[Cdecl]<nint, int>, nint, byte*, nuint, int> _convert;
+    private readonly delegate* unmanaged[Cdecl]<Options*, nint*, byte*, nuint, int> _open;
+    private readonly delegate* unmanaged[Cdecl]<nint, byte*, ulong, NativeHost*, byte*, nuint, int> _feed;
+    private readonly delegate* unmanaged[Cdecl]<nint, byte*, ulong, NativeHost*, byte*, nuint, int> _finish;
+    private readonly delegate* unmanaged[Cdecl]<nint, void> _close;
+
+    public string Name => "c";
 
     /// <summary>Workers in the library's shared pool.</summary>
     public int Threads { get; }
@@ -101,83 +101,24 @@ internal sealed unsafe class CParquetConverter
                 $"The C Parquet library '{LibraryPath}' implements ABI version {version}, but this build needs {ExpectedAbiVersion}. Redeploy it from this build.");
         }
 
-        _convert = (delegate* unmanaged[Cdecl]<byte*, ulong, Options*, delegate* unmanaged[Cdecl]<nint, byte*, nuint, int>,
-            nint, delegate* unmanaged[Cdecl]<nint, int>, nint, byte*, nuint, int>)NativeLibrary.GetExport(library, "cp_convert_csv");
+        _open = (delegate* unmanaged[Cdecl]<Options*, nint*, byte*, nuint, int>)NativeLibrary.GetExport(library, "cp_session_open");
+        _feed = (delegate* unmanaged[Cdecl]<nint, byte*, ulong, NativeHost*, byte*, nuint, int>)NativeLibrary.GetExport(library, "cp_session_feed");
+        _finish = (delegate* unmanaged[Cdecl]<nint, byte*, ulong, NativeHost*, byte*, nuint, int>)NativeLibrary.GetExport(library, "cp_session_finish");
+        _close = (delegate* unmanaged[Cdecl]<nint, void>)NativeLibrary.GetExport(library, "cp_session_close");
         var configure = (delegate* unmanaged[Cdecl]<int, int>)NativeLibrary.GetExport(library, "cp_configure");
         Threads = configure(settings.NativeThreads);
         logger.LogInformation("C Parquet converter ready: {Path}, {Threads} worker threads", LibraryPath, Threads);
     }
 
-    /// <summary>Converts the CSV file at <paramref name="input"/> to a new ZSTD Parquet file at <paramref name="output"/>.</summary>
-    /// <param name="delimiter">One ASCII character, or null for a comma.</param>
-    /// <param name="schema">Column names and DuckDB type names, in output order, or null to infer every column.</param>
-    /// <exception cref="NativeConversionException">422 when the data cannot be converted, 400 when the options are unusable.</exception>
-    public Task<NativeConversionResult> ConvertAsync(string input, string output, int level, string? delimiter,
-        IReadOnlyDictionary<string, string>? schema, CancellationToken ct)
+    /// <summary>Opens a session. The schema is validated here, before any upload byte is read.</summary>
+    /// <exception cref="NativeConversionException">400 for an unsupported type or an impossible DECIMAL.</exception>
+    public ICsvSession Open(CsvSessionOptions settings)
     {
-        // Validated before the thread starts, so a bad schema costs nothing.
-        var specs = schema is null ? null : ParseSchema(schema);
-        return Task.Factory.StartNew(() => Convert(input, output, level, delimiter?[0] ?? ',', specs, ct), ct,
-            TaskCreationOptions.LongRunning, TaskScheduler.Default);
-    }
-
-    private sealed class CallbackState(FileStream output, CancellationToken ct)
-    {
-        public FileStream Output { get; } = output;
-        public CancellationToken Token { get; } = ct;
-        public Exception? WriteError { get; set; }
-    }
-
-    private NativeConversionResult Convert(string input, string output, int level, char delimiter,
-        (byte[] Name, int Kind, int Precision, int Scale)[]? specs, CancellationToken ct)
-    {
-        ct.ThrowIfCancellationRequested();
-        var message = new byte[64 * 1024];
-        var status = -1;
-        var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024 * 1024);
-        var state = new CallbackState(file, ct);
-        try
-        {
-            var handle = GCHandle.Alloc(state);
-            try
-            {
-                status = Run(input, level, delimiter, specs, handle, message);
-            }
-            finally
-            {
-                handle.Free();
-            }
-
-            if (status == StatusOk) file.Flush();
-        }
-        finally
-        {
-            // The caller deletes the partial file of a failed conversion; failing to flush it must not hide why.
-            try { file.Dispose(); }
-            catch (Exception ex) when (status != StatusOk && ex is IOException or UnauthorizedAccessException) { }
-        }
-
-        if (state.WriteError is { } error)
-            throw new IOException($"Writing the Parquet file failed: {error.Message}", error);
-
-        var length = Array.IndexOf(message, (byte)0);
-        var detail = Encoding.UTF8.GetString(message, 0, length < 0 ? message.Length : length);
-        return status switch
-        {
-            StatusOk => NativeConversionResult.Parse(detail),
-            StatusInvalidInput => throw new NativeConversionException(StatusCodes.Status422UnprocessableEntity, detail),
-            StatusCancelled => throw new OperationCanceledException(ct),
-            StatusBadOptions => throw new NativeConversionException(StatusCodes.Status400BadRequest, detail),
-            _ => throw new IOException($"C Parquet conversion failed ({status}): {detail}")
-        };
-    }
-
-    private int Run(string input, int level, char delimiter,
-        (byte[] Name, int Kind, int Precision, int Scale)[]? specs, GCHandle state, byte[] message)
-    {
+        var specs = settings.Schema is null ? null : ParseSchema(settings.Schema);
         var columns = specs?.Length ?? 0;
         var names = new GCHandle[columns];
         var schema = stackalloc ColumnSpec[Math.Max(columns, 1)];
+        var message = new byte[NativeStatus.MessageCapacity];
         try
         {
             for (var i = 0; i < columns; i++)
@@ -195,19 +136,21 @@ internal sealed unsafe class CParquetConverter
             var options = new Options
             {
                 StructSize = sizeof(Options),
-                ZstdLevel = level,
-                Delimiter = delimiter,
+                ZstdLevel = settings.Level,
+                Delimiter = settings.Delimiter,
                 Threads = 0, // the whole shared pool
                 SchemaCount = columns,
-                Schema = columns > 0 ? schema : null
+                SchemaMode = (int)settings.Mode,
+                Schema = columns > 0 ? schema : null,
+                ExpectedLength = Math.Max(settings.ExpectedLength, 0)
             };
 
-            using var map = MappedInput.Open(input);
+            nint session;
+            int status;
             fixed (byte* text = message)
-            {
-                var context = GCHandle.ToIntPtr(state);
-                return _convert(map.Pointer, map.Length, &options, &Write, context, &IsCancelled, context, text, (nuint)message.Length);
-            }
+                status = _open(&options, &session, text, (nuint)message.Length);
+            NativeStatus.ThrowIfFailed(status, NativeStatus.Text(message), null, "C Parquet");
+            return new Session(this, session, message);
         }
         finally
         {
@@ -216,96 +159,44 @@ internal sealed unsafe class CParquetConverter
         }
     }
 
-    /// <summary>A read-only view of the whole input file; a zero-length file maps to a null pointer.</summary>
-    private sealed class MappedInput : IDisposable
+    private sealed class Session(CParquetConverter library, nint handle, byte[] message) : ICsvSession
     {
-        private readonly MemoryMappedFile? _file;
-        private readonly MemoryMappedViewAccessor? _view;
+        private nint _handle = handle;
 
-        public byte* Pointer { get; }
-
-        public ulong Length { get; }
-
-        private MappedInput(MemoryMappedFile? file, MemoryMappedViewAccessor? view, byte* pointer, ulong length)
+        public void Feed(byte* data, ulong length, HostBinding host)
         {
-            _file = file;
-            _view = view;
-            Pointer = pointer;
-            Length = length;
+            var native = host.Host;
+            int status;
+            fixed (byte* text = message)
+                status = library._feed(Handle, data, length, &native, text, (nuint)message.Length);
+            NativeStatus.ThrowIfFailed(status, NativeStatus.Text(message), host, "C Parquet");
         }
 
-        public static MappedInput Open(string path)
+        public NativeConversionResult Finish(byte* data, ulong length, HostBinding host)
         {
-            var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.None);
-            MemoryMappedFile? file = null;
-            MemoryMappedViewAccessor? view = null;
-            try
-            {
-                var length = (ulong)stream.Length;
-                if (length == 0)
-                {
-                    stream.Dispose();
-                    return new MappedInput(null, null, null, 0);
-                }
-
-                file = MemoryMappedFile.CreateFromFile(stream, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
-                view = file.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
-                byte* pointer = null;
-                view.SafeMemoryMappedViewHandle.AcquirePointer(ref pointer);
-                return new MappedInput(file, view, pointer + view.PointerOffset, length);
-            }
-            catch
-            {
-                view?.Dispose();
-                if (file is null) stream.Dispose();
-                else file.Dispose();
-                throw;
-            }
+            var native = host.Host;
+            int status;
+            fixed (byte* text = message)
+                status = library._finish(Handle, data, length, &native, text, (nuint)message.Length);
+            var detail = NativeStatus.Text(message);
+            NativeStatus.ThrowIfFailed(status, detail, host, "C Parquet");
+            return NativeConversionResult.Parse(detail);
         }
 
+        private nint Handle => _handle != 0 ? _handle : throw new ObjectDisposedException(nameof(Session));
+
+        /// <summary>Stops the session's tasks and releases it; never calls the host.</summary>
         public void Dispose()
         {
-            if (_view is not null)
-            {
-                _view.SafeMemoryMappedViewHandle.ReleasePointer();
-                _view.Dispose();
-            }
-
-            _file?.Dispose();
+            var handle = Interlocked.Exchange(ref _handle, 0);
+            if (handle != 0) library._close(handle);
         }
     }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static int Write(nint context, byte* data, nuint length)
-    {
-        var state = (CallbackState)GCHandle.FromIntPtr(context).Target!;
-        try
-        {
-            while (length > 0)
-            {
-                var count = (int)Math.Min(length, (nuint)int.MaxValue);
-                state.Output.Write(new ReadOnlySpan<byte>(data, count));
-                data += count;
-                length -= (nuint)count;
-            }
-
-            return 0;
-        }
-        catch (Exception ex)
-        {
-            // Exceptions must not cross into native code; the conversion stops and Convert rethrows this.
-            state.WriteError = ex;
-            return 1;
-        }
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static int IsCancelled(nint context) =>
-        ((CallbackState)GCHandle.FromIntPtr(context).Target!).Token.IsCancellationRequested ? 1 : 0;
 
     /// <summary>Maps DuckDB type names to <c>cp_kind</c> values with the rules of the Rust library's <c>schema.rs</c>.</summary>
     /// <exception cref="NativeConversionException">400 for an unsupported type or an impossible DECIMAL.</exception>
-    internal static (byte[] Name, int Kind, int Precision, int Scale)[] ParseSchema(IReadOnlyDictionary<string, string> schema)
+    internal static (byte[] Name, int Kind, int Precision, int Scale)[] ParseSchema(
+        IReadOnlyCollection<KeyValuePair<string, string>> schema)
     {
         if (schema.Count == 0) throw Options("the schema must name at least one column");
         var seen = new HashSet<string>(StringComparer.Ordinal);

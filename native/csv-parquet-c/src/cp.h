@@ -312,6 +312,9 @@ void cp_job_wait_locked(cp_job *job, unsigned ms);
 
 #ifdef CP_TESTING
 extern size_t cp_testing_chunk_target; /* non-zero: chunk size in bytes, for tests only */
+extern size_t cp_testing_window_bytes; /* non-zero: bytes in flight while building, for tests only */
+extern int cp_testing_masks; /* the structural index's mask builder, for tests only (see csv.c) */
+void cp_testing_parse(const uint8_t *data, size_t len, uint8_t delim, int masks, cp_buf *out);
 #endif
 
 #endif

@@ -5,14 +5,16 @@ An internal ASP.NET Core 10 minimal API that converts CSV, Base64 CSV and JSON u
 **Use the ZSTD routes** (`/api/convert/csv-to-zstd-parquet`, `/api/convert/base64-csv-to-zstd-parquet`, `/api/convert/json-to-zstd-parquet`). They are served by a bundled Rust library that:
 
 - **infers every column's type from the whole file and only types a column when every value converts without loss**: money stays exact as `DECIMAL`, `00501` and `+14155551234` stay text, a `12.5` in row 30,001 is not rounded, invalid or ambiguous dates are never guessed ([rules](#exact-types));
-- **parses, converts and ZSTD-encodes row groups in parallel** on one process-wide thread pool: a 500 MB CSV converts in about 1.6 s end to end on 4 cores. That is 7x faster than the previous Rust converter and 4.6x faster than DuckDB reading every row ([measurements](#performance));
-- keeps memory flat as payloads grow (the spooled upload is memory-mapped and processed in row-group-sized chunks) and reports bad input as a 422 naming the line, column and value.
+- **converts while the upload arrives**: chunking, UTF-8 checks and type inference keep pace with the body, and when the service has seen the CSV's header before (or the client sends the schema) whole row groups are encoded as well. On a 1 Gbit/s link a 500 MB CSV is converted about 0.2 s after its last byte arrives;
+- **parses, converts and ZSTD-encodes row groups in parallel** on one process-wide thread pool: a 500 MB CSV converts in about 1.4 s end to end on 4 cores over loopback, 8.6x faster than the original Rust converter and 4.8x faster than DuckDB reading every row ([measurements](#performance));
+- **accepts compressed uploads** (`Content-Encoding: gzip`, `deflate` or `br`, as a browser's `CompressionStream` produces), **streams the Parquet back while it is written**, and with `keep=true` **keeps the result for HTTP range requests**, so DuckDB-WASM can query it without downloading it whole ([details](#zstd-routes-native-converters));
+- keeps memory flat as payloads grow (the upload is memory-mapped as it is spooled and processed in row-group-sized chunks) and reports bad input as a 422 naming the line, column and value.
 
 The same CSV routes also run on a **C engine**: `/api/convert/c/csv-to-zstd-parquet` and `/api/convert/c/base64-csv-to-zstd-parquet`. They are served by `csvparquet.dll`, a dependency-free C11 port of the Rust library's CSV path, and produce the same types, values and error messages ([details](#c-engine)).
 
 The original routes `POST /api/convert` (CSV) and `POST /api/convert/json-to-parquet` remain and use [DuckDB](https://duckdb.org): one `COPY` per request on a shared warm DuckDB instance, with a configurable codec. DuckDB types decimals and integers beyond 64 bits as `DOUBLE`, so prefer the ZSTD routes when exact numbers matter.
 
-Every route streams the upload to a temp file, converts it synchronously on a dedicated thread (never a thread-pool thread), and streams the Parquet back from disk with `Content-Length`, deleting both files when the response ends. Requests are served in parallel: `MaxConcurrentRequests` caps how many are admitted and `MaxConcurrentConversions` caps how many convert at once; the rest queue. A client that disconnects has its conversion cancelled.
+The DuckDB routes spool the upload to a temp file, convert it on a dedicated thread (never a thread-pool thread), and stream the Parquet back from disk with `Content-Length`. The ZSTD routes convert on a dedicated thread while the upload is spooled, and stream the Parquet from the moment it can no longer fail because of the data, while later row groups are still being written. Both delete their files when the response ends. Requests are served in parallel: `MaxConcurrentRequests` caps how many are admitted and `MaxConcurrentConversions` caps how many convert at once; the rest queue. A client that disconnects has its conversion cancelled.
 
 ## Run locally
 
@@ -61,8 +63,10 @@ Settings live in the `Conversion` section of `appsettings.json`. Override them a
 | NativeThreads | 0 | Workers in each native converter's process-wide pool (Rust and C), **shared by every conversion**; 0 = one per logical processor, in every processor group on Windows |
 | NativeLibraryPath | null | A custom Rust converter build; null = the one bundled for this OS and architecture |
 | CLibraryPath | null | A custom C converter build (`csvparquet`); null = the one bundled for this OS and architecture |
+| SchemaCacheEntries | 1000 | CSV headers whose last written column types are remembered, so the next upload with the same header is converted while it arrives; 0 = off. It never changes the output ([details](#remembered-schemas)) |
+| ResultRetentionMinutes | 60 | Minutes a result kept with `keep=true` stays available under `/api/results/` |
 
-`Cors:AllowedOrigins` (an array, empty by default) lets a browser app on another origin, such as the Blazor client, call the conversion routes and read the `X-Parquet-Schema`, `X-Parquet-Rows` and `Server-Timing` headers.
+`Cors:AllowedOrigins` (an array, empty by default) lets a browser app on another origin, such as the Blazor client, call the conversion routes and read the `X-Parquet-Schema`, `X-Parquet-Rows`, `X-Parquet-Schema-Cache`, `Server-Timing` and `Location` headers, and read kept results under `/api/results/` with range requests (`GET`, `HEAD` and `DELETE`, exposing `Content-Range`, `Accept-Ranges`, `Content-Length` and `ETag`).
 
 An empty `WorkDirectory` means the default temp folder. At startup the service creates the folder, fails fast if it isn't on a local drive or isn't writable, and deletes leftovers older than 24 hours. A setting the service cannot use — an unknown codec, a memory limit DuckDB rejects, a negative limit, a missing or stale native library — fails at startup with a message naming it, not on the first request.
 
@@ -99,20 +103,21 @@ The last two rows are the point: converting no longer holds thread-pool threads,
 
 | Status | When |
 |---|---|
-| 200 | The Parquet file (`application/vnd.apache.parquet`, with `Content-Length`) |
-| 400 | Empty body, a malformed or truncated request, or unusable options (`level`, `delimiter`, `X-Parquet-Schema`) |
+| 200 | The Parquet file (`application/vnd.apache.parquet`). The DuckDB routes send `Content-Length`. The ZSTD routes send the file while it is written, without one, and only once it can no longer fail because of the data; an internal failure after that (out of memory, disk) breaks the connection rather than ending a truncated file |
+| 201 | `keep=true` on a ZSTD route: JSON with the kept file's `url`, `rows`, `rowGroups`, `bytes`, `columns` and `expiresAt`, and the URL in `Location` |
+| 400 | Empty body, a malformed or truncated request, a body that is not valid gzip, deflate or Brotli data, or unusable options (`level`, `delimiter`, `X-Parquet-Schema`, `X-Uncompressed-Length`) |
 | 413 | Upload larger than `MaxUploadBytes` (under IIS, uploads over ~4 GB are rejected by IIS itself with 404.13) |
-| 415 | A `Content-Type` the route does not accept, a compressed body or a charset other than UTF-8 |
-| 422 | The upload cannot be converted: malformed CSV or JSON, invalid UTF-8, a row with the wrong number of fields, or a value that does not fit a declared type. `detail` names the line, column and value |
+| 415 | A `Content-Type` the route does not accept, a charset other than UTF-8, or a `Content-Encoding` other than `gzip`, `deflate` or `br` (the DuckDB routes take uncompressed bodies only) |
+| 422 | The upload cannot be converted: malformed CSV or JSON, invalid UTF-8, a row with the wrong number of fields, or a value that does not fit a declared type. `detail` names the line, column and value. On the ZSTD CSV routes, a bad header, or invalid UTF-8 with every row before it checked, is answered before the upload ends |
 | 500 | Server-side DuckDB failure (out of memory, I/O error) |
 | 503 | Over `MaxConcurrentRequests` + `MaxQueuedRequests`, or no conversion slot came free within `ConversionQueueTimeoutSeconds`. Carries `Retry-After` |
-| 507 | Free space on the WorkDirectory drive is less than 2 × `Content-Length` |
+| 507 | Free space on the WorkDirectory drive is less than 2 × the upload: `Content-Length`, or `X-Uncompressed-Length` for a compressed body |
 
 Errors are returned as `application/problem+json`.
 
 ## Clients
 
-A multi-GB conversion can take minutes, and no bytes flow while DuckDB converts. Clients must stream in both directions and must not time out early.
+A multi-GB conversion can take minutes, and no bytes flow while DuckDB converts. Clients must stream in both directions and must not time out early. On the ZSTD routes most of the conversion happens while the body is received, and the response starts as soon as the file can no longer fail because of the data.
 
 ### curl
 
@@ -272,11 +277,20 @@ The Playwright runner supports fresh browser contexts and CDP network throttling
 | `/api/convert/c/csv-to-zstd-parquet` | As `csv-to-zstd-parquet`, converted by the C engine | As `csv-to-zstd-parquet` |
 | `/api/convert/c/base64-csv-to-zstd-parquet` | As `base64-csv-to-zstd-parquet`, converted by the C engine | As `base64-csv-to-zstd-parquet` |
 
-Query options: `level` (ZSTD 1-22, default 3) and, for CSV, `delimiter` (one character such as `;` or `|`, or `tab`; default `,`). The response is `converted.parquet` (`application/vnd.apache.parquet`) with these headers:
+Query options: `level` (ZSTD 1-22, default 3); for CSV, `delimiter` (one character such as `;` or `|`, or `tab`; default `,`); and `keep=true` to keep the file under `/api/results/` instead of sending it (below).
+
+Request headers:
+
+- `Content-Encoding: gzip`, `deflate` or `br`: the body is decompressed while it is received. In a browser, `file.stream().pipeThrough(new CompressionStream('gzip'))` produces it. The upload limit applies to the decompressed size as well, so a decompression bomb gets a 413. Compression pays off on links slower than about 1.5 Gbit/s: beyond that, decompressing (about 200 MB/s for gzip) takes longer than the bytes it saves;
+- `X-Uncompressed-Length`: the size before compression, when the client knows it (`file.size`). It sizes the conversion's work units and the disk-space check;
+- `X-Parquet-Schema`: see [Exact types](#exact-types).
+
+The response is `converted.parquet` (`application/vnd.apache.parquet`) with these headers:
 
 - `X-Parquet-Rows`: the row count;
 - `X-Parquet-Schema`: the written columns and DuckDB types as JSON, for example `{"id":"BIGINT","amount":"DECIMAL(18,2)"}`. Send the same value back as the request's `X-Parquet-Schema` to pin the types of later conversions;
-- `Server-Timing`: upload, queue and conversion time.
+- `X-Parquet-Schema-Cache` (CSV): `hit` when the types remembered for the header were right, `stale` when they were not, `miss` when there were none ([details](#remembered-schemas));
+- `Server-Timing`: `upload` (receiving the body, while the conversion keeps pace), `queue` (from the last byte until a conversion slot) and `convert` (from the slot until the first Parquet byte).
 
 ```powershell
 $api = 'http://127.0.0.1:5100/api/convert'
@@ -284,9 +298,38 @@ curl.exe --fail-with-body -T ledger.csv -X POST -H "Content-Type: text/csv" "$ap
 curl.exe --fail-with-body -F "file=@ledger.csv;type=text/csv" "$api/csv-to-zstd-parquet" -o ledger.parquet
 curl.exe --fail-with-body -T ledger.json -X POST -H "Content-Type: application/json" "$api/json-to-zstd-parquet" -o ledger.parquet
 curl.exe --fail-with-body -T ledger.b64 -X POST -H "Content-Type: text/plain" "$api/base64-csv-to-zstd-parquet" -o ledger.parquet
+curl.exe --fail-with-body -T ledger.csv.gz -X POST -H "Content-Type: text/csv" -H "Content-Encoding: gzip" "$api/csv-to-zstd-parquet" -o ledger.parquet
+curl.exe --fail-with-body -T ledger.csv -X POST -H "Content-Type: text/csv" "$api/csv-to-zstd-parquet?keep=true"
 ```
 
 `-T` streams the file; `--data-binary @file` would load it into memory first. Use the C# `HttpClient` pattern under [Clients](#clients) for large files.
+
+### Kept results and range requests
+
+With `keep=true` the response is `201 Created` with JSON of the form `{"id":"…","url":"/api/results/…","rows":…,"rowGroups":…,"bytes":…,"columns":[{"name":…,"type":…}],"expiresAt":"…"}`. The file is then served at that URL for `Conversion:ResultRetentionMinutes` (60 by default):
+
+| Route | |
+|---|---|
+| `GET /api/results/{id}`, `HEAD /api/results/{id}` | The file, with `Range` requests (`206 Partial Content`), `ETag` and `Last-Modified` |
+| `DELETE /api/results/{id}` | Deletes it before it expires (`204`) |
+
+The id is 128 random bits, so the URL itself is the permission to read the file. DuckDB-WASM reads such a file remotely, fetching only the footer and the column chunks a query needs:
+
+```js
+await db.registerFileURL('ledger.parquet', resultUrl, duckdb.DuckDBDataProtocol.HTTP, false);
+const result = await conn.query("SELECT region, sum(amount) FROM 'ledger.parquet' GROUP BY region");
+```
+
+For a 500 MB CSV the `201` arrives 1.3 s after the upload starts (on loopback), and reading the footer's last 64 KiB takes 16 ms.
+
+### Remembered schemas
+
+The service remembers the column types it last wrote for each CSV header (`Conversion:SchemaCacheEntries`, keyed by the header's exact bytes and the delimiter, in memory). When a later upload starts with the same header and has no `X-Parquet-Schema`, the native library is given those types as an *expected* schema. It encodes row groups with them while the upload arrives, and still observes every value for type inference. At the end there are two outcomes:
+
+- If inference over the whole file gives the same types, the work done during the upload is kept, and the response follows the last byte almost at once (`X-Parquet-Schema-Cache: hit`).
+- If not (say a late `12.5` in a column that was all integers before), what was built is dropped and the file is converted again with the inferred types (`stale`).
+
+**The output is always exactly what inference alone would produce**, byte for byte, and the tests check this on both engines. A wrong guess only costs the CPU time spent during the upload.
 
 ### Exact types
 
@@ -313,7 +356,7 @@ Send `X-Parquet-Schema` to choose the columns, their order and their types inste
 
 ### Using the Parquet in Blazor WebAssembly with DuckDB-WASM
 
-Register the downloaded bytes with DuckDB-WASM (`db.registerFileBuffer('data.parquet', bytes)`) and query `read_parquet('data.parquet')`. The files use Parquet 2 data pages and encodings, with column statistics for filter push-down. Checked with DuckDB-WASM 1.32.0 (DuckDB 1.4.3, the version the benchmark client bundles) in headless Chromium: every type in the table above, nested STRUCT/LIST columns and a 100 MB conversion read back with exact values.
+Register the downloaded bytes with DuckDB-WASM (`db.registerFileBuffer('data.parquet', bytes)`) and query `read_parquet('data.parquet')`, or convert with `keep=true` and register the result URL with `registerFileURL` to read only what each query needs ([kept results](#kept-results-and-range-requests)). The files use Parquet 2 data pages and encodings, with column statistics for filter push-down. Checked with DuckDB-WASM 1.32.0 (DuckDB 1.4.3, the version the benchmark client bundles) in headless Chromium: every type in the table above, nested STRUCT/LIST columns and a 100 MB conversion read back with exact values.
 
 - `DECIMAL` columns arrive in JavaScript as Arrow decimals. Aggregate them in SQL (`sum(amount)` stays exact) and convert for display in the query: `amount::VARCHAR` for exact text, or `amount::DOUBLE` for charting.
 - `TIMESTAMPTZ` values are UTC instants. DuckDB-WASM without the ICU extension renders them in UTC (`2025-01-31 04:30:00+00`); with ICU loaded it uses the session `TimeZone`.
@@ -322,86 +365,82 @@ Register the downloaded bytes with DuckDB-WASM (`db.registerFileBuffer('data.par
 
 ### Performance
 
-Measured on the 4-core, 16 GB Linux container used for this work, with synthetic financial CSVs of 12 columns (ids, dates, microsecond timestamps, accounts, regions, currencies, 2- and 6-place amounts, free text with quoted commas, ZIP codes with leading zeros, booleans). Times are end to end over HTTP on loopback (upload, conversion, download), best of three, at ZSTD level 3.
+Measured on the 4-core, 16 GB Linux container used for this work, with synthetic financial CSVs of 12 columns (ids, dates, microsecond timestamps, accounts, regions, currencies, 2- and 6-place amounts, free text with quoted commas, ZIP codes with leading zeros, booleans). Times are end to end over HTTP (upload, conversion, download), best of two or three, at ZSTD level 3.
 
-| Upload | Rust route | C route | DuckDB `/api/convert` (every row, the default) | DuckDB with a 20,480-row sample (can round, see [Exact types](#exact-types)) |
-|---|---:|---:|---:|---:|
-| 100 MB CSV (785k rows) | 0.40 s | **0.38 s** | 1.53 s | 0.77 s |
-| 250 MB CSV (1.95M rows) | 0.87 s | **0.79 s** | 3.66 s | 1.25 s |
-| 500 MB CSV (3.9M rows) | **1.64 s** | **1.64 s** | 6.66 s | 2.46 s |
-| 500 MB CSV as Base64 (675 MB, 76-character lines) | **1.64 s** | 1.70 s | — | — |
-| 210 MB JSON array of the 100 MB data | **0.81 s** | — | — | — |
+**On loopback**, where the upload is nearly free:
 
-- **Before this work** (measured the same way in an earlier session), the Rust converter took 2.52, 6.08 and 12.02 s for the three CSVs and 13.47 s for the Base64 one.
-- **Output and accuracy.** The native output is the smallest: 124.7 MB (C) or 126.3 MB (Rust) for the 500 MB CSV, against 133 MB from DuckDB. It is the only one where every amount is an exact `DECIMAL`. All 3,899,745 rows of the 500 MB conversion were compared against the source CSV with DuckDB: every value, the row order and the amount total (to the cent) matched.
-- **Concurrency.** Four 100 MB conversions sent at once finished in 1.08 s (Rust) and 1.09 s (C), about the throughput of one large file: both engines share one worker pool between conversions ([details](#how-the-native-converters-use-every-core)).
-- **Memory.** One 500 MB conversion in a fresh process peaked at 262 MB (Rust) and 131 MB (C) of anonymous memory, against 18 MB idle. The memory-mapped upload shows up as reclaimable file cache, not heap.
+| Upload | Rust route | C route | DuckDB `/api/convert` (every row, the default) |
+|---|---:|---:|---:|
+| 100 MB CSV (785k rows) | **0.33 s** (was 0.40) | 0.36 s (was 0.38) | 1.53 s |
+| 250 MB CSV (1.95M rows) | **0.74 s** (was 0.87) | 0.80 s (was 0.79) | 3.66 s |
+| 500 MB CSV (3.9M rows) | **1.40 s** (was 1.64) | 1.58 s (was 1.64) | 6.66 s |
+| 500 MB CSV, header seen before | **1.24 s** | 1.41 s | — |
+| 500 MB CSV as Base64 (675 MB, 76-character lines) | **1.51 s** (was 1.64) | 1.71 s (was 1.70) | — |
+| Four 100 MB uploads at once | **0.91 s** (was 1.08) | 0.99 s (was 1.09) | — |
+
+**On a 1 Gbit/s link** (curl limited to 125 MB/s, so the upload alone takes 4.0 s for 500 MB, or 1.6 s gzipped):
+
+| 500 MB CSV | Rust route | C route |
+|---|---:|---:|
+| Before this change | 5.25 s | 5.25 s |
+| Types inferred | 4.80 s | 4.95 s |
+| Header seen before | **4.02 s** | **4.01 s** |
+| Gzipped (202 MB), types inferred | 3.29 s | 3.42 s |
+| Gzipped, header seen before | **2.64 s** | **2.67 s** |
+
+- **What streaming buys.** With the types known in advance (remembered or sent), the Parquet is complete 0.02-0.2 s after the last byte arrives, against 1.25 s before. With inferred types, the inference pass overlaps the upload and the rows are built afterwards, which saves 0.3-0.45 s. At 50 MB/s, 500 MB takes 11.2 s with inferred types against 11.3-11.4 s before, against 10.0 s for the upload alone.
+- **Compression** halves the end-to-end time on a 1 Gbit/s link together with a remembered schema. On loopback the gzipped upload is slower (3.0-3.6 s), because decompressing at about 200 MB/s on one core then dominates.
+- **Output and accuracy.** The data written is the same as before this change: 124.7 MB from C, byte for byte, and 125.9 MB from Rust, whose footer only names the new library version. Its values are the same however the body arrives: whole, in pieces, compressed, or with a remembered schema; so are its bytes when the length is known in advance (`Content-Length` or `X-Uncompressed-Length`), because the work units are sized from it. It is the only output where every amount is an exact `DECIMAL`. All 3,899,745 rows of the 500 MB conversion were compared against the source CSV with DuckDB: every value, the row order and the amount total (to the cent) matched.
+- **Memory.** One 500 MB conversion in a fresh process peaked at 121 MB (Rust, was 262 MB) and 127 MB (C) of anonymous memory, against 18 MB idle. The memory-mapped upload shows up as reclaimable file cache, not heap.
 - **Base64** costs no more than raw CSV on a fast link: the body is decoded while it is received, at about 2.2 GB/s with line breaks (the BCL decoder skips whitespace itself). On a real network, send raw CSV when you can, because Base64 is a third larger.
-- **Library alone.** The 500 MB CSV converts in about 1.0 s with either engine; the previous library took 8.9 s.
-- The DuckDB columns with a 20,480-row sample, and the JSON row, were measured in the previous session; the rest after the multicore changes.
+- **Library alone.** With all of the 500 MB CSV in memory, Rust converts it in 0.89-0.96 s (1.18-1.22 s before this change) and C in 1.06-1.10 s. The original library took 8.9 s.
+- The DuckDB column was measured in the previous session.
 
 ### C engine
 
-`/api/convert/c/csv-to-zstd-parquet` and `/api/convert/c/base64-csv-to-zstd-parquet` take the same requests, options and headers as the Rust CSV routes. They are served by `csvparquet` ([native/csv-parquet-c](native/csv-parquet-c/README.md)), a C11 library whose only dependency is zstd. It writes the Parquet file itself; .NET memory-maps the upload, hands it over and receives the bytes through a callback.
+`/api/convert/c/csv-to-zstd-parquet` and `/api/convert/c/base64-csv-to-zstd-parquet` take the same requests, options and headers as the Rust CSV routes, including compressed bodies, `keep=true` and remembered schemas. They are served by `csvparquet` ([native/csv-parquet-c](native/csv-parquet-c/README.md)), a C11 library whose only dependency is zstd. It writes the Parquet file itself; .NET feeds it the memory-mapped upload as it arrives and receives the bytes through a callback.
 
 **Same output as Rust.** Both engines produce the same types and values, and report the same errors in the same words.
 
 - **Checked against Rust:** 3,200 randomized files mixing every type with dirty values, quoting and explicit schemas, plus the .NET accuracy suite run against both routes.
-- **Checked by fuzzing:** about 45 minutes of libFuzzer under AddressSanitizer and UndefinedBehaviorSanitizer.
+- **Checked by fuzzing:** libFuzzer under AddressSanitizer and UndefinedBehaviorSanitizer, which also feeds every input to a session in pieces and with right and wrong expected schemas and requires byte-identical output.
 - **Exact float parsing:** checked bit for bit against Python on about 1.27 million literals.
 - **Readable in the browser:** DuckDB-WASM 1.4.3 reads the output.
 
 It converts CSV only; JSON stays on the Rust route.
 
-**Speed and memory.** End to end, the C and Rust routes are within a few percent of each other ([Performance](#performance)).
-
-- **Library alone:** 500 MB takes 0.99-1.02 s with the GCC build of the C library (how the Windows x64 DLL is built), 1.03-1.07 s with the clang build (Linux), and 1.03-1.04 s for Rust.
-- **Where the time goes:** both engines spend it the same way, parsing and ZSTD compression. Expect the same speed from either.
-- **Memory:** the C route peaks at about half, 131 MB against 262 MB for a 500 MB conversion.
+**Speed and memory.** End to end, the C and Rust routes are within about 10% of each other ([Performance](#performance)); both spend their time the same way, on ZSTD compression, converting values and parsing. Peak memory is about the same since the Rust engine was rebuilt on sessions.
 
 ### How the native converters use every core
 
-Both libraries run every conversion on one **process-wide worker pool** each. The pool has one worker per logical processor, or `NativeThreads`, and on Windows its workers are spread over every processor group, so servers with more than 64 logical processors use all of them. A conversion is split into small tasks:
+Both libraries run every conversion on one **process-wide worker pool** each. The pool has one worker per logical processor, or `NativeThreads`, and on Windows its workers are spread over every processor group, so servers with more than 64 logical processors use all of them. A conversion is a **session** fed the upload as it arrives, split into small tasks:
 
-1. **Quote counting.** One task per block of 64 KiB to 1 MiB, at least eight blocks per worker, places record-aligned chunk boundaries.
-2. **UTF-8 validation and type inference.** One task per chunk, so each pass ends within about a millisecond of its last task instead of waiting on one large chunk.
-3. **Build, per row group of up to 122,880 rows.** One task per chunk parses and converts it; then one task per column encodes and compresses that column chunk. Several row groups are in flight, and the calling thread writes them in order.
+1. **Counting and cutting.** Quotes and line feeds are counted per block of 64 KiB to 1 MiB (sized from the expected length: at least eight blocks per worker), and chunks are cut at the first record boundary after each block. The cuts depend only on the bytes, so the file is the same however the upload arrives.
+2. **UTF-8 validation and type inference.** One task per chunk, as soon as the chunk has arrived.
+3. **Build, per row group of up to 122,880 rows.** One task per chunk parses and converts it; then one task per column encodes and compresses that column chunk, ahead of any later parsing. With the types known in advance this happens while the upload arrives (the response is held back until the last value has been checked); otherwise right after it. The calling thread writes finished row groups in order.
 
 This has three effects:
-- **The cores stay busier.** Measured per pass of the C library on 4 cores, the inference and build passes went from 74-95% to 94-99% busy.
-- **Row groups keep DuckDB's size on any server.** Before, the libraries cut a 100 MB file into more, smaller row groups the more cores there were. Now the layout is the same on 4 cores or 64, which also keeps the file efficient to query in DuckDB-WASM.
-- **Concurrent uploads share the pool.** Before, the C library started its own threads per conversion. Now concurrent uploads fill each other's idle moments.
+- **The cores stay busy, and busy early.** Per pass, the C library's tasks keep 4 cores 94-99% busy, and the inference pass now runs while the client is still sending.
+- **Row groups keep DuckDB's size on any server.** The layout is the same on 4 cores or 64, which also keeps the file efficient to query in DuckDB-WASM.
+- **Concurrent uploads share the pool.** Concurrent uploads fill each other's idle moments: four 100 MB uploads at once finish in 0.91 s (Rust) and 0.99 s (C).
 
-Measured on the 4-core container, old build against new, median of several best-of-three runs:
-
-| | Rust route | C route |
-|---|---:|---:|
-| 100 MB CSV, end to end | 0.374 → 0.342 s (-9%) | 0.355 → 0.353 s |
-| 250 MB CSV, end to end | 0.896 → 0.829 s (-7%) | 0.865 → 0.818 s (-5%) |
-| 500 MB CSV, end to end | 1.630 → 1.640 s | 1.660 → 1.609 s (-3%) |
-| Four 100 MB uploads at once | 1.114 → 1.101 s | **1.338 → 1.085 s (-19%)** |
-| Library alone, 100 / 250 / 500 MB | -9% / -7% / -2% | -8% / -9% / -5% |
-
-- **Uploads are unchanged.** Receiving the body is a fifth to a quarter of the end-to-end time, and this change does not touch it.
-- **Small files are a few milliseconds slower.** A 10 MB file is now one well-sized row group rather than eight small ones, so its encoding has less to spread: 0.043 → 0.052 s on the C route and 0.056 → 0.062 s on Rust.
-- **Bigger servers gain the most.** On 4 cores the old scheduler already kept a 500 MB conversion about 94% busy, so most of the headroom shows up with more cores and concurrent requests, which this container cannot show.
-- **Rust memory rose.** Rust now encodes all of a row group's columns at once, so a 500 MB conversion peaks at 262 MB of anonymous memory instead of 194 MB. The C route stays at 131 MB.
+**Records are parsed with a structural index** in both libraries: 64 bytes at a time, AVX2 (or SSE2) builds bit masks of the quotes and of the separators outside quotes, and each field ends at the next set bit. A record with irregular quoting is handed to the byte-by-byte parser, so errors are reported exactly as before; 60,000 random inputs per library, and the fuzzer, check that both parsers agree. In the C library the record loop is 12-15% faster on the benchmark file (and no faster on files of long text fields); parsing is about 15% of its work, behind ZSTD compression (about 25%) and converting values (about 22%), so a conversion gains a few percent. The Rust library, whose field scanner cost more, converts the 500 MB file 4-10% faster with it.
 
 ### Faster still, without giving up accuracy
 
-Measured with the C library on the 500 MB CSV (1.11 s at the defaults):
+Measured with the C library on the 500 MB CSV in memory (1.10 s at the defaults):
 
 | Option | Time | Output | How |
 |---|---:|---:|---|
-| Explicit schema | 0.97 s (-13%) | same | Send `X-Parquet-Schema`; the inference pass is skipped. Values are still never rounded. |
-| ZSTD level 1 | 1.00 s (-10%) | 121.8 MB (smaller here) | `?level=1` |
-| Both | 0.81 s (-27%) | 121.8 MB | |
+| Explicit schema | 0.79 s (-28%) | same | Send `X-Parquet-Schema`: the inference pass is skipped, and rows are built while the upload arrives. Values are still never rounded. |
+| Remembered schema | 0.92 s (-16%) | same | Upload a second file with the same header (`SchemaCacheEntries`). Every value is still checked by inference, in the same pass that builds the rows, so the output cannot differ; on a real link the conversion finishes with the upload. |
+| ZSTD level 1 | 1.00 s (-10%) | 121.8 MB (smaller here) | `?level=1` (measured before this change; the encoder is unchanged) |
 | 1 / 2 / 4 threads | 4.04 / 2.16 / 1.11 s | same | The engines scale with cores (3.6x from one to four here), so a server with more cores converts faster. |
 
 Beyond the converter:
 
-- **Send raw CSV, not Base64, and compress it in transit.** The upload is a fifth to a quarter of the end-to-end time on loopback, and far more on a real network: 500 MB takes 4 s at 1 Gbit/s. Base64 adds a third. Accepting `Content-Encoding: gzip` or `zstd` uploads, which the service does not do yet, would cut that time the most. The synthetic benchmark CSV compresses about 3x with gzip; real exports with repetitive values usually compress more.
-- **Pin the types once.** Every response carries `X-Parquet-Schema`. Store it per data source and send it back on later uploads to get the explicit-schema speed.
+- **Compress the upload and keep the result.** Send `Content-Encoding: gzip` from the browser (`CompressionStream`), and convert with `keep=true` so DuckDB-WASM reads the file with range requests instead of downloading it. The synthetic CSV compresses 2.5x with `gzip -1`; real exports with repetitive values usually compress more.
+- **Let the types settle early.** The schema cache helps from the second upload of a layout. For a first upload, sending `X-Parquet-Schema` gives the same effect.
 - **DuckDB is not the shortcut.** Even with an explicit schema it silently rounds a declared `DECIMAL(10,2)` value of `1.235` to `1.24`, and it types big integers and long decimals as `DOUBLE`.
 - **A pure C# converter** would deploy without native DLLs. It would still need a ZSTD encoder and SIMD parsing to compete, so expect it to be slower than either native engine.
 

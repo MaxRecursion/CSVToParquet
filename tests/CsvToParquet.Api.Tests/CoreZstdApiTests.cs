@@ -90,7 +90,8 @@ public sealed class CoreZstdApiTests(TestApp app) : IClassFixture<TestApp>
     [InlineData(Base64Route, "text/plain", "not-base64***", null, HttpStatusCode.UnprocessableEntity)]
     [InlineData(JsonRoute, "application/json", "[{\"tag\":1},]", null, HttpStatusCode.UnprocessableEntity)]
     [InlineData(CsvRoute, "text/csv", "tag\n\"unfinished", null, HttpStatusCode.UnprocessableEntity)]
-    [InlineData(JsonRoute, "application/json", "[]", "gzip", HttpStatusCode.UnsupportedMediaType)]
+    [InlineData(JsonRoute, "application/json", "[]", "gzip", HttpStatusCode.BadRequest)] // not actually gzip
+    [InlineData(CsvRoute, "text/csv", "tag\n1\n", "compress", HttpStatusCode.UnsupportedMediaType)]
     [InlineData(JsonRoute, "text/plain", "[]", null, HttpStatusCode.UnsupportedMediaType)]
     public async Task InvalidUpload_ReportsClientErrorAndCleansUp(
         string route, string media, string input, string? encoding, HttpStatusCode expected)

@@ -184,6 +184,15 @@ See [native/csv-parquet-c/README.md](native/csv-parquet-c/README.md) and the fol
 - [x] 13.4 Both: workers spread over every Windows processor group.
 - [x] 13.5 Verified with ASan/UBSan and TSan (1,883 C checks, including six concurrent conversions), fuzzing, 23 Rust tests, C-against-Rust value comparisons, and 181 .NET tests; measured old against new in the library and end to end.
 
+### Phase 14: Convert while the upload arrives
+- [x] 14.1 C, ABI 3: sessions (`cp_session_open/feed/finish/close`) fed the input received so far, chunked on a fixed grid so any feeding gives the whole-input file byte for byte; host callbacks (`write` with drop, `begin`, `is_cancelled`); exact and expected schemas; failures reported as soon as they are certain. `cp_convert_csv` is a session fed once.
+- [x] 14.2 Rust, ABI 3: the same session engine on the rayon pool with a per-session priority queue (`fp_session_*`), `fp_convert_v3` writing through the host for CSV and JSON. The same data as the previous version (only the version in the footer differs); about 20% faster on the 500 MB file with 14.6, and half the peak memory.
+- [x] 14.3 API: the body is spooled into a growing memory-mapped file that a session reads on its own thread; a conversion slot is taken only for what is left after the last byte. Bodies with `Content-Encoding` gzip, deflate or br are decompressed while received (the limit applies to the decompressed size too). The Parquet streams from `begin`; a failure after it breaks the connection.
+- [x] 14.4 API: `keep=true` keeps the file under `/api/results/{id}` (GET/HEAD with range requests, DELETE), with retention (`ResultRetentionMinutes`) and CORS for range reads from DuckDB-WASM.
+- [x] 14.5 API: the schema cache (`SchemaCacheEntries`) passes the types last written for a header as an expected schema; `X-Parquet-Schema-Cache` says hit, stale or miss. The output never depends on it.
+- [x] 14.6 Both engines: SIMD structural index for record parsing (AVX2 or SSE2, scalar fallback for irregular records), checked against the scalar parser on 60,000 random inputs each and by the fuzzer.
+- [x] 14.7 Verified: 223,035 C checks under ASan/UBSan and TSan, 1.2 million fuzzed inputs on the session code (which found and fixed one race), 28 Rust tests, 195 .NET tests including `StreamingTests` on both engines; measured end to end on loopback and on throttled links.
+
 ## 6. Large-file safeguards
 
 - [x] S1: Body size limit lifted per request via `IHttpMaxRequestBodySizeFeature`, before the body is read (Phase 4). Implemented by task 4.2.

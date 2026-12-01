@@ -85,6 +85,13 @@ public sealed class ConversionOptions
     /// <summary>Path of a custom C converter build (<c>csvparquet</c>). Empty = the library bundled for this OS and architecture.</summary>
     public string? CLibraryPath { get; set; }
 
+    /// <summary>CSV headers whose last written column types are remembered, so the next upload with the same header is
+    /// converted while it arrives. 0 = off. The output never depends on it: a wrong guess falls back to inference.</summary>
+    public int SchemaCacheEntries { get; set; } = 1000;
+
+    /// <summary>Minutes a result kept with <c>keep=true</c> stays available under <c>/api/results/</c>.</summary>
+    public int ResultRetentionMinutes { get; set; } = 60;
+
     public static bool IsSupportedParquetCompression(string value) => Codecs.Contains(value, StringComparer.OrdinalIgnoreCase);
 
     /// <summary><see cref="MaxConcurrentConversions"/> with 0 resolved to one per CPU core.</summary>
@@ -167,6 +174,17 @@ public sealed class ConversionOptions
         if (NativeThreads < 0)
         {
             throw new InvalidOperationException($"Conversion:NativeThreads {NativeThreads} cannot be negative (0 = one per CPU core).");
+        }
+
+        if (SchemaCacheEntries < 0)
+        {
+            throw new InvalidOperationException($"Conversion:SchemaCacheEntries {SchemaCacheEntries} cannot be negative (0 = off).");
+        }
+
+        if (ResultRetentionMinutes is < 1 or > 7 * 24 * 60)
+        {
+            throw new InvalidOperationException(
+                $"Conversion:ResultRetentionMinutes {ResultRetentionMinutes} must be between 1 and {7 * 24 * 60} (a week).");
         }
 
         if (ConversionQueueTimeoutSeconds is < 0 or > MaxConversionQueueTimeoutSeconds)

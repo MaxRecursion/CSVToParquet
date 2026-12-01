@@ -11,24 +11,32 @@ The API project ships the Release binaries under `prebuilt/` as content. Ordinar
 
 | .NET RID | File under `prebuilt/<rid>/` | SHA-256 |
 |---|---|---|
-| win-x64 | finance_parquet.dll | `6f13eb34aa2f40f87eb1805e1a1385dd7a066ca758e98e7d2460691ec4205521` |
-| win-x64 | csvparquet.dll | `820b0293c8fc2d5b75f5566c3d97da72024c29dffe7df026686fba8ac6073d42` |
-| win-arm64 | finance_parquet.dll | `6dc7c27514e83d7c548d28abe60193eb52a02e351dc8649392c5a51d45111d1c` |
-| win-arm64 | csvparquet.dll | `dacc21f03a3ff905fa79ada077796981be49128456c5ca11ecb2ac32efe62255` |
-| linux-x64 (glibc 2.28+) | libfinance_parquet.so | `852f0e366980eae1f8192b9c91cb2eab0205e7d0fa27a5f8baef777290690a17` |
-| linux-x64 (glibc 2.28+) | libcsvparquet.so | `faa79e33f7944c3160947efdc1f97290a58ff8ccc277a5ee83e5c77e90a44b2d` |
+| win-x64 | finance_parquet.dll | `e722f9d88902044b21681606cd507eb243c1d6cb63aa7d9e168432401bbce939` |
+| win-x64 | csvparquet.dll | `2f520e6c59bb19c3aed1f0a52e7cbf6b94646ea06732ae908856887a17a06dbb` |
+| win-arm64 | finance_parquet.dll | `aef01a084062cb9968b655142d018483bd294550cec94f3180f74a3a01254b17` |
+| win-arm64 | csvparquet.dll | `4e5d019a36941104e09e2de8d9f62ce38c7e4863fa1539ec5bcb1ae8bd09a26f` |
+| linux-x64 (glibc 2.28+) | libfinance_parquet.so | `007d868e16af001c650a4064ca375e9045cfe0e7afb4d2edbfebc1ddd698d9f9` |
+| linux-x64 (glibc 2.28+) | libcsvparquet.so | `f8c72cc9ab3a4b27e515e975aeafad48cf8e869133dda69c68e9de9a46f1be16` |
 
 To check a deployed copy on Windows, run `Get-FileHash .\runtimes\win-x64\native\*.dll` in the site folder and compare it with the table.
 
-## Rust C ABI (version 2)
+## Rust C ABI (version 3)
 
 | Export | Purpose |
 |---|---|
-| `int fp_abi_version(void)` | Returns 2. |
+| `int fp_abi_version(void)` | Returns 3. |
 | `int fp_configure(int threads)` | Sizes the shared worker pool before the first conversion (`Conversion:NativeThreads`; 0 = one per CPU). Returns the pool size. |
-| `int fp_convert_v2(input, output, format, options_json, is_cancelled, context, message, capacity)` | Converts a file. `format` 0 = JSON, 1 = CSV. `options_json` is `{"zstdLevel":3,"delimiter":",","schema":{"col":"TYPE"},"maxRowGroupRows":122880}`, every field optional. |
+| `int fp_session_open(options_json, Session **session, message, capacity)` | Opens a CSV session. |
+| `int fp_session_feed(session, data, length, const fp_host *host, message, capacity)` | Takes the input received so far. |
+| `int fp_session_finish(session, data, length, host, message, capacity)` | Takes the complete input and finishes. |
+| `void fp_session_close(Session *session)` | Releases the session once its tasks have stopped; never calls the host. |
+| `int fp_convert_v3(data, length, format, options_json, host, message, capacity)` | Converts an input held in memory: `format` 0 = JSON, 1 = CSV. |
 
-`fp_convert_v2` returns one of these codes:
+`options_json` is `{"zstdLevel":3,"delimiter":",","schema":{"col":"TYPE"},"schemaMode":"exact","maxRowGroupRows":122880,"expectedLength":0}`, every field optional. `schemaMode` is `"exact"` (the output holds exactly those columns) or `"expected"` (CSV only: a guess at every header column's inferred type, kept only when inference agrees). `expectedLength` only sizes the work units.
+
+`fp_host` has the same layout as the C library's `cp_host` (see below): `struct_size`, a reserved int, `context`, and the `write`, `begin` and `is_cancelled` callbacks.
+
+Every call returns one of these codes:
 
 | Code | Meaning |
 |---|---|
@@ -38,17 +46,17 @@ To check a deployed copy on Windows, run `Get-FileHash .\runtimes\win-x64\native
 | 3 | Cancelled |
 | 4 | Unusable options: HTTP 400 |
 
-The library memory-maps the input, which the host keeps unchanged for the duration of the call. It calls `is_cancelled` only on the calling thread, roughly every 50 ms. Base64 is decoded by the host while the upload is received, so neither library reads Base64.
+Both libraries read the input from memory the host keeps readable; the host memory-maps the spooled upload as it grows. They call back only on the calling thread, during the call, and poll `is_cancelled` roughly every 50 ms. Base64 and compressed bodies are decoded by the host while the upload is received, so neither library reads Base64, gzip, deflate or Brotli.
 
-## C ABI (version 2)
+## C ABI (version 3)
 
-`cp_abi_version()` returns 2. `cp_configure(threads)` starts the library's process-wide worker pool (`Conversion:NativeThreads`; 0 = one per logical processor) and returns its size; the host calls it at start-up. `cp_convert_csv(data, length, options, write, write_context, is_cancelled, cancel_context, message, capacity)` converts a memory-mapped span on that pool and writes the Parquet file through `write`. `csv-parquet-c/include/csvparquet.h` documents the options struct, the column kinds of an explicit schema, and the status codes, which match the Rust ones.
+`cp_abi_version()` returns 3. `cp_configure(threads)` starts the library's process-wide worker pool and returns its size; the host calls it at start-up. `cp_session_open`, `cp_session_feed`, `cp_session_finish` and `cp_session_close` convert an input fed while it arrives, and `cp_convert_csv(data, length, options, host, message, capacity)` converts one that is all there. `csv-parquet-c/include/csvparquet.h` documents the options struct (including `schema_mode` and `expected_length`), the host callbacks, the column kinds of a schema and the status codes, which match the Rust ones. [csv-parquet-c/README.md](csv-parquet-c/README.md) explains the session semantics.
 
 ## How both libraries use every core
 
 Both split a conversion into small tasks on their shared pool:
-- quote counting, UTF-8 validation and type inference over chunks of 64 KiB to 1 MiB, at least eight per worker;
-- per row group, parsing chunk by chunk, then encoding and compressing each column separately;
+- quote and line counting, UTF-8 validation and type inference over chunks of 64 KiB to 1 MiB, cut on the same fixed grid as the bytes arrive, so a conversion fed in any pieces gives the same file;
+- per row group, parsing chunk by chunk (with the structural index described in the C library's README), then encoding and compressing each column separately;
 - writing row groups in order on the calling thread.
 
 This design has three effects:
@@ -60,11 +68,11 @@ On Windows both pools place their workers in every processor group, so servers w
 
 ## How the Rust binaries were built
 
-All three were built from `finance-parquet/` at version 0.2.0 with the locked dependencies in `Cargo.lock` (Apache Arrow/Parquet 60.2.0), Rust 1.97.0, `CARGO_PROFILE_RELEASE_STRIP=symbols` and the crate's release profile (fat LTO, one codegen unit), on Ubuntu 24.04 x64:
+All three were built from `finance-parquet/` at version 0.3.0 with the locked dependencies in `Cargo.lock` (Apache Arrow/Parquet 60.2.0), Rust 1.97.0, `CARGO_PROFILE_RELEASE_STRIP=symbols` and the crate's release profile (fat LTO, one codegen unit), on Ubuntu 24.04 x64:
 
 ```sh
 cd native/finance-parquet
-cargo test --release            # 23 unit tests
+cargo test --release            # 28 unit tests
 # win-x64: MinGW-w64 GCC (apt install mingw-w64)
 CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc \
   AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar cargo build --release --target x86_64-pc-windows-gnu
@@ -75,19 +83,19 @@ cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.28
 
 Copy `target/<target>/release/<file>` to the matching `prebuilt/<rid>/` folder and update the digests above.
 
-- **win-x64** exports exactly the three functions above and imports only Windows system DLLs (`kernel32`, `ntdll`, `msvcrt`, `userenv`, `ws2_32`, `bcryptprimitives`), so it needs nothing beyond the ASP.NET Core Hosting Bundle on the IIS server.
-- **win-arm64** is linked by Zig, which exports the library's internal symbols as well as the three functions. That is harmless; it imports the Universal CRT and Windows system DLLs.
+- **win-x64** exports exactly the seven functions above and imports only Windows system DLLs (`kernel32`, `ntdll`, `msvcrt`, `userenv`, `ws2_32`, `bcryptprimitives`, and the `api-ms-win-core-synch-l1-2-0` API set of Windows 8 and later), so it needs nothing beyond the ASP.NET Core Hosting Bundle on the IIS server.
+- **win-arm64** is linked by Zig, which exports the library's internal symbols as well as the seven functions. That is harmless; it imports the Universal CRT and Windows system DLLs.
 - **linux-x64** needs glibc 2.28 or later.
 
 ## How the C binaries were built
 
 ```sh
 cd native/csv-parquet-c
-./build.sh test       # 1,883 checks under AddressSanitizer and UndefinedBehaviorSanitizer
+./build.sh test       # 223,035 checks under AddressSanitizer and UndefinedBehaviorSanitizer
 ./build.sh prebuilt   # MinGW-w64 GCC 13 for win-x64, Zig 0.17.1 for win-arm64 and linux-x64
 ```
 
-`build.sh` stops on any compiler warning in the library's own sources and checks that each binary exports exactly `cp_abi_version`, `cp_configure` and `cp_convert_csv`.
+`build.sh` stops on any compiler warning in the library's own sources and checks that each binary exports exactly `cp_abi_version`, `cp_configure`, `cp_convert_csv` and the four `cp_session_*` functions.
 
 - **win-x64** imports only `kernel32` and `msvcrt`. It uses MinGW's own C99 `printf`, because `msvcrt.dll` cannot format `%zu`.
 - **win-arm64** imports `kernel32` and the Universal CRT.

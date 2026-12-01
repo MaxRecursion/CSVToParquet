@@ -137,6 +137,31 @@ Two measurement-driven fixes along the way:
 - ThreadSanitizer is clean on the C unit tests, which now include six concurrent conversions.
 - ASan/UBSan, the fuzzer, and the C-against-Rust comparison on single and multi-row-group files all pass.
 
+## Follow-up: converting while the upload arrives
+
+Ideas 1 and 3-7 from the list of further improvements: compressed uploads, remembered schemas, kept results with range requests, streamed responses, conversion during the upload, and SIMD parsing.
+
+**Changes**
+
+- **Sessions in both libraries (ABI 3).** A conversion is fed the bytes received so far, every megabyte or so. Chunks are cut on a fixed grid (the first record boundary after each multiple of the block size), so the file is the same however the bytes arrive. UTF-8 checks and inference run as chunks arrive; with an exact schema, or an expected one, row groups are built and encoded too. The host's `begin` callback marks the point after which the output can no longer fail because of the data, and `write(NULL, 0)` drops output built on a guess that turned out wrong. `cp_convert_csv` and `fp_convert_v3` are sessions fed once, so whole-input and streamed conversions share one code path.
+- **API.** The upload is spooled into a file that grows by larger memory mappings (older ones stay valid, as the libraries require), and a session on its own thread reads it. A conversion slot is taken only after the last byte, for what is left. The response streams from `begin`. Bodies may be gzip, deflate or Brotli. `keep=true` stores the result for range requests under `/api/results/`. A schema cache passes the types last written for a header as an expected schema.
+- **SIMD parsing.** A structural index (AVX2 or SSE2 bit masks of quotes and separators, prefix XOR for quoted regions) replaces per-field scanning; irregular records fall back to the scalar parser, so errors are unchanged.
+
+**Results (4 cores)**
+
+- **On a 1 Gbit/s link**, a 500 MB CSV took 5.25 s end to end before. It now takes 4.8-4.95 s with inferred types, 4.0 s with a remembered schema, and 2.65 s gzipped with a remembered schema. With the schema known, the file is ready 0.02-0.2 s after the last byte.
+- **On loopback**, 500 MB takes 1.40 s (Rust, was 1.64) and 1.58 s (C, was 1.64). Four concurrent 100 MB uploads take 0.91 s and 0.99 s (were 1.08 and 1.09).
+- **Memory:** the Rust route now peaks at 121 MB for 500 MB (was 262 MB).
+- **SIMD parsing** gives 12-15% on the C record loop and 4-10% on whole Rust conversions; parsing is only about 15% of the work.
+- Inferred types gain less than known ones, because the rows can only be built once inference has seen every value. Building speculatively with the types inferred from the first part of the upload would close most of that gap, at the cost of work thrown away when a late value changes a type; it is not done.
+
+**Verification**
+
+- C: 223,035 checks under ASan/UBSan, clean under TSan: sessions fed at every cut point and byte by byte with every schema mode, a 4 MB file in random pieces with a small window, and the structural index against the scalar parser on 60,000 random inputs.
+- The fuzzer feeds every input to sessions in pieces, with right and wrong expected schemas, and compares the structural index with the scalar parser. It found one race: a task could free its segment after a rebuild had queued its chunk again. Widening the window with a sleep reproduced it in the old code; the fix (let go before reporting done) passed the same stress test under ASan and TSan and 1.2 million further fuzzed inputs.
+- Rust: 28 tests, including the same feeding, guessing and parsing comparisons.
+- .NET: 195 tests; `StreamingTests` covers compressed uploads (including a spool that grows), corrupt and oversized compressed bodies, kept results with range requests, remembered schemas (hit, stale and identical output) and early failures on both engines.
+
 ## Not verified here, and follow-ups
 
 - The Windows DLLs, Rust and C, were cross-compiled and inspected but not executed (Wine does not run in the build container), so the C library's Win32 threading code and both libraries' processor-group placement have only been compiled. Run `dotnet test -c Release` on the Windows/IIS host once.

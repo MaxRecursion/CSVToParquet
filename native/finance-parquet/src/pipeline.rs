@@ -10,9 +10,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs::File,
-    io::{BufWriter, Write},
-    path::Path,
+    io::Write,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -33,7 +31,11 @@ use parquet::{
 };
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 
-use crate::{Cancel, Error, Kind};
+use crate::{
+    Cancel, Error, Kind,
+    host::{Output, Sink},
+    scalar::duckdb_name,
+};
 
 /// Upper bound on rows per row group, matching DuckDB's default.
 pub(crate) const DEFAULT_ROW_GROUP_ROWS: usize = 122_880;
@@ -243,18 +245,13 @@ pub(crate) fn run_ordered<T: Send>(
     Ok(())
 }
 
-/// Splits `0..len` into `parts` contiguous ranges and maps them in parallel (no ordering needs).
-pub(crate) fn parallel_map<T: Send>(parts: usize, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
-    pool().install(|| (0..parts).into_par_iter().map(f).collect())
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct WriterConfig {
     pub(crate) level: i32,
     pub(crate) max_row_group_rows: usize,
 }
 
-fn writer_properties(level: i32) -> Result<WriterProperties, Error> {
+pub(crate) fn writer_properties(level: i32) -> Result<WriterProperties, Error> {
     let level = ZstdLevel::try_new(level).map_err(|e| Error::options(format!("ZSTD level: {e}")))?;
     Ok(WriterProperties::builder()
         // Version 2 data pages and encodings: smaller files; DuckDB (and DuckDB-WASM) read them.
@@ -273,25 +270,30 @@ pub(crate) struct Encoded {
     rows: usize,
 }
 
-/// Writes a Parquet file whose row groups are produced, in order, by `build(unit)` for every unit.
+/// Writes a Parquet file through the host, whose row groups are produced, in order, by `build(unit)` for every unit.
 /// Each produced row group is a list of batches that are written one after the other into the same
 /// column chunks. Units are built in parallel, and so are the columns of each row group: every
 /// column is encoded and compressed by its own task.
+///
+/// With `rows` known (inferred types: nothing can fail because of the data any more), the host's `begin` comes
+/// first and the file streams out as it is written; otherwise it comes once every row group is written.
 pub(crate) fn write_parquet(
-    output: &Path,
+    output: &Arc<Output>,
     schema: SchemaRef,
     config: &WriterConfig,
     units: usize,
     build: &(dyn Fn(usize, &Stop<'_>) -> Result<Vec<Vec<RecordBatch>>, Error> + Sync),
     cancel: &Cancel,
+    rows_known: Option<u64>,
 ) -> Result<(u64, usize), Error> {
-    let file = File::create_new(output)?;
-    let writer = ArrowWriter::try_new(
-        BufWriter::with_capacity(1 << 20, file),
-        Arc::clone(&schema),
-        Some(writer_properties(config.level)?),
-    )?;
-    let (mut file_writer, factory) = writer.into_serialized_writer()?;
+    let columns: Vec<(String, String)> =
+        schema.fields().iter().map(|f| (f.name().clone(), duckdb_name(f.data_type()))).collect();
+    if let Some(rows) = rows_known {
+        output.begin(&columns, rows)?;
+    }
+    let writer = ArrowWriter::try_new(Sink::new(Arc::clone(output)), Arc::clone(&schema), Some(writer_properties(config.level)?))
+        .map_err(|e| output.writer_error(e))?;
+    let (mut file_writer, factory) = writer.into_serialized_writer().map_err(|e| output.writer_error(e))?;
     let factory: &ArrowRowGroupWriterFactory = &factory;
     let mut rows = 0u64;
     let mut row_groups = 0usize;
@@ -335,20 +337,25 @@ pub(crate) fn write_parquet(
         &encode,
         |_, groups| {
             for group in groups {
-                let mut row_group = file_writer.next_row_group()?;
+                let mut row_group = file_writer.next_row_group().map_err(|e| output.writer_error(e))?;
                 for chunk in group.chunks {
-                    chunk.append_to_row_group(&mut row_group)?;
+                    chunk.append_to_row_group(&mut row_group).map_err(|e| output.writer_error(e))?;
                 }
-                row_group.close()?;
+                row_group.close().map_err(|e| output.writer_error(e))?;
                 rows += group.rows as u64;
                 row_groups += 1;
             }
+            file_writer.flush().map_err(|e| output.writer_error(e))?;
             Ok(())
         },
         cancel,
     )?;
-    // into_inner writes the footer (finishing the file) and returns the buffered writer.
-    file_writer.into_inner()?.flush()?;
+    if rows_known.is_none() {
+        output.begin(&columns, rows)?;
+    }
+    // into_inner writes the footer (finishing the file) and returns the sink.
+    let mut sink = file_writer.into_inner().map_err(|e| output.writer_error(e))?;
+    sink.flush().map_err(|e| output.writer_error(e))?;
     Ok((rows, row_groups))
 }
 

@@ -15,7 +15,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
     sync::Arc,
 };
 
@@ -26,6 +25,7 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use crate::{
     Cancel, Error, Summary,
     columns::{Builder, preview},
+    host::Output,
     pipeline::{self, Stop, WriterConfig},
     scalar::{Infer, NumberShape, duckdb_name},
 };
@@ -758,7 +758,7 @@ fn for_each_record(
 pub(crate) fn convert(
     bytes: &[u8],
     explicit: Option<Vec<Field>>,
-    output: &Path,
+    output: &Arc<Output>,
     writer: &WriterConfig,
     cancel: &Cancel,
 ) -> Result<Summary, Error> {
@@ -830,7 +830,10 @@ pub(crate) fn convert(
         )?;
         Ok(pipeline::split_groups(vec![batch], writer.max_row_group_rows))
     };
-    let (rows, row_groups) = pipeline::write_parquet(output, Arc::clone(&schema), writer, chunks, &build, cancel)?;
+    // With inferred types every record already parsed and every value fits, so the output streams from the start.
+    let rows_known = counts.as_ref().map(|c| c.iter().sum::<usize>() as u64);
+    let (rows, row_groups) =
+        pipeline::write_parquet(output, Arc::clone(&schema), writer, chunks, &build, cancel, rows_known)?;
     Ok(Summary {
         rows,
         row_groups,

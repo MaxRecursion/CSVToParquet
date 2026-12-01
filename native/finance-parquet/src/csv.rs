@@ -1,46 +1,31 @@
-//! Strict RFC 4180 CSV, converted in parallel.
+//! Strict RFC 4180 CSV parsing. Conversions run as sessions (see [`crate::session`]).
 //!
-//! The input is split into row-group-sized chunks at record boundaries. A boundary is a line feed
-//! preceded by an even number of quote characters: in strict CSV every quote either opens, closes or
-//! escapes (`""`) a quoted field, so the parity says whether a position is inside quotes. Any stray
-//! quote is a syntax error in the chunk that contains it, and errors are reported from the earliest
-//! failing chunk, so a chunked parse gives exactly the result a serial parse would.
-//!
-//! Pass 1 infers every column's type from all values; pass 2 builds Arrow columns and encodes them.
 //! Unquoted empty fields are NULL. A quoted empty field (`""`) is an empty string in a VARCHAR column
 //! and NULL in a typed one. Blank lines are skipped.
+//!
+//! Chunks are parsed with a structural index: 64 bytes at a time, bit masks of the quote characters and of the
+//! separators (delimiters and line feeds) outside quotes. In strict CSV every quote opens, closes or escapes, so the
+//! prefix XOR of the quote mask marks the bytes inside quotes, and fields end at the separators, found by counting
+//! trailing zeros instead of scanning each field. A record whose quoting is anything but regular is parsed again by
+//! the scalar parser, which reports exactly the same errors, and the index restarts after it. The masks are built with
+//! AVX2 when the CPU has it, else SSE2; other architectures use the scalar parser alone.
 
-use std::{collections::HashSet, path::Path, sync::Arc};
-
-use rayon::prelude::*;
-
-use arrow_array::RecordBatch;
-use arrow_schema::{Field, Schema};
-use memchr::{memchr, memchr2, memchr3};
-
-use crate::{
-    Cancel, Error, Summary,
-    columns::{Builder, preview},
-    pipeline::{self, Stop, WriterConfig},
-    scalar::{Infer, duckdb_name},
-};
-
-const BOM: &[u8] = b"\xef\xbb\xbf";
+use memchr::{memchr, memchr3};
 
 #[derive(Clone, Copy)]
 pub(crate) struct RawField<'a> {
-    raw: &'a [u8],
-    quoted: bool,
-    escaped: bool,
+    pub(crate) raw: &'a [u8],
+    pub(crate) quoted: bool,
+    pub(crate) escaped: bool,
 }
 
 impl<'a> RawField<'a> {
-    fn is_null(&self) -> bool {
+    pub(crate) fn is_null(&self) -> bool {
         self.raw.is_empty() && !self.quoted
     }
 
     /// The field's value: borrowed, or unescaped into `scratch` when it contains `""`.
-    fn value<'s>(&self, scratch: &'s mut Vec<u8>) -> &'s [u8]
+    pub(crate) fn value<'s>(&self, scratch: &'s mut Vec<u8>) -> &'s [u8]
     where
         'a: 's,
     {
@@ -58,29 +43,298 @@ impl<'a> RawField<'a> {
     }
 }
 
-struct Syntax {
-    offset: usize,
-    message: String,
+pub(crate) struct Syntax {
+    pub(crate) offset: usize,
+    pub(crate) message: String,
 }
 
 /// Parses records from `data[pos..]`. `pos` must be a record start.
-struct Parser<'a> {
+pub(crate) struct Parser<'a> {
     data: &'a [u8],
-    pos: usize,
+    pub(crate) pos: usize,
     delimiter: u8,
+    /// The structural index, when set: the 64-byte block at `base`, its quotes, its separators outside quotes not
+    /// consumed yet, and whether the next block starts inside quotes (all ones) or not.
+    masks: Option<MasksFn>,
+    base: usize,
+    quotes: u64,
+    seps: u64,
+    carry: u64,
+}
+
+type MasksFn = unsafe fn(&[u8; 64], u8) -> (u64, u64);
+
+/// Bit i set when an odd number of bits at or below i are set.
+fn prefix_xor(mut x: u64) -> u64 {
+    x ^= x << 1;
+    x ^= x << 2;
+    x ^= x << 4;
+    x ^= x << 8;
+    x ^= x << 16;
+    x ^= x << 32;
+    x
+}
+
+/// The reference the vector versions are tested against.
+fn masks_scalar(p: &[u8; 64], delimiter: u8) -> (u64, u64) {
+    let (mut q, mut s) = (0u64, 0u64);
+    for (i, &b) in p.iter().enumerate() {
+        q |= ((b == b'"') as u64) << i;
+        s |= ((b == delimiter || b == b'\n') as u64) << i;
+    }
+    (q, s)
+}
+
+/// # Safety
+/// Always callable: it only reads its arguments (it is `unsafe` to share the mask builders' pointer type).
+unsafe fn masks_scalar_unsafe(p: &[u8; 64], delimiter: u8) -> (u64, u64) {
+    masks_scalar(p, delimiter)
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::*;
+
+    /// # Safety
+    /// SSE2 is part of x86-64.
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn masks_sse2(p: &[u8; 64], delimiter: u8) -> (u64, u64) {
+        unsafe {
+            let quote = _mm_set1_epi8(b'"' as i8);
+            let sep = _mm_set1_epi8(delimiter as i8);
+            let lf = _mm_set1_epi8(b'\n' as i8);
+            let (mut q, mut s) = (0u64, 0u64);
+            for k in 0..4 {
+                let v = _mm_loadu_si128(p.as_ptr().add(16 * k) as *const __m128i);
+                q |= (_mm_movemask_epi8(_mm_cmpeq_epi8(v, quote)) as u32 as u64) << (16 * k);
+                s |= (_mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(v, sep), _mm_cmpeq_epi8(v, lf))) as u32 as u64)
+                    << (16 * k);
+            }
+            (q, s)
+        }
+    }
+
+    /// # Safety
+    /// Only on CPUs with AVX2 (checked when the parser is made).
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn masks_avx2(p: &[u8; 64], delimiter: u8) -> (u64, u64) {
+        unsafe {
+            let quote = _mm256_set1_epi8(b'"' as i8);
+            let sep = _mm256_set1_epi8(delimiter as i8);
+            let lf = _mm256_set1_epi8(b'\n' as i8);
+            let a = _mm256_loadu_si256(p.as_ptr() as *const __m256i);
+            let b = _mm256_loadu_si256(p.as_ptr().add(32) as *const __m256i);
+            let q = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, quote)) as u32 as u64)
+                | ((_mm256_movemask_epi8(_mm256_cmpeq_epi8(b, quote)) as u32 as u64) << 32);
+            let s = (_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(a, sep), _mm256_cmpeq_epi8(a, lf))) as u32
+                as u64)
+                | ((_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(b, sep), _mm256_cmpeq_epi8(b, lf))) as u32
+                    as u64)
+                    << 32);
+            (q, s)
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests choose the mask builder: 0 the best available, -1 none (the scalar parser), 1 scalar, 2 SSE2, 3 AVX2.
+    pub(crate) static TEST_MASKS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// The mask builder for this CPU, or `None` to parse without the index.
+fn choose_masks() -> Option<MasksFn> {
+    #[cfg(test)]
+    match TEST_MASKS.with(|m| m.get()) {
+        -1 => return None,
+        1 => return Some(masks_scalar_unsafe),
+        #[cfg(target_arch = "x86_64")]
+        2 => return Some(x86::masks_sse2),
+        #[cfg(target_arch = "x86_64")]
+        3 => return std::is_x86_feature_detected!("avx2").then_some(x86::masks_avx2 as MasksFn),
+        _ => {}
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            return Some(x86::masks_avx2);
+        }
+        return Some(x86::masks_sse2);
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = masks_scalar_unsafe;
+        None
+    }
 }
 
 impl<'a> Parser<'a> {
-    fn new(data: &'a [u8], delimiter: u8) -> Self {
-        Self { data, pos: 0, delimiter }
+    /// The scalar parser alone (the header).
+    pub(crate) fn new(data: &'a [u8], delimiter: u8) -> Self {
+        Self { data, pos: 0, delimiter, masks: None, base: 0, quotes: 0, seps: 0, carry: 0 }
     }
 
-    fn offset_of(&self, field: &RawField<'_>) -> usize {
+    /// A parser with the structural index where the CPU allows it (chunks).
+    pub(crate) fn indexed(data: &'a [u8], delimiter: u8) -> Self {
+        let mut parser = Self::new(data, delimiter);
+        parser.masks = choose_masks();
+        if parser.masks.is_some() {
+            parser.index_from();
+        }
+        parser
+    }
+
+    /// Indexes the block at `base`, which lies inside the data.
+    fn index_block(&mut self) {
+        let rest = &self.data[self.base..];
+        let masks = self.masks.expect("an index");
+        // SAFETY: the builder was chosen for this CPU; it reads exactly the 64 bytes it is given.
+        let (quotes, seps) = if rest.len() >= 64 {
+            unsafe { masks(rest[..64].try_into().expect("64 bytes"), self.delimiter) }
+        } else {
+            // never read past the data: the zeros are neither quotes nor separators
+            let mut tail = [0u8; 64];
+            tail[..rest.len()].copy_from_slice(rest);
+            unsafe { masks(&tail, self.delimiter) }
+        };
+        let inside = prefix_xor(quotes) ^ self.carry;
+        self.carry = 0u64.wrapping_sub(inside >> 63);
+        self.quotes = quotes;
+        self.seps = seps & !inside;
+    }
+
+    /// Starts the index at `pos`, which must be a record start (outside quotes).
+    fn index_from(&mut self) {
+        self.base = self.pos;
+        self.carry = 0;
+        if self.base < self.data.len() {
+            self.index_block();
+        } else {
+            self.quotes = 0;
+            self.seps = 0;
+        }
+    }
+
+    /// The first separator at or after `start` (separators are consumed in order), or the end of the data, and the
+    /// number of quotes between them. Blocks without quotes, almost all of them in most files, skip that count.
+    fn next_sep(&mut self, start: usize) -> (usize, u32) {
+        let mut q = 0u32;
+        loop {
+            while self.seps != 0 {
+                let i = self.seps.trailing_zeros() as usize;
+                self.seps &= self.seps - 1;
+                let end = self.base + i;
+                if end < start {
+                    continue; // the line feed of a blank line, skipped already
+                }
+                if self.quotes != 0 {
+                    let from = if start <= self.base { !0u64 } else { !0u64 << (start - self.base) };
+                    q += (self.quotes & from & ((1u64 << i) - 1)).count_ones();
+                }
+                return (end, q);
+            }
+            if self.quotes != 0 && start < self.base + 64 {
+                let from = if start <= self.base { !0u64 } else { !0u64 << (start - self.base) };
+                q += (self.quotes & from).count_ones();
+            }
+            if self.data.len() - self.base <= 64 {
+                return (self.data.len(), q);
+            }
+            self.base += 64;
+            self.index_block();
+        }
+    }
+
+    /// Reads the next record into `fields`. Returns false at the end of the data. The same results as
+    /// `next_record_scalar`, from the index when there is one.
+    pub(crate) fn next_record(&mut self, fields: &mut Vec<RawField<'a>>) -> Result<bool, Syntax> {
+        if self.masks.is_none() {
+            return self.next_record_scalar(fields);
+        }
+        let data = self.data;
+        let len = data.len();
+        loop {
+            if self.pos >= len {
+                return Ok(false);
+            }
+            match data[self.pos] {
+                b'\n' => self.pos += 1,
+                b'\r' if data.get(self.pos + 1) == Some(&b'\n') => self.pos += 2,
+                _ => break,
+            }
+        }
+        let record = self.pos;
+        let mut start = record;
+        fields.clear();
+        loop {
+            let (end, quotes) = self.next_sep(start);
+            if start < end && data[start] == b'"' {
+                // a quoted field: its closing quote, the first not doubled, must be followed by the separator (or CR LF)
+                let crlf = end < len && data[end] == b'\n' && end - start >= 3 && data[end - 1] == b'\r';
+                let last = if crlf { end - 2 } else { end - 1 };
+                if quotes == 2 && last > start && data[last] == b'"' {
+                    // the usual case: no quote inside
+                    fields.push(RawField { raw: &data[start + 1..last], quoted: true, escaped: false });
+                } else {
+                    let mut search = start + 1;
+                    let mut close = None;
+                    let mut escaped = false;
+                    while search < end {
+                        let Some(q) = memchr(b'"', &data[search..end]) else { break };
+                        let q = search + q;
+                        if q + 1 < end && data[q + 1] == b'"' {
+                            escaped = true;
+                            search = q + 2;
+                        } else {
+                            close = Some(q);
+                            break;
+                        }
+                    }
+                    match close {
+                        Some(c) if c + 1 == end || (c + 2 == end && end < len && data[c + 1] == b'\r' && data[end] == b'\n') => {
+                            fields.push(RawField { raw: &data[start + 1..c], quoted: true, escaped });
+                        }
+                        _ => return self.irregular(record, fields),
+                    }
+                }
+            } else {
+                if quotes != 0 {
+                    return self.irregular(record, fields);
+                }
+                let mut value_end = end;
+                if end < len && data[end] == b'\n' && end > start && data[end - 1] == b'\r' {
+                    value_end -= 1;
+                }
+                fields.push(RawField { raw: &data[start..value_end], quoted: false, escaped: false });
+            }
+            if end >= len {
+                self.pos = len;
+                return Ok(true);
+            }
+            if data[end] == b'\n' {
+                self.pos = end + 1;
+                return Ok(true);
+            }
+            start = end + 1;
+        }
+    }
+
+    /// A record the index does not take: the scalar parser decides, and the index restarts after it.
+    fn irregular(&mut self, record: usize, fields: &mut Vec<RawField<'a>>) -> Result<bool, Syntax> {
+        self.pos = record;
+        let got = self.next_record_scalar(fields)?;
+        if got {
+            self.index_from();
+        }
+        Ok(got)
+    }
+
+    pub(crate) fn offset_of(&self, field: &RawField<'_>) -> usize {
         field.raw.as_ptr() as usize - self.data.as_ptr() as usize
     }
 
-    /// Reads the next record into `fields`. Returns false at the end of the data.
-    fn next_record(&mut self, fields: &mut Vec<RawField<'a>>) -> Result<bool, Syntax> {
+    /// Reads the next record into `fields` byte by byte. Returns false at the end of the data.
+    fn next_record_scalar(&mut self, fields: &mut Vec<RawField<'a>>) -> Result<bool, Syntax> {
         let data = self.data;
         let len = data.len();
         // Skip blank lines.
@@ -163,332 +417,8 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn line_of(bytes: &[u8], offset: usize) -> usize {
+pub(crate) fn line_of(bytes: &[u8], offset: usize) -> usize {
     1 + bytes[..offset.min(bytes.len())].iter().filter(|&&b| b == b'\n').count()
-}
-
-fn count_quotes(s: &[u8]) -> usize {
-    s.iter().filter(|&&b| b == b'"').count()
-}
-
-/// Fine chunk boundaries (offsets into `body`): the first record start at or after every multiple of
-/// `block`. Block quote counts (counted in parallel) give the quote parity at each block start, and
-/// each scan ends where the next can begin, so the whole search is linear in the body.
-fn chunk_bounds(body: &[u8], block: usize) -> Vec<usize> {
-    let len = body.len();
-    if len <= block {
-        return vec![0, len];
-    }
-    let blocks = len.div_ceil(block);
-    let counts = pipeline::parallel_map(blocks, &|b| count_quotes(&body[b * block..((b + 1) * block).min(len)]));
-    let mut bounds = vec![0];
-    let (mut quotes, mut last) = (0usize, 0usize);
-    for b in 1..blocks {
-        quotes += counts[b - 1];
-        let pos = b * block;
-        if pos < last {
-            continue;
-        }
-        let mut odd = quotes & 1 == 1;
-        let mut i = pos;
-        let boundary = loop {
-            match memchr2(b'"', b'\n', &body[i..]) {
-                None => break len,
-                Some(k) => {
-                    let at = i + k;
-                    if body[at] == b'"' {
-                        odd = !odd;
-                    } else if !odd {
-                        break at + 1;
-                    }
-                    i = at + 1;
-                }
-            }
-        };
-        if boundary >= len {
-            break;
-        }
-        if boundary > *bounds.last().unwrap_or(&0) {
-            bounds.push(boundary);
-        }
-        last = boundary;
-    }
-    bounds.push(len);
-    bounds
-}
-
-/// Bytes per fine chunk: a power of two from 64 KiB to 1 MiB, at least eight chunks per worker
-/// when the body is small, so every pass ends with little idle time.
-fn block_size(len: usize) -> usize {
-    let per = len / (pipeline::threads() * 8 + 1);
-    let mut block = 64 << 10;
-    while block < per && block < (1 << 20) {
-        block <<= 1;
-    }
-    block
-}
-
-/// Row groups of whole chunks: up to `max_rows` rows when inference counted them, else about
-/// `max_rows` rows' worth of bytes (a larger group is split when it is written).
-fn plan_groups(bounds: &[usize], rows: Option<&[usize]>, body: &[u8], max_rows: usize) -> Vec<(usize, usize)> {
-    let chunks = bounds.len() - 1;
-    let target_bytes = rows.is_none().then(|| {
-        let sample = &body[..body.len().min(4 << 20)];
-        let lines = sample.iter().filter(|&&b| b == b'\n').count();
-        let row_bytes = if lines == 0 { sample.len().max(1) } else { sample.len().div_ceil(lines) };
-        row_bytes.saturating_mul(max_rows)
-    });
-    let mut groups = Vec::new();
-    let mut k = 0;
-    while k < chunks {
-        let first = k;
-        let (mut group_rows, mut group_bytes) = (0usize, 0usize);
-        while k < chunks {
-            let (r, b) = (rows.map_or(0, |x| x[k]), bounds[k + 1] - bounds[k]);
-            let full = match target_bytes {
-                None => group_rows + r > max_rows,
-                Some(target) => group_bytes + b > target,
-            };
-            if k > first && full {
-                break;
-            }
-            group_rows += r;
-            group_bytes += b;
-            k += 1;
-        }
-        groups.push((first, k));
-    }
-    groups
-}
-
-pub(crate) fn convert(
-    bytes: &[u8],
-    delimiter: u8,
-    explicit: Option<Vec<Field>>,
-    output: &Path,
-    writer: &WriterConfig,
-    cancel: &Cancel,
-) -> Result<Summary, Error> {
-    if bytes.starts_with(b"\xff\xfe") || bytes.starts_with(b"\xfe\xff") {
-        return Err(Error::invalid("the CSV is UTF-16 (\"Unicode Text\"); save it as CSV UTF-8"));
-    }
-    let bytes = bytes.strip_prefix(BOM).unwrap_or(bytes);
-    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        return Err(Error::invalid("the upload is empty"));
-    }
-    let syntax = |base: usize, e: Syntax| {
-        let at = base + e.offset;
-        Error::invalid(format!("CSV syntax error on line {} (byte {}): {}", line_of(bytes, at), at, e.message))
-    };
-
-    // Header.
-    let mut header_parser = Parser::new(bytes, delimiter);
-    let mut fields = Vec::new();
-    header_parser.next_record(&mut fields).map_err(|e| syntax(0, e))?;
-    let mut scratch = Vec::new();
-    let mut names = Vec::with_capacity(fields.len());
-    let mut seen = HashSet::new();
-    for (i, f) in fields.iter().enumerate() {
-        let name = std::str::from_utf8(f.value(&mut scratch))
-            .map_err(|_| Error::invalid("the CSV header is not valid UTF-8"))?
-            .to_string();
-        if name.contains('\r') {
-            // A header holding a carriage return means the file ends lines with CR alone (classic Mac). Parsed as is,
-            // every row would land in the header and the output would silently hold no rows.
-            return Err(Error::invalid(
-                "the CSV header contains a carriage return: lines must end with LF or CRLF, not CR alone; save the file as CSV UTF-8",
-            ));
-        }
-        if name.contains('\0') {
-            return Err(Error::invalid(format!("CSV header column {} contains a NUL character", i + 1)));
-        }
-        if name.trim_ascii().is_empty() {
-            return Err(Error::invalid(format!("CSV header column {} has no name", i + 1)));
-        }
-        // DuckDB folds ASCII letters only: "A" and "a" collide, "Ä" and "ä" do not.
-        if !seen.insert(name.to_ascii_lowercase()) {
-            return Err(Error::invalid(format!(
-                "CSV header repeats column {name:?} (DuckDB column names are case-insensitive)"
-            )));
-        }
-        names.push(name);
-    }
-    let width = names.len();
-    let body_start = header_parser.pos;
-    let body = &bytes[body_start..];
-    let bounds = chunk_bounds(body, block_size(body.len()));
-    let chunks = bounds.len() - 1;
-    let range = |i: usize| (bounds[i], bounds[i + 1]);
-    let field_count_error = |base: usize, found: usize| {
-        let at = body_start + base;
-        Error::invalid(format!(
-            "CSV line {} has {found} fields but the header has {width}",
-            line_of(bytes, at)
-        ))
-    };
-
-    // Every chunk's UTF-8 is validated before any record is parsed, so invalid UTF-8 anywhere is the reported error
-    // however the file is chunked. Chunks end at line feeds, so no sequence spans two chunks.
-    let utf8 = |i: usize, _: &Stop<'_>| -> Result<(), Error> {
-        let (start, end) = range(i);
-        validate_utf8(bytes, body_start + start, &body[start..end])
-    };
-
-    // Output columns: (input column, field).
-    let (columns, row_counts): (Vec<(usize, Field)>, Option<Vec<usize>>) = match explicit {
-        Some(schema) => {
-            let mut columns = Vec::with_capacity(schema.len());
-            for field in schema {
-                let index = names.iter().position(|n| n == field.name()).ok_or_else(|| {
-                    Error::invalid(format!(
-                        "the schema names column {:?} but the CSV header has: {}",
-                        field.name(),
-                        names.iter().map(|n| format!("{n:?}")).collect::<Vec<_>>().join(", ")
-                    ))
-                })?;
-                columns.push((index, field));
-            }
-            pipeline::run_ordered(chunks, &utf8, |_, ()| Ok(()), cancel)?;
-            (columns, None)
-        }
-        None => {
-            pipeline::run_ordered(chunks, &utf8, |_, ()| Ok(()), cancel)?;
-            let mut merged = vec![Infer::default(); width];
-            let mut counts = Vec::with_capacity(chunks);
-            let infer = |i: usize, stop: &Stop<'_>| -> Result<(Vec<Infer>, usize), Error> {
-                let (start, end) = range(i);
-                let data = &body[start..end];
-                let mut parser = Parser::new(data, delimiter);
-                let mut fields = Vec::with_capacity(width);
-                let mut scratch = Vec::new();
-                let mut state = vec![Infer::default(); width];
-                let mut rows = 0usize;
-                while parser.next_record(&mut fields).map_err(|e| syntax(body_start + start, e))? {
-                    if fields.len() != width {
-                        return Err(field_count_error(start + parser.offset_of(&fields[0]), fields.len()));
-                    }
-                    for (f, s) in fields.iter().zip(state.iter_mut()) {
-                        if !f.raw.is_empty() {
-                            s.observe_text(f.value(&mut scratch));
-                        }
-                    }
-                    rows += 1;
-                    if rows % 16_384 == 0 {
-                        stop.check()?;
-                    }
-                }
-                Ok((state, rows))
-            };
-            pipeline::run_ordered(
-                chunks,
-                &infer,
-                |_, (state, rows)| {
-                    for (m, s) in merged.iter_mut().zip(&state) {
-                        m.merge(s);
-                    }
-                    counts.push(rows);
-                    Ok(())
-                },
-                cancel,
-            )?;
-            let columns = names
-                .iter()
-                .zip(&merged)
-                .enumerate()
-                .map(|(i, (name, state))| (i, Field::new(name, state.finish(), true)))
-                .collect();
-            (columns, Some(counts))
-        }
-    };
-
-    let schema = Arc::new(Schema::new(columns.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>()));
-    // target[input column] = output column
-    let mut target = vec![None; width];
-    for (out, (input, _)) in columns.iter().enumerate() {
-        target[*input] = Some(out);
-    }
-    let parse_chunk = |i: usize, stop: &Stop<'_>| -> Result<RecordBatch, Error> {
-        let (start, end) = range(i);
-        let data = &body[start..end];
-        let capacity = row_counts.as_ref().map_or(1024, |c| c[i]);
-        let mut builders = columns
-            .iter()
-            .map(|(_, f)| Builder::new(f.data_type(), capacity))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut parser = Parser::new(data, delimiter);
-        let mut fields = Vec::with_capacity(width);
-        let mut scratch = Vec::new();
-        let mut rows = 0usize;
-        while parser.next_record(&mut fields).map_err(|e| syntax(body_start + start, e))? {
-            if fields.len() != width {
-                return Err(field_count_error(start + parser.offset_of(&fields[0]), fields.len()));
-            }
-            for (input, f) in fields.iter().enumerate() {
-                let Some(out) = target[input] else { continue };
-                let builder = &mut builders[out];
-                if f.is_null() {
-                    builder.append_null();
-                } else if builder.is_text() {
-                    // Every chunk's UTF-8 was validated before the build, and fields end on ASCII bytes.
-                    builder.append_str(unsafe { std::str::from_utf8_unchecked(f.value(&mut scratch)) });
-                } else if f.raw.is_empty() {
-                    builder.append_null();
-                } else {
-                    let value = f.value(&mut scratch);
-                    builder.append_parsed(value).map_err(|message| {
-                        let at = body_start + start + parser.offset_of(f);
-                        let (name, ty) = (&columns[out].1.name(), duckdb_name(columns[out].1.data_type()));
-                        Error::invalid(format!(
-                            "CSV line {}, column {name:?} ({ty}): value {} {message}",
-                            line_of(bytes, at),
-                            preview(value)
-                        ))
-                    })?;
-                }
-            }
-            rows += 1;
-            if rows % 16_384 == 0 {
-                stop.check()?;
-            }
-        }
-        let arrays = builders.iter_mut().map(Builder::finish).collect();
-        Ok(RecordBatch::try_new(Arc::clone(&schema), arrays)?)
-    };
-    // The earliest failing chunk of a row group decides its error, as in a serial parse; see `nested` below for
-    // when its chunks are parsed in parallel.
-    let groups = plan_groups(&bounds, row_counts.as_deref(), body, writer.max_row_group_rows);
-    // With fewer row groups than workers (small files) a row group's chunks are also parsed in parallel; otherwise
-    // the row groups in flight already occupy every worker, and nesting would only make waiting tasks steal others.
-    let nested = groups.len() < pipeline::threads();
-    let build = |g: usize, stop: &Stop<'_>| -> Result<Vec<Vec<RecordBatch>>, Error> {
-        let (first, last) = groups[g];
-        let parsed: Vec<Result<RecordBatch, Error>> = if nested {
-            (first..last).into_par_iter().map(|k| parse_chunk(k, stop)).collect()
-        } else {
-            (first..last).map(|k| parse_chunk(k, stop)).collect()
-        };
-        let batches = parsed.into_iter().collect::<Result<Vec<_>, Error>>()?;
-        Ok(pipeline::split_groups(batches, writer.max_row_group_rows))
-    };
-    let (rows, row_groups) =
-        pipeline::write_parquet(output, Arc::clone(&schema), writer, groups.len(), &build, cancel)?;
-    Ok(Summary {
-        rows,
-        row_groups,
-        columns: schema.fields().iter().map(|f| (f.name().clone(), duckdb_name(f.data_type()))).collect(),
-    })
-}
-
-fn validate_utf8(bytes: &[u8], at: usize, data: &[u8]) -> Result<(), Error> {
-    if simdutf8::basic::from_utf8(data).is_ok() {
-        return Ok(());
-    }
-    let valid = simdutf8::compat::from_utf8(data).map_or_else(|e| e.valid_up_to(), |_| data.len());
-    let offset = at + valid;
-    Err(Error::invalid(format!(
-        "the CSV is not valid UTF-8 at line {} (byte {offset}); re-save it as UTF-8",
-        line_of(bytes, offset)
-    )))
 }
 
 #[cfg(test)]
@@ -511,6 +441,77 @@ mod tests {
             );
         }
         Ok(out)
+    }
+
+    /// Every record, field and the final status, so parsers can be compared exactly.
+    fn describe(data: &[u8], delimiter: u8, masks: i32) -> String {
+        TEST_MASKS.with(|m| m.set(masks));
+        let mut p = Parser::indexed(data, delimiter);
+        TEST_MASKS.with(|m| m.set(0));
+        let mut out = String::new();
+        let mut fields = Vec::new();
+        loop {
+            match p.next_record(&mut fields) {
+                Ok(true) => {
+                    out += &format!("record pos {}:", p.pos);
+                    for f in &fields {
+                        out += &format!(
+                            " [{}+{} q{} e{}]",
+                            f.raw.as_ptr() as usize - data.as_ptr() as usize,
+                            f.raw.len(),
+                            f.quoted as u8,
+                            f.escaped as u8
+                        );
+                    }
+                    out.push('\n');
+                }
+                Ok(false) => {
+                    out += &format!("end pos {}\n", p.pos);
+                    break;
+                }
+                Err(e) => {
+                    out += &format!("error at {} pos {}: {}\n", e.offset, p.pos, e.message);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn structural_index_parses_like_the_scalar_parser() {
+        let alphabet = b"ab,,;\t\"\"\"\n\n\r 1";
+        let delimiters = [b',', b';', b'\t'];
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for round in 0..60_000 {
+            let len = (next() % 700) as usize;
+            // runs of plain bytes now and then, so fields and quoted runs cross 64-byte blocks
+            let mut buf: Vec<u8> = (0..len)
+                .map(|_| {
+                    let r = next();
+                    if r & 0xF000 == 0 { b'x' } else { alphabet[(r % alphabet.len() as u64) as usize] }
+                })
+                .collect();
+            if round % 7 == 0 {
+                // well-formed quoting is the common case worth most
+                for i in 0..len {
+                    if buf[i] == b'"' && i + 1 < len && buf[i + 1] != b'"' && buf[i + 1] != b',' {
+                        buf[i] = b'q';
+                    }
+                }
+            }
+            let delimiter = delimiters[round % 3];
+            let want = describe(&buf, delimiter, -1);
+            for masks in 1..=3 {
+                assert_eq!(describe(&buf, delimiter, masks), want, "masks {masks} on {:?}", String::from_utf8_lossy(&buf));
+            }
+        }
     }
 
     #[test]
@@ -541,7 +542,7 @@ mod tests {
         let body = csv.as_bytes();
         let serial = records(body).unwrap();
         for target in [7usize, 64, 1000, 65_536] {
-            let bounds = chunk_bounds(body, target);
+            let bounds = crate::session::chunk_bounds(body, target);
             let mut chunked = Vec::new();
             for w in bounds.windows(2) {
                 chunked.extend(records(&body[w[0]..w[1]]).unwrap());

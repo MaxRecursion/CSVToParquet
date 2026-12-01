@@ -18,6 +18,9 @@ public sealed class TestApp : WebApplicationFactory<Program>
 
     public string WorkDirectory { get; } = Path.Combine(Path.GetTempPath(), "csv2parquet-tests", Guid.NewGuid().ToString("N"));
 
+    /// <summary>Where results kept with <c>keep=true</c> live: kept on purpose, so never a leftover.</summary>
+    public string ResultsDirectory => Path.Combine(WorkDirectory, "results");
+
     /// <summary>DuckDB's per-process spill folders, which exist for as long as the app does.</summary>
     public string[] SpillDirectories =>
         Directory.Exists(WorkDirectory) ? Directory.GetDirectories(WorkDirectory, $"{ParquetConverter.SpillDirectoryPrefix}*") : [];
@@ -63,7 +66,7 @@ public sealed class TestApp : WebApplicationFactory<Program>
             var spill = SpillDirectories;
             return
             [
-                .. Directory.GetFileSystemEntries(WorkDirectory).Except(spill),
+                .. Directory.GetFileSystemEntries(WorkDirectory).Except(spill).Except([ResultsDirectory]),
                 .. spill.SelectMany(Directory.GetFileSystemEntries)
             ];
         }

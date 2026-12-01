@@ -15,6 +15,9 @@ builder.Services.Configure<ConversionOptions>(builder.Configuration.GetSection(C
 builder.Services.AddSingleton<ParquetConverter>();
 builder.Services.AddSingleton<RustParquetConverter>();
 builder.Services.AddSingleton<CParquetConverter>();
+builder.Services.AddSingleton<SchemaCache>();
+builder.Services.AddSingleton<ResultStore>();
+builder.Services.AddHostedService<ResultCleanup>();
 builder.Services.AddSingleton<FinancialParquetSource>();
 builder.Services.AddOpenApi();
 
@@ -52,14 +55,26 @@ builder.Services.AddRateLimiter(limiter =>
 // Lets a browser app on another origin (such as the Blazor WebAssembly client) call the conversion routes and read the
 // X-Parquet-* headers. Without Cors:AllowedOrigins the policy allows no origin, so no CORS headers are sent.
 var corsOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
-builder.Services.AddCors(cors => cors.AddPolicy(NativeConversionEndpoints.CorsPolicy, policy =>
+builder.Services.AddCors(cors =>
 {
-    if (corsOrigins.Length > 0)
+    cors.AddPolicy(NativeConversionEndpoints.CorsPolicy, policy =>
     {
-        policy.WithOrigins(corsOrigins).WithMethods("POST").AllowAnyHeader()
-            .WithExposedHeaders(NativeConversionEndpoints.ExposedHeaders);
-    }
-}));
+        if (corsOrigins.Length > 0)
+        {
+            policy.WithOrigins(corsOrigins).WithMethods("POST").AllowAnyHeader()
+                .WithExposedHeaders(NativeConversionEndpoints.ExposedHeaders);
+        }
+    });
+    // Kept results are read with range requests, for example by DuckDB-WASM in the browser.
+    cors.AddPolicy(ResultStore.CorsPolicy, policy =>
+    {
+        if (corsOrigins.Length > 0)
+        {
+            policy.WithOrigins(corsOrigins).WithMethods("GET", "HEAD", "DELETE").AllowAnyHeader()
+                .WithExposedHeaders(ResultStore.ExposedHeaders);
+        }
+    });
+});
 
 // Enable this explicitly when running the synthetic benchmark, including a local Release build.
 if (builder.Configuration.GetValue<bool>("Benchmark:Enabled"))
@@ -89,6 +104,7 @@ app.MapGet("/", () => Results.Redirect("/swagger")).ExcludeFromDescription();
 app.MapConvertEndpoint();
 app.MapJsonConvertEndpoint();
 app.MapZstdConversionEndpoints();
+app.Services.GetRequiredService<ResultStore>().MapEndpoints(app);
 if (app.Configuration.GetValue<bool>("NativeComparison:Enabled")) app.MapNativeComparison();
 
 if (app.Configuration.GetValue<bool>("Benchmark:Enabled"))
