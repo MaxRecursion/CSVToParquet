@@ -185,13 +185,19 @@ internal unsafe interface ICsvSession : IDisposable
     NativeConversionResult Finish(byte* data, ulong length, HostBinding host);
 }
 
-/// <summary>A library that converts CSV in sessions.</summary>
-internal interface ICsvEngine
+/// <summary>A native library: CSV in sessions fed while the upload arrives, JSON once the upload is complete.</summary>
+internal unsafe interface INativeEngine
 {
     string Name { get; }
 
     /// <exception cref="NativeConversionException">400 for unusable options.</exception>
     ICsvSession Open(CsvSessionOptions options);
+
+    /// <summary>Converts a whole JSON upload held in memory, writing the Parquet file through <paramref name="host"/>.
+    /// Blocks for the whole conversion; call it on a thread of its own.</summary>
+    /// <exception cref="NativeConversionException">422 when the data cannot be converted, 400 for unusable options.</exception>
+    NativeConversionResult ConvertJson(byte* data, ulong length, int level,
+        IReadOnlyCollection<KeyValuePair<string, string>>? schema, HostBinding host);
 }
 
 internal static class NativeStatus

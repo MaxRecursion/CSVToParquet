@@ -415,6 +415,19 @@ fn struct_fields(fields: &[(String, Node)], path: &str) -> Result<Fields, Error>
         .collect()
 }
 
+/// The deepest Parquet definition level a column may have: DuckDB reads levels as bytes, and fails (invalidating the
+/// whole database) on a file with deeper ones.
+const MAX_LEVEL: usize = 255;
+
+/// The largest definition level of a nullable column of this type: one per optional level, two per list.
+fn max_definition(data_type: &DataType) -> usize {
+    match data_type {
+        DataType::Struct(fields) => 1 + fields.iter().map(|f| max_definition(f.data_type())).max().unwrap_or(0),
+        DataType::List(item) => 2 + max_definition(item.data_type()),
+        _ => 1,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum ScalarKind {
     Text,
@@ -670,52 +683,54 @@ fn layout(bytes: &[u8]) -> Result<Layout, Error> {
 }
 
 /// Chunk boundaries right after a top-level record's closing brace, roughly `target` bytes apart.
-fn chunk_bounds(bytes: &[u8], layout: &Layout, target: usize) -> Result<Vec<usize>, JsonError> {
+///
+/// The scan only looks for record ends and never reports an error: where the input stops making sense (a string that
+/// never closes, a closing bracket too many) it stops splitting, and the parser reports the first error, which is
+/// therefore the same whatever the input's size or the number of threads.
+fn chunk_bounds(bytes: &[u8], layout: &Layout, target: usize) -> Vec<usize> {
     let mut bounds = vec![layout.start];
-    if layout.end - layout.start <= target {
-        bounds.push(layout.end);
-        return Ok(bounds);
-    }
-    let mut depth: i64 = 0;
-    let mut i = layout.start;
-    let mut next = layout.start + target;
-    while i < layout.end {
-        match bytes[i] {
-            b'"' => {
-                let mut j = i + 1;
-                loop {
-                    match memchr::memchr2(b'"', b'\\', &bytes[j..layout.end]) {
-                        None => return err(i, "a string is never closed"),
-                        Some(k) if bytes[j + k] == b'\\' => {
-                            j += k + 2;
-                            if j > layout.end {
-                                return err(i, "a string is never closed");
+    if layout.end - layout.start > target {
+        let mut depth: i64 = 0;
+        let mut i = layout.start;
+        let mut next = layout.start + target;
+        'scan: while i < layout.end {
+            match bytes[i] {
+                b'"' => {
+                    let mut j = i + 1;
+                    loop {
+                        match memchr::memchr2(b'"', b'\\', &bytes[j..layout.end]) {
+                            None => break 'scan,
+                            Some(k) if bytes[j + k] == b'\\' => {
+                                j += k + 2;
+                                if j > layout.end {
+                                    break 'scan;
+                                }
                             }
-                        }
-                        Some(k) => {
-                            i = j + k;
-                            break;
+                            Some(k) => {
+                                i = j + k;
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => {
-                depth -= 1;
-                if depth < 0 {
-                    return err(i, "unbalanced brackets");
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        break;
+                    }
+                    if depth == 0 && i + 1 >= next && i + 1 < layout.end {
+                        bounds.push(i + 1);
+                        next = i + 1 + target;
+                    }
                 }
-                if depth == 0 && i + 1 >= next && i + 1 < layout.end {
-                    bounds.push(i + 1);
-                    next = i + 1 + target;
-                }
+                _ => {}
             }
-            _ => {}
+            i += 1;
         }
-        i += 1;
     }
     bounds.push(layout.end);
-    Ok(bounds)
+    bounds
 }
 
 /// Visits each record in one chunk. `first` is true for the first chunk of an array upload.
@@ -774,7 +789,7 @@ pub(crate) fn convert(
     }
     let layout = layout(bytes)?;
     let target = (bytes.len() / (pipeline::threads() * 2).max(1)).clamp(1 << 20, 16 << 20);
-    let bounds = chunk_bounds(bytes, &layout, target).map_err(fail)?;
+    let bounds = chunk_bounds(bytes, &layout, target);
     let chunks = bounds.len() - 1;
     let reader = |i: usize| Reader { data: &bytes[..bounds[i + 1]], pos: bounds[i] };
 
@@ -807,6 +822,11 @@ pub(crate) fn convert(
                 ));
             }
             let fields = struct_fields(&root.fields, "")?;
+            if fields.iter().any(|f| max_definition(f.data_type()) > MAX_LEVEL) {
+                return Err(Error::invalid(format!(
+                    "the JSON nests lists and objects too deeply for Parquet readers (more than {MAX_LEVEL} levels)"
+                )));
+            }
             (fields.iter().map(|f| f.as_ref().clone()).collect(), Some(counts))
         }
     };
@@ -929,6 +949,50 @@ mod tests {
             .convert(br#"[{"amount":1.234}]"#, Format::Json, r#"{"schema":{"amount":"DECIMAL(10,2)"}}"#)
             .unwrap_err();
         assert!(e.message.contains("1.234"), "{}", e.message);
+    }
+
+    #[test]
+    fn errors_do_not_depend_on_the_input_size() {
+        // A missing colon early on, and a closing brace too many far later: whether the input is one chunk or many,
+        // the error is the first one, as a serial parse meets it.
+        let s = Scratch::new();
+        let line = br#"{"id":1,"name":"x"}"#;
+        let mut small = Vec::new();
+        for _ in 0..100 {
+            small.extend_from_slice(line);
+            small.push(b'\n');
+        }
+        small.extend_from_slice(b"{\"id\" 2}\n");
+        let mut large = small.clone();
+        for _ in 0..200_000 {
+            large.extend_from_slice(line);
+            large.push(b'\n');
+        }
+        small.extend_from_slice(b"}}\n");
+        large.extend_from_slice(b"}}\n");
+        let a = s.convert(&small, Format::Json, "{}").unwrap_err();
+        let b = s.convert(&large, Format::Json, "{}").unwrap_err();
+        assert_eq!(a.message, b.message);
+        assert!(a.message.contains("line 101 (byte 2006): expected ':'"), "{}", a.message);
+        let c = s.convert(&large[..large.len() - 3], Format::Json, "{}").unwrap_err();
+        assert_eq!(c.message, a.message);
+    }
+
+    #[test]
+    fn nesting_is_limited_to_what_parquet_readers_take() {
+        let s = Scratch::new();
+        let nested = |lists: usize| format!("{{\"a\":{}1{}}}", "[".repeat(lists), "]".repeat(lists));
+        // 127 lists: definition level 255, the most DuckDB reads
+        let summary = s.convert(nested(127).as_bytes(), Format::Json, "{}").unwrap();
+        assert!(summary.columns[0].1.starts_with("BIGINT[]"));
+        for lists in [128, 300, 511] {
+            let e = s.convert(nested(lists).as_bytes(), Format::Json, "{}").unwrap_err();
+            assert!(e.message.contains("too deeply for Parquet readers (more than 255 levels)"), "{}", e.message);
+        }
+        let objects = format!("{}1{}", "{\"o\":".repeat(255), "}".repeat(255));
+        s.convert(objects.as_bytes(), Format::Json, "{}").unwrap();
+        let objects = format!("{}1{}", "{\"o\":".repeat(256), "}".repeat(256));
+        assert!(s.convert(objects.as_bytes(), Format::Json, "{}").is_err());
     }
 
     #[test]

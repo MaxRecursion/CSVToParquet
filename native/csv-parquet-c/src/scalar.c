@@ -201,6 +201,34 @@ void cp_infer_text(cp_infer *st, const uint8_t *s, size_t n) {
     st->bits = (uint16_t)(st->bits & bits);
 }
 
+/* A JSON number token (already valid JSON): never a boolean or temporal value. */
+void cp_infer_json_number(cp_infer *st, const uint8_t *s, size_t n) {
+    st->seen = 1;
+    if (!(st->bits & B_NUMERIC)) {
+        st->bits = 0;
+        return;
+    }
+    shape sh;
+    unsigned bits = number_shape(s, n, &sh) ? number_bits(st, &sh, s, n) : 0;
+    st->bits = (uint16_t)(st->bits & bits);
+}
+
+/* A JSON string: the producer typed it as text, so only ISO dates and times are recognised. */
+void cp_infer_json_string(cp_infer *st, const uint8_t *s, size_t n) {
+    st->seen = 1;
+    if (!(st->bits & B_TEMPORAL)) {
+        st->bits = 0;
+        return;
+    }
+    unsigned bits = temporal_bits(st, s, n);
+    st->bits = (uint16_t)(st->bits & bits);
+}
+
+void cp_infer_json_bool(cp_infer *st) {
+    st->seen = 1;
+    st->bits &= B_BOOL;
+}
+
 void cp_infer_merge(cp_infer *into, const cp_infer *from) {
     into->bits &= from->bits;
     into->seen |= from->seen;

@@ -17,7 +17,7 @@ namespace CsvToParquet.Api;
 /// IIS site folder) fails the start-up with a message naming the file, instead of crashing on the first request.
 /// The library is never unloaded: a conversion that outlives the host's shutdown timeout must not call into freed code.
 /// </remarks>
-internal sealed unsafe class RustParquetConverter : ICsvEngine
+internal sealed unsafe class RustParquetConverter : INativeEngine
 {
     public const int ExpectedAbiVersion = 3;
 

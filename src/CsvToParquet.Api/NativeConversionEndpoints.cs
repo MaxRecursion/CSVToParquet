@@ -15,7 +15,7 @@ namespace CsvToParquet.Api;
 
 /// <summary>
 /// The ZSTD Parquet routes: CSV (raw or a multipart file), Base64 CSV and JSON converted by the native Rust library, and
-/// the same CSV and Base64 CSV routes under <c>/api/convert/c/</c> converted by the native C library.
+/// the same routes under <c>/api/convert/c/</c> converted by the native C library.
 /// </summary>
 /// <remarks>
 /// <para>CSV is converted while it is uploaded: the body is spooled to a memory-mapped file that a native session reads
@@ -82,6 +82,11 @@ internal static class NativeConversionEndpoints
             .WithDescription("The Base64 CSV route, converted by the C library (`csvparquet`) instead of the Rust one: the same output types, values and error messages. The body is decoded while it is received.\n\n" + TypesDescription)
             .Accepts<string>("text/plain", "application/octet-stream");
 
+        MapConversion(app, "/api/convert/c/json-to-zstd-parquet", "c", NativeInputFormat.Json, core: true)
+            .WithName("ConvertJsonToZstdParquetWithC").WithSummary("Convert JSON records to ZSTD Parquet with the C engine")
+            .WithDescription("The JSON route, converted by the C library (`csvparquet`) instead of the Rust one: the same output types, values and error messages. Send an uncompressed UTF-8 JSON array of objects, or objects separated by whitespace such as newline-delimited JSON. Nested objects become STRUCT and arrays LIST columns; JSON strings are only ever converted to dates and timestamps.\n\n" + TypesDescription)
+            .Accepts<Stream>("application/json", "application/x-ndjson", "application/ndjson");
+
         MapConversion(app, "/api/convert/c/csv-to-zstd-parquet", "c", NativeInputFormat.Csv, core: true)
             .WithName("ConvertCsvToZstdParquetWithC").WithSummary("Convert a CSV file to ZSTD Parquet with the C engine")
             .WithDescription("The CSV route, converted by the C library (`csvparquet`) instead of the Rust one: the same output types, values and error messages. Send UTF-8 CSV with a header row (RFC 4180 quoting), raw or as one .csv file in the multipart form field named file. Use `delimiter` for `;`, `|` or `tab`.\n\n" + TypesDescription)
@@ -94,7 +99,6 @@ internal static class NativeConversionEndpoints
         foreach (var engine in new[] { "duckdb", "rust", "c" })
         foreach (var format in Enum.GetValues<NativeInputFormat>())
         {
-            if (engine == "c" && format == NativeInputFormat.Json) continue; // the C library converts CSV only
             var slug = format.ToString().ToLowerInvariant();
             MapConversion(app, $"/api/convert/{engine}/{slug}-to-parquet", engine, format, core: false);
         }
@@ -283,7 +287,7 @@ internal static class NativeConversionEndpoints
             using var body = OpenBody(http, encoding, limit);
             var expected = uncompressed is long known ? format == NativeInputFormat.Base64Csv ? known / 4 * 3 : known : 0;
             var job = new NativeJob(format, level, delimiter?[0] ?? ',', schema, expected);
-            return await NativeAsync(http, options, duck, engine == "c" ? c : rust, rust, cache, results, job, body,
+            return await NativeAsync(http, options, duck, engine == "c" ? c : rust, cache, results, job, body,
                 multipart ? contentType : null, keep, logger);
         }
         catch (Exception ex) when (ct.IsCancellationRequested && ex is OperationCanceledException or IOException)
@@ -399,7 +403,7 @@ internal static class NativeConversionEndpoints
 
     /// <summary>Converts with a native library while the upload arrives, and streams or keeps the result.</summary>
     private static async Task<IResult> NativeAsync(HttpContext http, ConversionOptions options, ParquetConverter slots,
-        ICsvEngine engine, RustParquetConverter rust, SchemaCache cache, ResultStore results, NativeJob job, Stream body,
+        INativeEngine engine, SchemaCache cache, ResultStore results, NativeJob job, Stream body,
         MediaTypeHeaderValue? multipart, bool keep, ILogger logger)
     {
         var ct = http.RequestAborted;
@@ -415,7 +419,7 @@ internal static class NativeConversionEndpoints
             var (spooled, written) = (spool, output);
             run = Task.Factory.StartNew(
                 () => job.Format == NativeInputFormat.Json
-                    ? RunJson(rust, spooled, written, slots, job, ct)
+                    ? RunJson(engine, spooled, written, slots, job, ct)
                     : RunCsv(engine, spooled, written, slots, cache, job, ct),
                 CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
@@ -562,7 +566,7 @@ internal static class NativeConversionEndpoints
     }
 
     /// <summary>The CSV session: fed while the upload arrives, finished in a conversion slot.</summary>
-    private static unsafe NativeRun RunCsv(ICsvEngine engine, UploadSpool spool, ParquetOutputFile output,
+    private static unsafe NativeRun RunCsv(INativeEngine engine, UploadSpool spool, ParquetOutputFile output,
         ParquetConverter slots, SchemaCache cache, NativeJob job, CancellationToken ct)
     {
         try
@@ -623,7 +627,7 @@ internal static class NativeConversionEndpoints
     }
 
     /// <summary>A JSON upload, converted once it is complete.</summary>
-    private static unsafe NativeRun RunJson(RustParquetConverter rust, UploadSpool spool, ParquetOutputFile output,
+    private static unsafe NativeRun RunJson(INativeEngine engine, UploadSpool spool, ParquetOutputFile output,
         ParquetConverter slots, NativeJob job, CancellationToken ct)
     {
         try
@@ -634,7 +638,7 @@ internal static class NativeConversionEndpoints
             var timings = slots.RunInConversionSlotAsync(() =>
             {
                 output.SlotAt = Stopwatch.GetTimestamp();
-                result = rust.ConvertJson((byte*)pointer, (ulong)length, job.Level, job.Schema, binding);
+                result = engine.ConvertJson((byte*)pointer, (ulong)length, job.Level, job.Schema, binding);
                 return Task.CompletedTask;
             }, ct).GetAwaiter().GetResult() ?? throw new ServerBusyException();
             output.Complete();

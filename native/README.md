@@ -3,7 +3,7 @@
 The ZSTD routes are served by two native libraries with the same type rules, values and error messages:
 
 - **`finance-parquet`** (Rust) backs `/api/convert/csv-to-zstd-parquet`, `/api/convert/base64-csv-to-zstd-parquet` and `/api/convert/json-to-zstd-parquet`. It converts CSV and JSON on one process-wide rayon pool.
-- **`csvparquet`** (C11, in `csv-parquet-c/`) backs `/api/convert/c/csv-to-zstd-parquet` and `/api/convert/c/base64-csv-to-zstd-parquet`. It converts CSV only and depends on nothing but zstd. See [csv-parquet-c/README.md](csv-parquet-c/README.md).
+- **`csvparquet`** (C11, in `csv-parquet-c/`) backs `/api/convert/c/csv-to-zstd-parquet`, `/api/convert/c/base64-csv-to-zstd-parquet` and `/api/convert/c/json-to-zstd-parquet`. It converts CSV and JSON and depends on nothing but zstd. See [csv-parquet-c/README.md](csv-parquet-c/README.md).
 
 See the [README](../README.md#zstd-routes-native-converters) for the type rules and measurements.
 
@@ -11,12 +11,12 @@ The API project ships the Release binaries under `prebuilt/` as content. Ordinar
 
 | .NET RID | File under `prebuilt/<rid>/` | SHA-256 |
 |---|---|---|
-| win-x64 | finance_parquet.dll | `e722f9d88902044b21681606cd507eb243c1d6cb63aa7d9e168432401bbce939` |
-| win-x64 | csvparquet.dll | `2f520e6c59bb19c3aed1f0a52e7cbf6b94646ea06732ae908856887a17a06dbb` |
-| win-arm64 | finance_parquet.dll | `aef01a084062cb9968b655142d018483bd294550cec94f3180f74a3a01254b17` |
-| win-arm64 | csvparquet.dll | `4e5d019a36941104e09e2de8d9f62ce38c7e4863fa1539ec5bcb1ae8bd09a26f` |
-| linux-x64 (glibc 2.28+) | libfinance_parquet.so | `007d868e16af001c650a4064ca375e9045cfe0e7afb4d2edbfebc1ddd698d9f9` |
-| linux-x64 (glibc 2.28+) | libcsvparquet.so | `f8c72cc9ab3a4b27e515e975aeafad48cf8e869133dda69c68e9de9a46f1be16` |
+| win-x64 | finance_parquet.dll | `1339867d484776360baa5b7298d8224b044ef01a023085365da9c7a01d4a871b` |
+| win-x64 | csvparquet.dll | `0b0c40fed7a6c36469c6cde117527d1a19d02eb0af454f1e1871fb46a811e06b` |
+| win-arm64 | finance_parquet.dll | `dd8e7335e56a98e4b2df825ef93c7d2f5b883ed475f42f7dbf9fff59e52adac2` |
+| win-arm64 | csvparquet.dll | `82774c4411cb420d87ed053bde1a114a25254974aed95e533b7069d7267c0d25` |
+| linux-x64 (glibc 2.28+) | libfinance_parquet.so | `7a98505cacd7453605f411570fc662d6d8b21a00b9c4f0f32c6fb1f34706c297` |
+| linux-x64 (glibc 2.28+) | libcsvparquet.so | `59ebbf045df11a48e48ff058c1780beee30a320f3b8c7d5ce124b6680f914418` |
 
 To check a deployed copy on Windows, run `Get-FileHash .\runtimes\win-x64\native\*.dll` in the site folder and compare it with the table.
 
@@ -48,9 +48,9 @@ Every call returns one of these codes:
 
 Both libraries read the input from memory the host keeps readable; the host memory-maps the spooled upload as it grows. They call back only on the calling thread, during the call, and poll `is_cancelled` roughly every 50 ms. Base64 and compressed bodies are decoded by the host while the upload is received, so neither library reads Base64, gzip, deflate or Brotli.
 
-## C ABI (version 3)
+## C ABI (version 4)
 
-`cp_abi_version()` returns 3. `cp_configure(threads)` starts the library's process-wide worker pool and returns its size; the host calls it at start-up. `cp_session_open`, `cp_session_feed`, `cp_session_finish` and `cp_session_close` convert an input fed while it arrives, and `cp_convert_csv(data, length, options, host, message, capacity)` converts one that is all there. `csv-parquet-c/include/csvparquet.h` documents the options struct (including `schema_mode` and `expected_length`), the host callbacks, the column kinds of a schema and the status codes, which match the Rust ones. [csv-parquet-c/README.md](csv-parquet-c/README.md) explains the session semantics.
+`cp_abi_version()` returns 4. `cp_configure(threads)` starts the library's process-wide worker pool and returns its size; the host calls it at start-up. `cp_session_open`, `cp_session_feed`, `cp_session_finish` and `cp_session_close` convert a CSV fed while it arrives, `cp_convert_csv(data, length, options, host, message, capacity)` converts one that is all there, and `cp_convert_json` (added in version 4) converts JSON records held in memory. `csv-parquet-c/include/csvparquet.h` documents the options struct (including `schema_mode` and `expected_length`), the host callbacks, the column kinds of a schema and the status codes, which match the Rust ones. [csv-parquet-c/README.md](csv-parquet-c/README.md) explains the session semantics.
 
 ## How both libraries use every core
 
@@ -68,11 +68,11 @@ On Windows both pools place their workers in every processor group, so servers w
 
 ## How the Rust binaries were built
 
-All three were built from `finance-parquet/` at version 0.3.0 with the locked dependencies in `Cargo.lock` (Apache Arrow/Parquet 60.2.0), Rust 1.97.0, `CARGO_PROFILE_RELEASE_STRIP=symbols` and the crate's release profile (fat LTO, one codegen unit), on Ubuntu 24.04 x64:
+All three were built from `finance-parquet/` at version 0.3.1 with the locked dependencies in `Cargo.lock` (Apache Arrow/Parquet 60.2.0), Rust 1.97.0, `CARGO_PROFILE_RELEASE_STRIP=symbols` and the crate's release profile (fat LTO, one codegen unit), on Ubuntu 24.04 x64:
 
 ```sh
 cd native/finance-parquet
-cargo test --release            # 28 unit tests
+cargo test --release            # 30 unit tests
 # win-x64: MinGW-w64 GCC (apt install mingw-w64)
 CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc \
   AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar cargo build --release --target x86_64-pc-windows-gnu
@@ -91,11 +91,11 @@ Copy `target/<target>/release/<file>` to the matching `prebuilt/<rid>/` folder a
 
 ```sh
 cd native/csv-parquet-c
-./build.sh test       # 223,035 checks under AddressSanitizer and UndefinedBehaviorSanitizer
+./build.sh test       # 236,000+ checks under AddressSanitizer and UndefinedBehaviorSanitizer
 ./build.sh prebuilt   # MinGW-w64 GCC 13 for win-x64, Zig 0.17.1 for win-arm64 and linux-x64
 ```
 
-`build.sh` stops on any compiler warning in the library's own sources and checks that each binary exports exactly `cp_abi_version`, `cp_configure`, `cp_convert_csv` and the four `cp_session_*` functions.
+`build.sh` stops on any compiler warning in the library's own sources and checks that each binary exports exactly `cp_abi_version`, `cp_configure`, `cp_convert_csv`, `cp_convert_json` and the four `cp_session_*` functions.
 
 - **win-x64** imports only `kernel32` and `msvcrt`. It uses MinGW's own C99 `printf`, because `msvcrt.dll` cannot format `%zu`.
 - **win-arm64** imports `kernel32` and the Universal CRT.

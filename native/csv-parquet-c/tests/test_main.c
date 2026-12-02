@@ -318,7 +318,7 @@ static int valid_parquet(const cp_buf *b) {
 }
 
 static void expect_error(const char *csv, const char *needle) {
-    char msg[CP_MSG];
+    char msg[4096];
     sink s = {{0}, -1};
     int rc = convert(csv, strlen(csv), 2, 0, NULL, 0, msg, sizeof msg, &s);
     cp_buf_free(&s.out);
@@ -979,6 +979,8 @@ static void test_concurrent_conversions(void) {
     }
 }
 
+#include "test_json.c"
+
 static int parse_lines(int as_float) {
     char line[4096];
     while (fgets(line, sizeof line, stdin)) {
@@ -1019,6 +1021,7 @@ int main(int argc, char **argv) {
     test_sessions();
     test_structural_index();
     test_concurrent_conversions();
+    test_json();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

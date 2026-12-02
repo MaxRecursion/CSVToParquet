@@ -555,195 +555,7 @@ static void count_marks(const uint8_t *p, size_t n, size_t *quotes, size_t *line
     *lines = l;
 }
 
-static int append_def(cp_column *col, uint8_t present) {
-    if (col->rows == col->def_cap) {
-        uint8_t *d = (uint8_t *)cp_grow_array(col->def, &col->def_cap, col->rows + 1, 1);
-        if (!d) return -1;
-        col->def = d;
-    }
-    col->def[col->rows++] = present;
-    return 0;
-}
-
-static void *append_slot(cp_column *col) {
-    if (col->count == col->cap) {
-        void *v = cp_grow_array(col->values, &col->cap, col->count + 1, col->value_size);
-        if (!v) return NULL;
-        col->values = v;
-    }
-    return (uint8_t *)col->values + col->count++ * col->value_size;
-}
-
-
-/* Appends one non-empty typed value. Returns 0, or -1 with the reason in *why / *suffix. */
-static int append_typed(cp_column *col, const uint8_t *v, size_t n, const char **why, const char **suffix) {
-    *suffix = NULL;
-    switch (col->type.kind) {
-    case CP_BOOLEAN: {
-        uint8_t b;
-        if (cp_parse_bool(v, n, &b)) {
-            *why = "is not a boolean";
-            return -1;
-        }
-        uint8_t *slot = (uint8_t *)append_slot(col);
-        if (!slot) goto oom;
-        *slot = b;
-        return 0;
-    }
-    case CP_TINYINT:
-    case CP_SMALLINT:
-    case CP_INTEGER:
-    case CP_BIGINT: {
-        int64_t lo = INT64_MIN, hi = INT64_MAX;
-        const char *name = "BIGINT";
-        if (col->type.kind == CP_TINYINT) {
-            lo = INT8_MIN;
-            hi = INT8_MAX;
-            name = "TINYINT";
-        } else if (col->type.kind == CP_SMALLINT) {
-            lo = INT16_MIN;
-            hi = INT16_MAX;
-            name = "SMALLINT";
-        } else if (col->type.kind == CP_INTEGER) {
-            lo = INT32_MIN;
-            hi = INT32_MAX;
-            name = "INTEGER";
-        }
-        int64_t x;
-        if (cp_parse_integer(v, n, lo, hi, &x, why)) {
-            *suffix = col->type.kind == CP_BIGINT ? " for BIGINT"
-                      : col->type.kind == CP_INTEGER ? " for INTEGER"
-                      : col->type.kind == CP_SMALLINT ? " for SMALLINT"
-                                                      : " for TINYINT";
-            (void)name;
-            return -1;
-        }
-        void *slot = append_slot(col);
-        if (!slot) goto oom;
-        if (col->physical == PQ_INT32) {
-            int32_t y = (int32_t)x;
-            memcpy(slot, &y, 4);
-        } else {
-            memcpy(slot, &x, 8);
-        }
-        return 0;
-    }
-    case CP_DOUBLE: {
-        double d;
-        if (cp_parse_double(v, n, &d, why)) return -1;
-        void *slot = append_slot(col);
-        if (!slot) goto oom;
-        memcpy(slot, &d, 8);
-        return 0;
-    }
-    case CP_FLOAT: {
-        float f;
-        if (cp_parse_float(v, n, &f, why)) return -1;
-        void *slot = append_slot(col);
-        if (!slot) goto oom;
-        memcpy(slot, &f, 4);
-        return 0;
-    }
-    case CP_DECIMAL: {
-        cp_i128 d;
-        if (cp_parse_decimal(v, n, col->type.precision, col->type.scale, &d, why)) {
-            *suffix = "";
-            return -1;
-        }
-        void *slot = append_slot(col);
-        if (!slot) goto oom;
-        if (col->physical == PQ_INT32) {
-            int32_t y = (int32_t)(int64_t)d.lo;
-            memcpy(slot, &y, 4);
-        } else if (col->physical == PQ_INT64) {
-            int64_t y = (int64_t)d.lo;
-            memcpy(slot, &y, 8);
-        } else {
-            memcpy(slot, &d, sizeof d);
-        }
-        return 0;
-    }
-    case CP_DATE: {
-        const uint8_t *t = v;
-        size_t tn = n;
-        while (tn && (t[0] == ' ' || t[0] == '\t' || t[0] == '\n' || t[0] == '\r' || t[0] == 0x0C)) {
-            t++;
-            tn--;
-        }
-        while (tn && (t[tn - 1] == ' ' || t[tn - 1] == '\t' || t[tn - 1] == '\n' || t[tn - 1] == '\r' || t[tn - 1] == 0x0C)) tn--;
-        int32_t days;
-        if (cp_parse_date(t, tn, &days)) {
-            *why = "is not an ISO date (YYYY-MM-DD)";
-            return -1;
-        }
-        void *slot = append_slot(col);
-        if (!slot) goto oom;
-        memcpy(slot, &days, 4);
-        return 0;
-    }
-    case CP_TIMESTAMP:
-    case CP_TIMESTAMPTZ:
-    case CP_TIMESTAMP_NS: {
-        const uint8_t *t = v;
-        size_t tn = n;
-        while (tn && (t[0] == ' ' || t[0] == '\t' || t[0] == '\n' || t[0] == '\r' || t[0] == 0x0C)) {
-            t++;
-            tn--;
-        }
-        while (tn && (t[tn - 1] == ' ' || t[tn - 1] == '\t' || t[tn - 1] == '\n' || t[tn - 1] == '\r' || t[tn - 1] == 0x0C)) tn--;
-        cp_timestamp ts;
-        if (cp_parse_timestamp_or_date(t, tn, &ts)) {
-            *why = "is not an ISO timestamp";
-            return -1;
-        }
-        int64_t x;
-        if (col->type.kind == CP_TIMESTAMP_NS) {
-            if (cp_timestamp_nanos(&ts, &x)) {
-                *why = "is outside the TIMESTAMP_NS range (1677-2262)";
-                return -1;
-            }
-        } else if (cp_timestamp_micros(&ts, &x)) {
-            *why = "has sub-microsecond precision; declare TIMESTAMP_NS";
-            return -1;
-        }
-        void *slot = append_slot(col);
-        if (!slot) goto oom;
-        memcpy(slot, &x, 8);
-        return 0;
-    }
-    case CP_TIME: {
-        const uint8_t *t = v;
-        size_t tn = n;
-        while (tn && (t[0] == ' ' || t[0] == '\t' || t[0] == '\n' || t[0] == '\r' || t[0] == 0x0C)) {
-            t++;
-            tn--;
-        }
-        while (tn && (t[tn - 1] == ' ' || t[tn - 1] == '\t' || t[tn - 1] == '\n' || t[tn - 1] == '\r' || t[tn - 1] == 0x0C)) tn--;
-        int64_t nanos;
-        int frac;
-        if (cp_parse_time(t, tn, &nanos, &frac)) {
-            *why = "is not a time (HH:MM:SS)";
-            return -1;
-        }
-        if (nanos % 1000 != 0) {
-            *why = "has sub-microsecond precision";
-            return -1;
-        }
-        int64_t micros = nanos / 1000;
-        void *slot = append_slot(col);
-        if (!slot) goto oom;
-        memcpy(slot, &micros, 8);
-        return 0;
-    }
-    default: break;
-    }
-    *why = "has an unsupported type";
-    return -1;
-oom:
-    *why = NULL;
-    return -2;
-}
-
+#include "typed.h"
 
 static int ascii_ieq(const char *a, const char *b) {
     for (;; a++, b++) {
@@ -755,24 +567,7 @@ static int ascii_ieq(const char *a, const char *b) {
     }
 }
 
-static void json_string(cp_buf *b, const char *s) {
-    static const char hex[] = "0123456789abcdef";
-    cp_buf_byte(b, '"');
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        if (*p == '"' || *p == '\\') {
-            cp_buf_byte(b, '\\');
-            cp_buf_byte(b, *p);
-        } else if (*p < 0x20) {
-            char u[6] = {'\\', 'u', '0', '0', hex[*p >> 4], hex[*p & 15]};
-            cp_buf_put(b, u, 6);
-        } else {
-            cp_buf_byte(b, *p);
-        }
-    }
-    cp_buf_byte(b, '"');
-}
-
-static void set_message(char *message, size_t cap, const char *text, size_t n) {
+void cp_set_message(char *message, size_t cap, const char *text, size_t n) {
     if (!message || cap == 0) return;
     size_t k = n < cap - 1 ? n : cap - 1;
     /* do not split a UTF-8 sequence */
@@ -958,30 +753,32 @@ static void long_field_error(const conv *c, const chunk *k, size_t local, cp_err
     cp_fail(err, CP_INVALID_INPUT, "CSV line %zu: a field is longer than 2 GiB", line_in(k, local));
 }
 
-static void record_error(size_t *index, cp_error *slot, size_t k, const cp_error *e) {
+/* Keeps chunk k's error if it is the earliest so far; e is taken either way. */
+static void record_error(size_t *index, cp_error *slot, size_t k, cp_error *e) {
     cp_pool_lock();
     if (k < *index) {
-        *slot = *e;
+        cp_error_move(slot, e);
         STORE_SIZE(index, k);
     }
     cp_pool_unlock();
+    cp_error_free(e);
 }
 
-static void record_internal(conv *c, const cp_error *e) {
+/* Keeps the first internal failure and stops the tasks; e is taken either way. */
+static void record_internal(conv *c, cp_error *e) {
+    if (e->code == CP_OK) cp_fail(e, CP_INTERNAL, "internal error");
     cp_pool_lock();
     if (!c->internal) {
         c->internal = 1;
-        c->internal_err = *e;
-        if (c->internal_err.code == CP_OK) c->internal_err.code = CP_INTERNAL;
+        cp_error_move(&c->internal_err, e);
     }
     STORE_INT(&c->abort, 1);
     cp_pool_unlock();
+    cp_error_free(e);
 }
 
 static void record_oom(conv *c) {
-    cp_error e;
-    e.code = CP_OK;
-    e.msg[0] = 0;
+    cp_error e = CP_ERROR_INIT;
     CP_OOM(&e);
     record_internal(c, &e);
 }
@@ -1068,13 +865,22 @@ static int infer_chunk(conv *c, chunk *k, int worker, cp_error *err) {
 
 static void value_error(const conv *c, const chunk *k, size_t local, size_t out_col, const uint8_t *v, size_t n,
                         const char *why, const char *suffix, cp_error *err) {
-    char name[160], value[160], type[48];
+    char head[64], type[48];
     const char *nm = c->names[out_col];
-    cp_preview(name, sizeof name, (const uint8_t *)nm, strlen(nm));
-    cp_preview(value, sizeof value, v, n);
     cp_type_name(c->types[out_col], type, sizeof type);
-    cp_fail(err, CP_INVALID_INPUT, "CSV line %zu, column %s (%s): value %s %s%s", line_in(k, local), name, type, value,
-            why, suffix ? suffix : "");
+    cp_buf m = {0};
+    int len = snprintf(head, sizeof head, "CSV line %zu, column ", line_in(k, local));
+    cp_buf_put(&m, head, (size_t)len);
+    cp_debug_str(&m, (const uint8_t *)nm, strlen(nm));
+    cp_buf_put(&m, " (", 2);
+    cp_buf_put(&m, type, strlen(type));
+    cp_buf_put(&m, "): value ", 9);
+    cp_preview(&m, v, n);
+    cp_buf_byte(&m, ' ');
+    put_reason(&m, c->types[out_col], why, suffix);
+    if (m.failed) CP_OOM(err);
+    else cp_fail_text(err, CP_INVALID_INPUT, (const char *)m.data, m.len);
+    cp_buf_free(&m);
 }
 
 /* Parses chunk k into typed columns. With `observe` (a guessed schema), every value also goes to this worker's type
@@ -1228,9 +1034,7 @@ static void chunk_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
     conv *c = (conv *)ctx;
     chunk *k = (chunk *)(uintptr_t)arg;
     int built = 0, kind = k->kind;
-    cp_error e;
-    e.code = CP_OK;
-    e.msg[0] = 0;
+    cp_error e = CP_ERROR_INIT;
     if (!LOAD_INT(&c->abort) && LOAD_SIZE(&c->utf8_index) > k->index) {
         int rc = CP_OK, checked = 1;
         if (kind != TASK_BUILD) { /* a build after inference runs on chunks already checked */
@@ -1263,6 +1067,7 @@ static void chunk_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
             else if (rc == CP_INTERNAL) record_internal(c, &e);
         }
     }
+    cp_error_free(&e);
     /* Once done is published the chunk may be queued again (a rebuild), so nothing of it is touched afterwards: a
        segment whose build was dropped meanwhile is freed first. buried never goes back to 0, so this ends. */
     for (;;) {
@@ -1311,6 +1116,8 @@ static int join_column(conv *c, rgroup *g, size_t j, cp_column *dst) {
     dst->physical = first->physical;
     dst->flba_length = first->flba_length;
     dst->value_size = first->value_size;
+    dst->max_def = first->max_def;
+    dst->max_rep = first->max_rep;
     dst->def = (uint8_t *)cp_alloc_array(rows ? rows : 1, 1);
     dst->values = cp_alloc_array(count ? count : 1, dst->value_size);
     if (!dst->def || !dst->values) {
@@ -1382,11 +1189,10 @@ static void encode_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
     size_t j = g->next_column++;
     cp_pool_unlock();
     if (!LOAD_INT(&c->abort) && !LOAD_INT(&c->drop_build)) {
-        cp_error e;
-        e.code = CP_OK;
-        e.msg[0] = 0;
+        cp_error e = CP_ERROR_INIT;
         int rc = encode_column(c, g, j, worker, &e);
         if (rc != CP_OK && rc != CP_CANCELLED) record_internal(c, &e);
+        cp_error_free(&e);
     }
     cp_pool_lock();
     if (--g->encode_left == 0) g->done = 1;
@@ -1442,27 +1248,23 @@ static int write_magic(conv *c, cp_error *err) {
 
 /* The outcome once the tasks have settled: an internal failure, cancellation, invalid UTF-8, then data errors. */
 static int task_failure(conv *c, cp_error *err) {
+    int rc = CP_OK;
     cp_pool_lock();
-    int internal = c->internal;
-    cp_error ie = c->internal_err, ue = c->utf8_err, de = c->data_err;
+    if (c->internal) {
+        cp_error_copy(err, &c->internal_err);
+        rc = err->code != CP_OK ? err->code : CP_INTERNAL;
+    } else if (LOAD_INT(&c->abort)) {
+        rc = CP_CANCELLED;
+    } else if (LOAD_SIZE(&c->utf8_index) != SIZE_MAX) {
+        cp_error_copy(err, &c->utf8_err);
+        rc = CP_INVALID_INPUT;
+    } else if (LOAD_SIZE(&c->data_index) != SIZE_MAX) {
+        cp_error_copy(err, &c->data_err);
+        rc = CP_INVALID_INPUT;
+    }
     cp_pool_unlock();
-    if (internal) {
-        *err = ie;
-        return ie.code != CP_OK ? ie.code : CP_INTERNAL;
-    }
-    if (LOAD_INT(&c->abort)) {
-        cp_fail(err, CP_CANCELLED, "conversion cancelled");
-        return CP_CANCELLED;
-    }
-    if (LOAD_SIZE(&c->utf8_index) != SIZE_MAX) {
-        *err = ue;
-        return CP_INVALID_INPUT;
-    }
-    if (LOAD_SIZE(&c->data_index) != SIZE_MAX) {
-        *err = de;
-        return CP_INVALID_INPUT;
-    }
-    return CP_OK;
+    if (rc == CP_CANCELLED) cp_fail(err, CP_CANCELLED, "conversion cancelled");
+    return rc;
 }
 
 /* ---- row groups ---- */
@@ -1731,7 +1533,7 @@ static int drive(conv *c, int until, cp_error *err) {
             if (now == outstanding && now > 0) wait_some(c); /* no task finished since the checks above */
             cp_pool_unlock();
             if (now == 0 && outstanding == 0) { /* nothing running and nothing to do: never expected */
-                cp_error e;
+                cp_error e = CP_ERROR_INIT;
                 cp_fail(&e, CP_INTERNAL, "internal error: the conversion stalled");
                 record_internal(c, &e);
                 return task_failure(c, err);
@@ -1766,15 +1568,21 @@ static int setup_columns(conv *c, cp_error *err) {
                 }
             }
             if (found == SIZE_MAX) {
-                cp_buf list = {0};
+                static const char head[] = "the schema names column ", mid[] = " but the CSV header has: ";
+                cp_buf m = {0};
+                cp_buf_put(&m, head, sizeof head - 1);
+                cp_debug_str(&m, (const uint8_t *)s->name, strlen(s->name));
+                cp_buf_put(&m, mid, sizeof mid - 1);
                 for (size_t j = 0; j < c->width; j++) {
-                    if (j) cp_buf_put(&list, ", ", 2);
-                    json_string(&list, c->header[j]);
+                    if (j) cp_buf_put(&m, ", ", 2);
+                    cp_debug_str(&m, (const uint8_t *)c->header[j], strlen(c->header[j]));
                 }
-                cp_buf_byte(&list, 0);
-                cp_fail(err, CP_INVALID_INPUT, "the schema names column \"%s\" but the CSV header has: %s", s->name,
-                        list.failed ? "" : (const char *)list.data);
-                cp_buf_free(&list);
+                if (m.failed) {
+                    cp_buf_free(&m);
+                    goto oom;
+                }
+                cp_fail_text(err, CP_INVALID_INPUT, (const char *)m.data, m.len);
+                cp_buf_free(&m);
                 return CP_INVALID_INPUT;
             }
             c->types[k].kind = s->kind;
@@ -1924,11 +1732,16 @@ static int read_header(conv *c, cp_error *err) {
         c->header[k][vn] = 0;
         for (size_t j = 0; j < k; j++) {
             if (ascii_ieq(c->header[j], c->header[k])) {
-                char name[160];
-                cp_preview(name, sizeof name, v, vn);
-                cp_fail(err, CP_INVALID_INPUT, "CSV header repeats column %s (DuckDB column names are case-insensitive)",
-                        name);
-                status = CP_INVALID_INPUT;
+                static const char head[] = "CSV header repeats column ",
+                                  tail[] = " (DuckDB column names are case-insensitive)";
+                cp_buf m = {0};
+                cp_buf_put(&m, head, sizeof head - 1);
+                cp_debug_str(&m, v, vn);
+                cp_buf_put(&m, tail, sizeof tail - 1);
+                if (m.failed) CP_OOM(err);
+                else cp_fail_text(err, CP_INVALID_INPUT, (const char *)m.data, m.len);
+                status = m.failed ? CP_INTERNAL : CP_INVALID_INPUT;
+                cp_buf_free(&m);
                 break;
             }
         }
@@ -2102,7 +1915,7 @@ static void columns_json(const conv *c, cp_buf *b) {
         cp_type_name(c->types[k], type, sizeof type);
         if (k) cp_buf_byte(b, ',');
         cp_buf_put(b, "{\"name\":", 8);
-        json_string(b, c->names[k]);
+        cp_json_str(b, (const uint8_t *)c->names[k], strlen(c->names[k]));
         cp_buf_put(b, ",\"type\":\"", 9);
         cp_buf_put(b, type, strlen(type));
         cp_buf_put(b, "\"}", 2);
@@ -2209,16 +2022,36 @@ static int complete(conv *c, cp_error *err, cp_buf *summary) {
     return rc;
 }
 
-static int validate_options(const cp_options *o, cp_error *err) {
+/* Fails with the Rust engine's message for a schema column: head {name:?} tail. */
+static void fail_column(cp_error *err, const char *head, const char *name, const char *tail) {
+    cp_buf m = {0};
+    cp_buf_put(&m, head, strlen(head));
+    cp_debug_str(&m, (const uint8_t *)name, strlen(name));
+    cp_buf_put(&m, tail, strlen(tail));
+    if (m.failed) CP_OOM(err);
+    else cp_fail_text(err, CP_BAD_OPTIONS, (const char *)m.data, m.len);
+    cp_buf_free(&m);
+}
+
+int cp_validate_options(const cp_options *o, int json, cp_error *err) {
     if (o == NULL || o->struct_size < (int32_t)sizeof(cp_options)) {
         cp_fail(err, CP_BAD_OPTIONS, "missing or incompatible options");
+        return -1;
+    }
+    if (json && o->delimiter != 0) {
+        cp_fail(err, CP_BAD_OPTIONS, "a delimiter only applies to CSV");
+        return -1;
+    }
+    if (json && o->schema_mode != CP_SCHEMA_EXACT) {
+        cp_fail(err, CP_BAD_OPTIONS, "an expected schema only applies to CSV");
         return -1;
     }
     if (o->zstd_level < 1 || o->zstd_level > 22) {
         cp_fail(err, CP_BAD_OPTIONS, "ZSTD level must be between 1 and 22");
         return -1;
     }
-    if (o->delimiter <= 0 || o->delimiter > 127 || o->delimiter == '"' || o->delimiter == '\r' || o->delimiter == '\n') {
+    if (!json &&
+        (o->delimiter <= 0 || o->delimiter > 127 || o->delimiter == '"' || o->delimiter == '\r' || o->delimiter == '\n')) {
         cp_fail(err, CP_BAD_OPTIONS, "the delimiter must be one ASCII character other than a quote or line break");
         return -1;
     }
@@ -2234,7 +2067,7 @@ static int validate_options(const cp_options *o, cp_error *err) {
             return -1;
         }
         if (s->kind < CP_VARCHAR || s->kind > CP_TIME) {
-            cp_fail(err, CP_BAD_OPTIONS, "schema column \"%s\": unsupported type", s->name);
+            fail_column(err, "schema column ", s->name, ": unsupported type");
             return -1;
         }
         if (s->kind == CP_DECIMAL && (s->precision < 1 || s->precision > 38 || s->scale < 0 || s->scale > s->precision)) {
@@ -2243,8 +2076,7 @@ static int validate_options(const cp_options *o, cp_error *err) {
         }
         for (int32_t j = 0; j < k; j++) {
             if (ascii_ieq(o->schema[j].name, s->name)) {
-                cp_fail(err, CP_BAD_OPTIONS,
-                        "schema column \"%s\" is repeated (DuckDB column names are case-insensitive)", s->name);
+                fail_column(err, "schema column ", s->name, " is repeated (DuckDB column names are case-insensitive)");
                 return -1;
             }
         }
@@ -2254,7 +2086,7 @@ static int validate_options(const cp_options *o, cp_error *err) {
 
 static int open_session(const cp_options *o, uint64_t hint, conv **out, cp_error *err) {
     *out = NULL;
-    if (validate_options(o, err)) return CP_BAD_OPTIONS;
+    if (cp_validate_options(o, 0, err)) return CP_BAD_OPTIONS;
     conv *c = (conv *)calloc(1, sizeof(conv));
     if (!c) {
         CP_OOM(err);
@@ -2347,6 +2179,10 @@ static void free_session(conv *c) {
     free(c->encoders);
     for (size_t g = 0; g < c->nmeta; g++) free(c->meta_groups[g].columns);
     free(c->meta_groups);
+    cp_error_free(&c->utf8_err);
+    cp_error_free(&c->data_err);
+    cp_error_free(&c->internal_err);
+    cp_error_free(&c->failure);
     free(c);
 }
 
@@ -2389,18 +2225,19 @@ static int take_bytes(conv *c, cp_error *err) {
 static int fail_session(conv *c, int status, cp_error *err, char *message, size_t cap) {
     if (err->code == CP_OK) cp_fail(err, status, "conversion failed");
     c->status = status;
-    c->failure = *err;
+    cp_error_move(&c->failure, err);
     STORE_INT(&c->abort, 1);
-    set_message(message, cap, err->msg, strlen(err->msg));
+    const char *text = cp_error_text(&c->failure);
+    cp_set_message(message, cap, text, strlen(text));
     return status;
 }
 
 /* A call on a session that cannot take it: NULL, failed, or finished. */
 static int unusable(conv *c, char *message, size_t cap) {
     const char *text = c == NULL     ? "missing session"
-                       : c->status   ? c->failure.msg
+                       : c->status   ? cp_error_text(&c->failure)
                                      : "the session is finished";
-    set_message(message, cap, text, strlen(text));
+    cp_set_message(message, cap, text, strlen(text));
     return c == NULL ? CP_BAD_OPTIONS : c->status ? c->status : CP_BAD_OPTIONS;
 }
 
@@ -2410,39 +2247,35 @@ CP_EXPORT int32_t CP_CALL cp_configure(int32_t threads) { return cp_pool_configu
 
 CP_EXPORT int32_t CP_CALL cp_session_open(const cp_options *options, cp_session **session, char *message,
                                           size_t message_capacity) {
-    cp_error err;
-    err.code = CP_OK;
-    err.msg[0] = 0;
+    cp_error err = CP_ERROR_INIT;
     if (session == NULL) {
-        set_message(message, message_capacity, "missing session", 15);
+        cp_set_message(message, message_capacity, "missing session", 15);
         return CP_BAD_OPTIONS;
     }
     int rc = open_session(options, 0, session, &err);
-    if (rc != CP_OK) set_message(message, message_capacity, err.msg, strlen(err.msg));
-    else set_message(message, message_capacity, "", 0);
+    if (rc != CP_OK) cp_set_message(message, message_capacity, cp_error_text(&err), strlen(cp_error_text(&err)));
+    else cp_set_message(message, message_capacity, "", 0);
+    cp_error_free(&err);
     return rc;
 }
 
 CP_EXPORT int32_t CP_CALL cp_session_feed(cp_session *c, const uint8_t *data, uint64_t length, const cp_host *host,
                                           char *message, size_t message_capacity) {
     if (c == NULL || c->status != CP_OK || c->finished) return unusable(c, message, message_capacity);
-    cp_error err;
-    err.code = CP_OK;
-    err.msg[0] = 0;
+    cp_error err = CP_ERROR_INIT;
     int rc = take_input(c, data, length, host, &err);
     if (rc == CP_OK) rc = take_bytes(c, &err);
     if (rc == CP_OK && c->header_done) rc = drive(c, UNTIL_QUEUED, &err);
     if (rc != CP_OK) return fail_session(c, rc, &err, message, message_capacity);
-    set_message(message, message_capacity, "", 0);
+    cp_error_free(&err);
+    cp_set_message(message, message_capacity, "", 0);
     return CP_OK;
 }
 
 CP_EXPORT int32_t CP_CALL cp_session_finish(cp_session *c, const uint8_t *data, uint64_t length, const cp_host *host,
                                             char *message, size_t message_capacity) {
     if (c == NULL || c->status != CP_OK || c->finished) return unusable(c, message, message_capacity);
-    cp_error err;
-    err.code = CP_OK;
-    err.msg[0] = 0;
+    cp_error err = CP_ERROR_INIT;
     cp_buf summary = {0};
     c->final = 1;
     int rc = take_input(c, data, length, host, &err);
@@ -2454,14 +2287,15 @@ CP_EXPORT int32_t CP_CALL cp_session_finish(cp_session *c, const uint8_t *data, 
         return fail_session(c, rc, &err, message, message_capacity);
     }
     if (summary.len < message_capacity) {
-        set_message(message, message_capacity, (const char *)summary.data, summary.len);
+        cp_set_message(message, message_capacity, (const char *)summary.data, summary.len);
     } else { /* thousands of columns: leave "columns" out rather than truncate the JSON */
         char compact[96];
         int n = snprintf(compact, sizeof compact, "{\"rows\":%lld,\"rowGroups\":%zu}", (long long)c->total_rows,
                          c->nmeta);
-        set_message(message, message_capacity, compact, n > 0 ? (size_t)n : 0);
+        cp_set_message(message, message_capacity, compact, n > 0 ? (size_t)n : 0);
     }
     cp_buf_free(&summary);
+    cp_error_free(&err);
     return CP_OK;
 }
 
@@ -2471,13 +2305,12 @@ CP_EXPORT void CP_CALL cp_session_close(cp_session *c) {
 
 CP_EXPORT int32_t CP_CALL cp_convert_csv(const uint8_t *data, uint64_t length, const cp_options *options,
                                          const cp_host *host, char *message, size_t message_capacity) {
-    cp_error err;
-    err.code = CP_OK;
-    err.msg[0] = 0;
+    cp_error err = CP_ERROR_INIT;
     conv *c = NULL;
     int rc = open_session(options, length, &c, &err);
     if (rc != CP_OK) {
-        set_message(message, message_capacity, err.msg, strlen(err.msg));
+        cp_set_message(message, message_capacity, cp_error_text(&err), strlen(cp_error_text(&err)));
+        cp_error_free(&err);
         return rc;
     }
     rc = cp_session_finish(c, data, length, host, message, message_capacity);

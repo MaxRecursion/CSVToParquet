@@ -1,7 +1,8 @@
 /*
- * Parquet encoding: version 1 data pages (definition levels + PLAIN or RLE_DICTIONARY values), ZSTD-compressed,
- * one dictionary per column chunk for strings when it pays off, column-chunk statistics, and the Thrift footer.
- * Version 1 pages and these encodings are read by every Parquet reader, including all DuckDB and DuckDB-WASM builds.
+ * Parquet encoding: version 1 data pages (repetition and definition levels + PLAIN or RLE_DICTIONARY values),
+ * ZSTD-compressed, one dictionary per column chunk for strings when it pays off, column-chunk statistics, and the
+ * Thrift footer with a flat or nested (STRUCT and LIST) schema. Version 1 pages and these encodings are read by every
+ * Parquet reader, including all DuckDB and DuckDB-WASM builds.
  */
 #include <math.h>
 #include <stdio.h>
@@ -65,6 +66,7 @@ int cp_column_init(cp_column *c, cp_type t, size_t expected_rows) {
     c->type = t;
     c->physical = cp_physical_of(t, &c->flba_length);
     c->value_size = value_size_of(c->physical);
+    c->max_def = 1;
     size_t rows = expected_rows ? expected_rows : 1024;
     c->def = (uint8_t *)cp_grow_array(NULL, &c->def_cap, rows, 1);
     c->values = cp_grow_array(NULL, &c->cap, rows, c->value_size);
@@ -73,6 +75,7 @@ int cp_column_init(cp_column *c, cp_type t, size_t expected_rows) {
 
 void cp_column_free(cp_column *c) {
     free(c->def);
+    free(c->rep);
     free(c->values);
     memset(c, 0, sizeof *c);
 }
@@ -186,10 +189,10 @@ static void rle_encode_u32(cp_buf *out, const uint32_t *values, size_t n, int wi
     rle_flush_packed(&r);
 }
 
-static void rle_encode_levels(cp_buf *out, const uint8_t *levels, size_t n) {
+static void rle_encode_levels(cp_buf *out, const uint8_t *levels, size_t n, int width) {
     rle r;
     r.out = out;
-    r.width = 1;
+    r.width = width;
     r.npending = 0;
     r.run_count = 0;
     r.run_value = 0;
@@ -480,12 +483,42 @@ static void statistics(const cp_column *col, size_t first, size_t count, cp_chun
     }
 }
 
+/* Bits per level for levels up to `max`. */
+static int level_width(int max) {
+    int width = 0;
+    while ((1 << width) <= max) width++;
+    return width;
+}
+
+/* Appends one level block of a version 1 page: its byte length, then the RLE/bit-packed levels. */
+static void put_levels(cp_buf *body, const uint8_t *levels, size_t n, int max) {
+    size_t at = body->len;
+    cp_buf_u32le(body, 0); /* patched below */
+    rle_encode_levels(body, levels, n, level_width(max));
+    if (body->failed) return;
+    uint32_t length = (uint32_t)(body->len - at - 4);
+    body->data[at] = (uint8_t)length;
+    body->data[at + 1] = (uint8_t)(length >> 8);
+    body->data[at + 2] = (uint8_t)(length >> 16);
+    body->data[at + 3] = (uint8_t)(length >> 24);
+}
+
 int cp_encode_column(cp_encoder *enc, const cp_column *col, size_t row0, size_t rows, size_t value0, cp_buf *out,
                      cp_chunk_meta *meta, cp_error *err) {
     memset(meta, 0, sizeof *meta);
     meta->dictionary_offset = -1;
+    if (col->max_def < 1 || col->max_def > 255 || col->max_rep < 0 || col->max_rep > col->max_def) {
+        cp_fail(err, CP_INTERNAL, "internal error: a column has impossible levels");
+        return -1;
+    }
     size_t count = 0;
-    for (size_t r = 0; r < rows; r++) count += col->def[row0 + r];
+    const uint8_t *def = col->def + row0, *rep = col->max_rep ? col->rep + row0 : NULL;
+    const uint8_t present = (uint8_t)col->max_def;
+    if (present == 1) {
+        for (size_t r = 0; r < rows; r++) count += def[r];
+    } else {
+        for (size_t r = 0; r < rows; r++) count += def[r] == present;
+    }
     meta->values = (int64_t)rows;
     meta->nulls = (int64_t)(rows - count);
     statistics(col, value0, count, meta);
@@ -519,26 +552,19 @@ int cp_encode_column(cp_encoder *enc, const cp_column *col, size_t row0, size_t 
     size_t r = 0, v = 0;
     const cp_str *strs = col->physical == PQ_BYTE_ARRAY ? (const cp_str *)col->values + value0 : NULL;
     do {
-        /* one page: up to PAGE_MAX_ROWS rows and about PAGE_MAX_BYTES of values */
+        /* one page: up to PAGE_MAX_ROWS entries and about PAGE_MAX_BYTES of values, ending before a record starts */
         size_t page_rows = 0, page_values = 0, bytes = 0;
-        while (r + page_rows < rows && page_rows < PAGE_MAX_ROWS && bytes < PAGE_MAX_BYTES) {
-            if (col->def[row0 + r + page_rows]) {
+        while (r + page_rows < rows &&
+               ((page_rows < PAGE_MAX_ROWS && bytes < PAGE_MAX_BYTES) || (rep && rep[r + page_rows] != 0))) {
+            if (def[r + page_rows] == present) {
                 bytes += strs && !dict ? 4 + (size_t)strs[v + page_values].n : col->value_size;
                 page_values++;
             }
             page_rows++;
         }
         enc->body.len = 0;
-        cp_buf_u32le(&enc->body, 0); /* definition levels length, patched below */
-        size_t levels_start = enc->body.len;
-        rle_encode_levels(&enc->body, col->def + row0 + r, page_rows);
-        if (!enc->body.failed) {
-            uint32_t levels = (uint32_t)(enc->body.len - levels_start);
-            enc->body.data[0] = (uint8_t)levels;
-            enc->body.data[1] = (uint8_t)(levels >> 8);
-            enc->body.data[2] = (uint8_t)(levels >> 16);
-            enc->body.data[3] = (uint8_t)(levels >> 24);
-        }
+        if (rep) put_levels(&enc->body, rep + r, page_rows, col->max_rep);
+        put_levels(&enc->body, def + r, page_rows, col->max_def);
         if (dict) {
             cp_buf_byte(&enc->body, (uint8_t)width);
             rle_encode_u32(&enc->body, enc->indices + v, page_values, width);
@@ -558,12 +584,12 @@ int cp_encode_column(cp_encoder *enc, const cp_column *col, size_t row0, size_t 
 /* ---------------------------------------------------------------------------------------------------------------
  * Footer
  * ------------------------------------------------------------------------------------------------------------- */
-static void schema_element(cp_thrift *t, const char *name, const cp_column *col) {
+static void leaf_element(cp_thrift *t, const uint8_t *name, size_t name_len, const cp_column *col) {
     th_list_struct(t);
     th_field_i32(t, 1, col->physical);
     if (col->physical == PQ_FLBA) th_field_i32(t, 2, col->flba_length);
     th_field_i32(t, 3, 1); /* OPTIONAL */
-    th_field_binary(t, 4, name, strlen(name));
+    th_field_binary(t, 4, name, name_len);
     cp_type ty = col->type;
     int converted = -1;
     switch (ty.kind) {
@@ -631,31 +657,82 @@ static void schema_element(cp_thrift *t, const char *name, const cp_column *col)
     th_end(t);
 }
 
-int cp_write_footer(cp_buf *out, const char *const *names, const cp_column *columns, size_t ncols,
-                    const cp_rowgroup_meta *groups, size_t ngroups, int64_t rows) {
+
+static void group_element(cp_thrift *t, const cp_schema_elem *e) {
+    th_list_struct(t);
+    th_field_i32(t, 3, e->repetition);
+    th_field_binary(t, 4, e->name, e->name_len);
+    th_field_i32(t, 5, e->children);
+    if (e->list) {
+        th_field_i32(t, 6, 3); /* LIST */
+        th_field_struct(t, 10);
+        th_field_struct(t, 3); /* LIST */
+        th_end(t);
+        th_end(t);
+    }
+    th_end(t);
+}
+
+int cp_write_footer_tree(cp_buf *out, const cp_schema_elem *elems, size_t nelems, size_t top, const cp_column *leaves,
+                         size_t nleaves, const cp_rowgroup_meta *groups, size_t ngroups, int64_t rows) {
+    /* path_in_schema of every leaf: the names from its top-level column down to it, found with a stack of the groups
+       being walked and how many of their children are left */
+    size_t *path_len = (size_t *)cp_alloc_array(nleaves ? nleaves : 1, sizeof(size_t));
+    size_t *path_at = (size_t *)cp_alloc_array(nleaves ? nleaves : 1, sizeof(size_t));
+    size_t *stack = (size_t *)cp_alloc_array(nelems ? nelems : 1, sizeof(size_t));
+    size_t *left = (size_t *)cp_alloc_array(nelems ? nelems : 1, sizeof(size_t));
+    size_t *names = NULL, nnames = 0, names_cap = 0;
+    int rc = -1;
+    if (!path_len || !path_at || !stack || !left) goto done;
+    size_t depth = 0, leaf = 0;
+    for (size_t i = 0; i < nelems; i++) {
+        if (elems[i].children < 0) {
+            if (leaf == nleaves) goto done;
+            size_t need = nnames + depth + 1;
+            size_t *grown = (size_t *)cp_grow_array(names, &names_cap, need, sizeof(size_t));
+            if (!grown) goto done;
+            names = grown;
+            path_at[leaf] = nnames;
+            path_len[leaf] = depth + 1;
+            for (size_t d = 0; d < depth; d++) names[nnames++] = stack[d];
+            names[nnames++] = i;
+            leaf++;
+            while (depth > 0 && --left[depth - 1] == 0) depth--; /* groups whose last child this was */
+        } else {
+            if (elems[i].children == 0) goto done;
+            stack[depth] = i;
+            left[depth] = (size_t)elems[i].children;
+            depth++;
+        }
+    }
+    if (leaf != nleaves || depth != 0) goto done;
+
     size_t start = out->len;
     cp_thrift t;
     th_init(&t, out);
     th_field_i32(&t, 1, 1); /* version */
-    th_field_list(&t, 2, TH_STRUCT, ncols + 1);
+    th_field_list(&t, 2, TH_STRUCT, nelems + 1);
     th_list_struct(&t);
     th_field_binary(&t, 4, "schema", 6);
-    th_field_i32(&t, 5, (int32_t)ncols);
+    th_field_i32(&t, 5, (int32_t)top);
     th_end(&t);
-    for (size_t c = 0; c < ncols; c++) schema_element(&t, names[c], &columns[c]);
+    for (size_t i = 0, l = 0; i < nelems; i++) {
+        if (elems[i].children < 0) leaf_element(&t, elems[i].name, elems[i].name_len, &leaves[l++]);
+        else group_element(&t, &elems[i]);
+    }
     th_field_i64(&t, 3, rows);
     th_field_list(&t, 4, TH_STRUCT, ngroups);
     for (size_t g = 0; g < ngroups; g++) {
         const cp_rowgroup_meta *rg = &groups[g];
         th_list_struct(&t);
-        th_field_list(&t, 1, TH_STRUCT, ncols);
-        for (size_t c = 0; c < ncols; c++) {
+        th_field_list(&t, 1, TH_STRUCT, nleaves);
+        for (size_t c = 0; c < nleaves; c++) {
             const cp_chunk_meta *m = &rg->columns[c];
             int64_t chunk_start = m->dictionary_offset >= 0 ? m->dictionary_offset : m->data_offset;
             th_list_struct(&t);
             th_field_i64(&t, 2, chunk_start); /* file_offset */
             th_field_struct(&t, 3);           /* ColumnMetaData */
-            th_field_i32(&t, 1, columns[c].physical);
+            th_field_i32(&t, 1, leaves[c].physical);
             if (m->dictionary) {
                 th_field_list(&t, 2, TH_I32, 3);
                 th_list_i32(&t, ENC_RLE_DICTIONARY);
@@ -666,8 +743,11 @@ int cp_write_footer(cp_buf *out, const char *const *names, const cp_column *colu
                 th_list_i32(&t, ENC_PLAIN);
                 th_list_i32(&t, ENC_RLE);
             }
-            th_field_list(&t, 3, TH_BINARY, 1);
-            th_list_binary(&t, names[c], strlen(names[c]));
+            th_field_list(&t, 3, TH_BINARY, path_len[c]);
+            for (size_t k = 0; k < path_len[c]; k++) {
+                const cp_schema_elem *e = &elems[names[path_at[c] + k]];
+                th_list_binary(&t, e->name, e->name_len);
+            }
             th_field_i32(&t, 4, CODEC_ZSTD);
             th_field_i64(&t, 5, m->values);
             th_field_i64(&t, 6, m->uncompressed);
@@ -691,10 +771,10 @@ int cp_write_footer(cp_buf *out, const char *const *names, const cp_column *colu
         if (g < 32768) th_field_i16(&t, 7, (int16_t)g);
         th_end(&t);
     }
-    static const char created_by[] = "csvparquet 1.0.0 (C)";
+    static const char created_by[] = "csvparquet 1.1.0 (C)";
     th_field_binary(&t, 6, created_by, sizeof created_by - 1);
-    th_field_list(&t, 7, TH_STRUCT, ncols);
-    for (size_t c = 0; c < ncols; c++) {
+    th_field_list(&t, 7, TH_STRUCT, nleaves);
+    for (size_t c = 0; c < nleaves; c++) {
         th_list_struct(&t);
         th_field_struct(&t, 1); /* TYPE_ORDER */
         th_end(&t);
@@ -702,8 +782,31 @@ int cp_write_footer(cp_buf *out, const char *const *names, const cp_column *colu
     }
     cp_buf_byte(out, 0); /* end of FileMetaData */
     size_t length = out->len - start;
-    if (length > UINT32_MAX) return -1;
+    if (length > UINT32_MAX) goto done;
     cp_buf_u32le(out, (uint32_t)length);
     cp_buf_put(out, "PAR1", 4);
-    return out->failed ? -1 : 0;
+    rc = out->failed ? -1 : 0;
+done:
+    free(path_len);
+    free(path_at);
+    free(stack);
+    free(left);
+    free(names);
+    return rc;
+}
+
+int cp_write_footer(cp_buf *out, const char *const *names, const cp_column *columns, size_t ncols,
+                    const cp_rowgroup_meta *groups, size_t ngroups, int64_t rows) {
+    cp_schema_elem *elems = (cp_schema_elem *)cp_alloc_array(ncols ? ncols : 1, sizeof(cp_schema_elem));
+    if (!elems) return -1;
+    for (size_t c = 0; c < ncols; c++) {
+        elems[c].name = (const uint8_t *)names[c];
+        elems[c].name_len = strlen(names[c]);
+        elems[c].repetition = 1;
+        elems[c].children = -1;
+        elems[c].list = 0;
+    }
+    int rc = cp_write_footer_tree(out, elems, ncols, ncols, columns, ncols, groups, ngroups, rows);
+    free(elems);
+    return rc;
 }

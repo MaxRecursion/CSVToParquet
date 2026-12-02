@@ -2,7 +2,7 @@
 # Builds csvparquet. Usage: ./build.sh <target> [output]
 #   native     optimised shared library for this machine (gcc or clang; .dylib on macOS, untested)
 #   test       unit tests with AddressSanitizer and UndefinedBehaviorSanitizer, then runs them
-#   fuzz       libFuzzer harness with sanitizers (clang)
+#   fuzz       libFuzzer harnesses (CSV, JSON) with sanitizers (clang)
 #   win-x64    MinGW-w64 GCC cross build      (apt install mingw-w64)
 #   win-arm64  Zig cross build                (pip install ziglang)
 #   linux-x64  Zig cross build for glibc 2.28 (pip install ziglang)
@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-SOURCES="src/util.c src/scalar.c src/floatparse.c src/thrift.c src/parquet.c src/threads.c src/csv.c"
+SOURCES="src/util.c src/scalar.c src/floatparse.c src/thrift.c src/parquet.c src/threads.c src/csv.c src/json.c"
 ZSTD="third_party/zstd/lib/common/*.c third_party/zstd/lib/compress/*.c"
 INCLUDES="-Iinclude -Isrc -Ithird_party/zstd/lib -Ithird_party/zstd/lib/common"
 DEFINES="-DCSVPARQUET_BUILD -DZSTDLIB_VISIBLE= -DZSTDLIB_HIDDEN= -DZSTDERRORLIB_VISIBLE= -DZSTDERRORLIB_HIDDEN= -DXXH_NAMESPACE=CSVPARQUET_ZSTD_"
@@ -24,7 +24,7 @@ objects() { # dir compiler flags... -> compiles our sources (warnings are errors
   for f in $ZSTD; do $cc $OPT $INCLUDES $DEFINES -w "$@" -c "$f" -o "$dir/zstd_$(basename "$f").o"; done
 }
 
-EXPORTS="cp_abi_version cp_configure cp_convert_csv cp_session_close cp_session_feed cp_session_finish cp_session_open"
+EXPORTS="cp_abi_version cp_configure cp_convert_csv cp_convert_json cp_session_close cp_session_feed cp_session_finish cp_session_open"
 
 check_exports() { # library -> fails unless it exports exactly $EXPORTS
   local exports
@@ -73,9 +73,11 @@ case "${1:-native}" in
       clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all $INCLUDES $DEFINES -w \
         -c "$f" -o "build/fuzz-zstd/$(basename "$f").o"
     done
-    clang -std=c11 -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all $INCLUDES $DEFINES -DCP_TESTING \
-      $WARN -Werror tests/fuzz_csv.c $SOURCES build/fuzz-zstd/*.o -o build/fuzz_csv -lpthread -lm
-    echo build/fuzz_csv ;;
+    for target in fuzz_csv fuzz_json; do
+      clang -std=c11 -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all $INCLUDES $DEFINES -DCP_TESTING \
+        $WARN -Werror tests/$target.c $SOURCES build/fuzz-zstd/*.o -o build/$target -lpthread -lm
+      echo build/$target
+    done ;;
   win-x64)
     # MinGW's own C99 printf: the system msvcrt.dll does not understand %zu.
     COMPILE_FLAGS=(-D__USE_MINGW_ANSI_STDIO=1)

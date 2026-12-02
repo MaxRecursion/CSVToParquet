@@ -6,26 +6,28 @@ using Microsoft.Extensions.Options;
 namespace CsvToParquet.Api;
 
 /// <summary>
-/// Calls the bundled C library (<c>native/csv-parquet-c</c>, <c>csvparquet.dll</c>) that converts CSV to ZSTD Parquet with
-/// the same lossless whole-file type inference, error messages and schema rules as the Rust library.
+/// Calls the bundled C library (<c>native/csv-parquet-c</c>, <c>csvparquet.dll</c>) that converts CSV and JSON to ZSTD
+/// Parquet with the same lossless whole-file type inference, nested types, error messages and schema rules as the Rust
+/// library.
 /// </summary>
 /// <remarks>
-/// <para>Conversions are sessions fed while the upload arrives: the library chunks, validates and type-checks what has
-/// arrived (and with a known schema builds row groups) on its pool, and finishes once the last byte is in. It does no
-/// file I/O: the spooled upload is memory-mapped, and the Parquet bytes come back through callbacks. It never
-/// terminates the process: every failure, out-of-memory included, comes back as a status code and a message.</para>
+/// <para>CSV conversions are sessions fed while the upload arrives: the library chunks, validates and type-checks what
+/// has arrived (and with a known schema builds row groups) on its pool, and finishes once the last byte is in. JSON is
+/// converted once the upload is complete. The library does no file I/O: the spooled upload is memory-mapped, and the
+/// Parquet bytes come back through callbacks. It never terminates the process: every failure, out-of-memory included,
+/// comes back as a status code and a message.</para>
 /// <para>Every conversion runs on the library's one process-wide worker pool, started here at start-up with
 /// <c>Conversion:NativeThreads</c> workers (0 = one per logical processor, in every processor group on Windows).</para>
 /// <para>The library is loaded once at start-up, and a missing library or one built for another ABI version fails the
 /// start-up. It is never unloaded, so a conversion that outlives the host's shutdown timeout never calls freed code.</para>
 /// </remarks>
-internal sealed unsafe class CParquetConverter : ICsvEngine
+internal sealed unsafe class CParquetConverter : INativeEngine
 {
-    public const int ExpectedAbiVersion = 3;
+    public const int ExpectedAbiVersion = 4;
 
     /// <summary><c>cp_column_spec</c></summary>
     [StructLayout(LayoutKind.Sequential)]
-    private struct ColumnSpec
+    internal struct ColumnSpec
     {
         public byte* Name;
         public int Kind;
@@ -36,7 +38,7 @@ internal sealed unsafe class CParquetConverter : ICsvEngine
 
     /// <summary><c>cp_options</c></summary>
     [StructLayout(LayoutKind.Sequential)]
-    private struct Options
+    internal struct Options
     {
         public int StructSize;
         public int ZstdLevel;
@@ -73,6 +75,7 @@ internal sealed unsafe class CParquetConverter : ICsvEngine
     private readonly delegate* unmanaged[Cdecl]<nint, byte*, ulong, NativeHost*, byte*, nuint, int> _feed;
     private readonly delegate* unmanaged[Cdecl]<nint, byte*, ulong, NativeHost*, byte*, nuint, int> _finish;
     private readonly delegate* unmanaged[Cdecl]<nint, void> _close;
+    private readonly delegate* unmanaged[Cdecl]<byte*, ulong, Options*, NativeHost*, byte*, nuint, int> _convertJson;
 
     public string Name => "c";
 
@@ -105,6 +108,8 @@ internal sealed unsafe class CParquetConverter : ICsvEngine
         _feed = (delegate* unmanaged[Cdecl]<nint, byte*, ulong, NativeHost*, byte*, nuint, int>)NativeLibrary.GetExport(library, "cp_session_feed");
         _finish = (delegate* unmanaged[Cdecl]<nint, byte*, ulong, NativeHost*, byte*, nuint, int>)NativeLibrary.GetExport(library, "cp_session_finish");
         _close = (delegate* unmanaged[Cdecl]<nint, void>)NativeLibrary.GetExport(library, "cp_session_close");
+        _convertJson = (delegate* unmanaged[Cdecl]<byte*, ulong, Options*, NativeHost*, byte*, nuint, int>)
+            NativeLibrary.GetExport(library, "cp_convert_json");
         var configure = (delegate* unmanaged[Cdecl]<int, int>)NativeLibrary.GetExport(library, "cp_configure");
         Threads = configure(settings.NativeThreads);
         logger.LogInformation("C Parquet converter ready: {Path}, {Threads} worker threads", LibraryPath, Threads);
@@ -114,48 +119,88 @@ internal sealed unsafe class CParquetConverter : ICsvEngine
     /// <exception cref="NativeConversionException">400 for an unsupported type or an impossible DECIMAL.</exception>
     public ICsvSession Open(CsvSessionOptions settings)
     {
-        var specs = settings.Schema is null ? null : ParseSchema(settings.Schema);
-        var columns = specs?.Length ?? 0;
-        var names = new GCHandle[columns];
-        var schema = stackalloc ColumnSpec[Math.Max(columns, 1)];
+        using var schema = new PinnedSchema(settings.Schema);
+        var options = schema.Options(settings.Level, settings.Delimiter, settings.Mode, settings.ExpectedLength);
         var message = new byte[NativeStatus.MessageCapacity];
-        try
+        nint session;
+        int status;
+        fixed (byte* text = message)
+            status = _open(&options, &session, text, (nuint)message.Length);
+        NativeStatus.ThrowIfFailed(status, NativeStatus.Text(message), null, "C Parquet");
+        return new Session(this, session, message);
+    }
+
+    public NativeConversionResult ConvertJson(byte* data, ulong length, int level,
+        IReadOnlyCollection<KeyValuePair<string, string>>? schema, HostBinding host)
+    {
+        using var pinned = new PinnedSchema(schema);
+        var options = pinned.Options(level, '\0', SchemaMode.Exact, 0); // JSON takes no delimiter and only an exact schema
+        var message = new byte[NativeStatus.MessageCapacity];
+        var native = host.Host;
+        int status;
+        fixed (byte* text = message)
+            status = _convertJson(data, length, &options, &native, text, (nuint)message.Length);
+        var detail = NativeStatus.Text(message);
+        NativeStatus.ThrowIfFailed(status, detail, host, "C Parquet");
+        return NativeConversionResult.Parse(detail);
+    }
+
+    /// <summary>A schema as <c>cp_column_spec</c> entries, pinned (names included) until disposed.</summary>
+    private sealed class PinnedSchema : IDisposable
+    {
+        private readonly GCHandle[] _names;
+        private GCHandle _specs;
+
+        /// <exception cref="NativeConversionException">400 for an unsupported type or an impossible DECIMAL.</exception>
+        public PinnedSchema(IReadOnlyCollection<KeyValuePair<string, string>>? schema)
         {
-            for (var i = 0; i < columns; i++)
+            var specs = schema is null ? [] : ParseSchema(schema);
+            _names = new GCHandle[specs.Length];
+            var native = new ColumnSpec[specs.Length];
+            try
             {
-                names[i] = GCHandle.Alloc(specs![i].Name, GCHandleType.Pinned);
-                schema[i] = new ColumnSpec
+                for (var i = 0; i < specs.Length; i++)
                 {
-                    Name = (byte*)names[i].AddrOfPinnedObject(),
-                    Kind = specs[i].Kind,
-                    Precision = specs[i].Precision,
-                    Scale = specs[i].Scale
-                };
+                    _names[i] = GCHandle.Alloc(specs[i].Name, GCHandleType.Pinned);
+                    native[i] = new ColumnSpec
+                    {
+                        Name = (byte*)_names[i].AddrOfPinnedObject(),
+                        Kind = specs[i].Kind,
+                        Precision = specs[i].Precision,
+                        Scale = specs[i].Scale
+                    };
+                }
+
+                _specs = GCHandle.Alloc(native, GCHandleType.Pinned);
+            }
+            catch
+            {
+                Dispose();
+                throw;
             }
 
-            var options = new Options
-            {
-                StructSize = sizeof(Options),
-                ZstdLevel = settings.Level,
-                Delimiter = settings.Delimiter,
-                Threads = 0, // the whole shared pool
-                SchemaCount = columns,
-                SchemaMode = (int)settings.Mode,
-                Schema = columns > 0 ? schema : null,
-                ExpectedLength = Math.Max(settings.ExpectedLength, 0)
-            };
-
-            nint session;
-            int status;
-            fixed (byte* text = message)
-                status = _open(&options, &session, text, (nuint)message.Length);
-            NativeStatus.ThrowIfFailed(status, NativeStatus.Text(message), null, "C Parquet");
-            return new Session(this, session, message);
+            Count = specs.Length;
         }
-        finally
+
+        public int Count { get; }
+
+        public Options Options(int level, char delimiter, SchemaMode mode, long expectedLength) => new()
         {
-            foreach (var name in names)
+            StructSize = sizeof(Options),
+            ZstdLevel = level,
+            Delimiter = delimiter,
+            Threads = 0, // the whole shared pool
+            SchemaCount = Count,
+            SchemaMode = (int)mode,
+            Schema = Count > 0 ? (ColumnSpec*)_specs.AddrOfPinnedObject() : null,
+            ExpectedLength = Math.Max(expectedLength, 0)
+        };
+
+        public void Dispose()
+        {
+            foreach (var name in _names)
                 if (name.IsAllocated) name.Free();
+            if (_specs.IsAllocated) _specs.Free();
         }
     }
 

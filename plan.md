@@ -193,6 +193,28 @@ See [native/csv-parquet-c/README.md](native/csv-parquet-c/README.md) and the fol
 - [x] 14.6 Both engines: SIMD structural index for record parsing (AVX2 or SSE2, scalar fallback for irregular records), checked against the scalar parser on 60,000 random inputs each and by the fuzzer.
 - [x] 14.7 Verified: 223,035 C checks under ASan/UBSan and TSan, 1.2 million fuzzed inputs on the session code (which found and fixed one race), 28 Rust tests, 195 .NET tests including `StreamingTests` on both engines; measured end to end on loopback and on throttled links.
 
+### Phase 15: JSON in the C engine
+- [x] 15.1 C, ABI 4: `cp_convert_json`, a step-for-step port of `json.rs`:
+  - a strict reader with Rust's errors and offsets;
+  - shape inference merged in record order;
+  - Rust's chunk boundaries, found by a parallel structural scan;
+  - Dremel shredding of STRUCT and LIST values into leaf columns;
+  - declared flat schemas;
+  - row groups per chunk, split by `maxRowGroupRows`.
+- [x] 15.2 C writer: repetition and definition levels of any width, pages cut at record boundaries, and a schema-tree footer (optional groups, 3-level LISTs, `path_in_schema`). CSV output unchanged apart from the version string.
+- [x] 15.3 C messages: Rust's `{:?}` string formatting (Unicode 17 tables from Rust 1.97), no length limit, serde_json's escapes in summaries. This also fixed CSV message differences: control and non-printable characters, long names, the decimal suffix.
+- [x] 15.4 Rust 0.3.1:
+  - the chunk scan never reports errors, so the first error is reported whatever the input size;
+  - schemas deeper than 255 definition levels are a 422 (DuckDB cannot read them, and they crashed the process);
+  - 8 MiB worker stacks.
+- [x] 15.5 API: `INativeEngine` (CSV sessions and whole JSON), `POST /api/convert/c/json-to-zstd-parquet` and the `/api/convert/c/json-to-parquet` comparison route.
+- [x] 15.6 Verified:
+  - 236,000+ C checks under ASan/UBSan and TSan, and 5.1 million fuzzed JSON inputs;
+  - 4,500 random documents against Rust (1,500 of them in tiny chunks) on status, message, types and every value;
+  - multi-megabyte broken inputs, and the 210 MB financial JSON value for value;
+  - 30 Rust tests and 203 .NET tests;
+  - 210 MB JSON over HTTP in 0.52 s (C) against 0.84 s (Rust).
+
 ## 6. Large-file safeguards
 
 - [x] S1: Body size limit lifted per request via `IHttpMaxRequestBodySizeFeature`, before the body is read (Phase 4). Implemented by task 4.2.

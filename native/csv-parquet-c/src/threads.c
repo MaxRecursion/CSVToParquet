@@ -71,6 +71,8 @@ static uint64_t now_ms(void) {
 #endif
 
 #define CP_MAX_POOL 1024
+/* Each worker's stack: nested JSON recurses once per level (at most 512). */
+#define WORKER_STACK ((size_t)8 << 20)
 
 int cp_cpu_count(void) {
     long n;
@@ -217,7 +219,9 @@ static void pool_start_locked(void) {
     if (wanted > CP_MAX_POOL) wanted = CP_MAX_POOL;
     for (int k = 0; k < wanted; k++) {
 #if defined(_WIN32)
-        HANDLE h = CreateThread(NULL, 0, worker_main, (LPVOID)(intptr_t)k, CREATE_SUSPENDED, NULL);
+        /* the stack is reserved, not committed: a host process's default can be small (IIS: 256 KiB) */
+        HANDLE h = CreateThread(NULL, WORKER_STACK, worker_main, (LPVOID)(intptr_t)k,
+                                CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         if (h == NULL) break;
         spread_over_groups(h, k);
         ResumeThread(h);
@@ -227,6 +231,9 @@ static void pool_start_locked(void) {
         pthread_attr_t attr;
         if (pthread_attr_init(&attr) != 0) break;
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        size_t stack = 0;
+        if (pthread_attr_getstacksize(&attr, &stack) == 0 && stack < WORKER_STACK)
+            pthread_attr_setstacksize(&attr, WORKER_STACK);
         int rc = pthread_create(&t, &attr, worker_main, (void *)(intptr_t)k);
         pthread_attr_destroy(&attr);
         if (rc != 0) break;

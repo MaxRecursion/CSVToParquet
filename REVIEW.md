@@ -162,6 +162,58 @@ Ideas 1 and 3-7 from the list of further improvements: compressed uploads, remem
 - Rust: 28 tests, including the same feeding, guessing and parsing comparisons.
 - .NET: 195 tests; `StreamingTests` covers compressed uploads (including a spool that grows), corrupt and oversized compressed bodies, kept results with range requests, remembered schemas (hit, stale and identical output) and early failures on both engines.
 
+## Follow-up: JSON in the C engine
+
+The C library (`csvparquet`, ABI 4) now converts JSON as well, behind `POST /api/convert/c/json-to-zstd-parquet` and the opt-in comparison route `/api/convert/c/json-to-parquet`, with the same requests, options and headers as the Rust JSON route.
+
+**Changes**
+
+- **`cp_convert_json`** (`src/json.c`) ports the Rust engine's `json.rs` step for step. It uses the same strict parser (with Rust's errors at Rust's byte offsets), the same shape inference merged in record order, the same type rules and the same chunk boundaries, so row groups match too.
+- **Parallel structural scan.** One task per MiB checks UTF-8 and summarises each 64 KiB block: quote parity, and the change in bracket depth whether the block starts inside or outside a string. Escapes follow backslash runs, as in simdjson. A serial pass over the summaries places chunk boundaries with the Rust rule, so no serial pass over the input remains.
+- **Nested Parquet.** Records are shredded into leaf columns with Dremel repetition and definition levels. The writer now encodes levels of any width, ends pages only at record boundaries, and writes a schema tree: optional groups for `STRUCT`, 3-level `LIST` groups, and a `path_in_schema` for each leaf. CSV output is unchanged apart from the version string.
+- **Rust-compatible messages.** A formatter reproduces Rust's `{:?}` for strings, from Rust 1.97's Unicode 17 tables, so names and values in messages are escaped identically. Error messages no longer have a length limit, as in Rust.
+- **.NET.** `INativeEngine` covers both CSV sessions and whole-JSON conversion, so the JSON route runs on either library.
+
+**Defects found and fixed while porting**
+
+- **Rust: the error depended on the input size.** For inputs larger than one chunk (over 1 MiB), Rust's chunk scan raised `unbalanced brackets`, or an unclosed string, at a later position than the parser's first error. The scan now only looks for record ends and stops splitting at an anomaly, so the reported error is the first one, as for small inputs. A regression test covers it.
+- **Rust: deep nesting crashed the process.** JSON nested about 250 levels deep overflowed a worker's 2 MiB stack in parquet-rs's column-writer setup, killing the host, and so the IIS worker, on a 1 KB request.
+  - DuckDB 1.4 cannot read such files anyway: definition levels above 255 raise an internal error that invalidates the database.
+  - Both engines now reject schemas with more than 255 definition levels (127 nested lists, or 255 nested objects) with a 422.
+  - Rust workers get 8 MiB stacks, and so do the C library's.
+- **C: CSV messages differed from Rust's.** Previews showed control and non-printable characters differently (`\x01` and a raw U+00A0, where Rust writes `\u{1}` and `\u{a0}`). Column names were cut at 60 characters where Rust quotes them whole. Decimal errors lacked the ` (DECIMAL(p,s))` suffix. Summaries escaped control characters as `\u000a`, where serde_json writes `\n`.
+
+**Results (4 cores, loopback, end to end over HTTP, best of three)**
+
+| | Rust route | C route |
+|---|---:|---:|
+| 210 MB JSON array (785k records) | 0.84 s | **0.52 s** |
+| 208 MB NDJSON (the same records) | 0.80 s | **0.56 s** |
+| 500 MB CSV (no change expected) | 1.27 s | 1.28 s |
+
+- **Library alone:** a 196 MB NDJSON file of 1 million records converts in 0.27 s in C and 0.58 s in Rust; C takes 0.83 s on one worker.
+- **Memory:** C needs 63 MB beyond the input for that file, Rust 90 MB.
+- **Output:** both engines write the same values and types in the same row groups, and C's file is about 12% smaller.
+
+**Verification**
+
+- **C unit tests:** 236,000+ checks under ASan and UBSan, also clean under TSan. They cover:
+  - every JSON error message as Rust writes it, and Rust's string formatting;
+  - the block scan against a byte-at-a-time scan on 3,000 random inputs;
+  - 1,500 random documents converted whole and in chunks of 1-64 bytes;
+  - the nesting limits, a failing writer, cancellation, and five conversions at once.
+- **JSON fuzzer** (`tests/fuzz_json.c`): each input converted whole and in tiny chunks and scan blocks, plus the scan against the reference, a declared schema, failing writes and cancellation. 5.1 million inputs in 14 minutes on three workers, without a failure.
+- **Against Rust**, comparing status, message, types and every value read back by DuckDB and PyArrow:
+  - 3,000 random documents, valid and broken, with nested objects and lists, mixed kinds, escapes, non-ASCII keys, declared schemas and row groups of 1-4 rows;
+  - 1,500 more with the C engine forced into chunks of 1-333 bytes and blocks of 64 bytes;
+  - multi-megabyte inputs with a defect at 120 random places;
+  - every nesting depth around the limits;
+  - the 210 MB financial JSON and a 196 MB NDJSON file, value for value.
+- **DuckDB-WASM 1.4.3** in headless Chromium reads the C files exactly as it reads the Rust ones: nested lists and structs, and the 210 MB financial file, checksummed over every field. It slows down steeply with list depth for either engine's files (16 nested lists: 44 ms; 24: 8.5 s), so the README advises shallow lists for the browser.
+- **The writer change, on CSV:** the .NET tests caught a regression before release: CSV row groups joined from several chunks lost their level width. Fixed; the encoder now refuses impossible levels instead of writing them. A 17 MB CSV with several chunks per row group now matches the Rust output value for value, and smaller files match the previous C library byte for byte apart from the version string.
+- **Rust:** 30 tests.
+- **.NET:** 203 tests. `CEngineTests` now converts mixed and nested JSON through both routes, compares every row with DuckDB, and checks a declared schema and six error messages against the Rust route.
+
 ## Not verified here, and follow-ups
 
 - The Windows DLLs, Rust and C, were cross-compiled and inspected but not executed (Wine does not run in the build container), so the C library's Win32 threading code and both libraries' processor-group placement have only been compiled. Run `dotnet test -c Release` on the Windows/IIS host once.

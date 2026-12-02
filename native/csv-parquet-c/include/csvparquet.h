@@ -1,5 +1,5 @@
 /*
- * csvparquet: converts UTF-8 CSV to ZSTD-compressed Parquet with lossless whole-file type inference.
+ * csvparquet: converts UTF-8 CSV and JSON records to ZSTD-compressed Parquet with lossless whole-file type inference.
  *
  * The host (the ASP.NET Core service) hands the upload over as memory it keeps readable, either whole or piece by piece
  * while it is still arriving, and receives the Parquet file through a write callback, so this library does no file
@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever an exported signature, a struct layout or a code below changes. */
-#define CP_ABI_VERSION 3
+#define CP_ABI_VERSION 4
 
 /* Status codes. */
 #define CP_OK 0
@@ -66,7 +66,7 @@ enum cp_kind {
                                 is always what inference alone would give. */
 
 typedef struct cp_column_spec {
-    const char *name; /* NUL-terminated UTF-8; must match a CSV header name exactly */
+    const char *name; /* NUL-terminated UTF-8; must match a CSV header name, or a JSON key, exactly */
     int32_t kind;
     int32_t precision;
     int32_t scale;
@@ -76,11 +76,11 @@ typedef struct cp_column_spec {
 typedef struct cp_options {
     int32_t struct_size;        /* sizeof(cp_options) */
     int32_t zstd_level;         /* 1-22 */
-    int32_t delimiter;          /* one ASCII byte other than '"', '\r' or '\n' */
+    int32_t delimiter;          /* CSV: one ASCII byte other than '"', '\r' or '\n'; JSON: 0 */
     int32_t threads;            /* most of this conversion's tasks running at once; 0 = the whole shared pool */
     int64_t max_row_group_rows; /* 0 = 122880 */
     int32_t schema_count;       /* 0 = infer every column from the data */
-    int32_t schema_mode;        /* CP_SCHEMA_EXACT or CP_SCHEMA_EXPECTED */
+    int32_t schema_mode;        /* CP_SCHEMA_EXACT or (CSV only) CP_SCHEMA_EXPECTED */
     const cp_column_spec *schema;
     int64_t expected_length;    /* bytes the input will have, if known (0 = unknown); only sizes the work units */
 } cp_options;
@@ -128,7 +128,18 @@ CP_EXPORT int32_t CP_CALL cp_convert_csv(const uint8_t *data, uint64_t length, c
                                          const cp_host *host, char *message, size_t message_capacity);
 
 /*
- * The same conversion, fed while the input arrives. Each call passes the input received so far: `data` points at its
+ * Converts `length` bytes of UTF-8 JSON records to ZSTD Parquet, written through `host->write`, and returns like
+ * cp_convert_csv. The input is a JSON array of objects, or objects separated by whitespace (such as newline-delimited
+ * JSON). Nested objects become STRUCT and arrays LIST columns; a key whose values have different kinds becomes VARCHAR
+ * holding each value's JSON text; JSON strings only ever become dates and timestamps. With a schema (CP_SCHEMA_EXACT,
+ * scalar types only) the output holds exactly those keys, matched exactly; other keys are checked but skipped.
+ * Types, values and messages are the Rust engine's (native/finance-parquet).
+ */
+CP_EXPORT int32_t CP_CALL cp_convert_json(const uint8_t *data, uint64_t length, const cp_options *options,
+                                          const cp_host *host, char *message, size_t message_capacity);
+
+/*
+ * The CSV conversion, fed while the input arrives. Each call passes the input received so far: `data` points at its
  * first byte and `length` bytes are readable. The address may change between calls (a host that grows a mapping), but
  * every byte passed must stay readable at every address it was passed at, and unchanged, until cp_session_close.
  *

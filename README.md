@@ -10,7 +10,7 @@ An internal ASP.NET Core 10 minimal API that converts CSV, Base64 CSV and JSON u
 - **accepts compressed uploads** (`Content-Encoding: gzip`, `deflate` or `br`, as a browser's `CompressionStream` produces), **streams the Parquet back while it is written**, and with `keep=true` **keeps the result for HTTP range requests**, so DuckDB-WASM can query it without downloading it whole ([details](#zstd-routes-native-converters));
 - keeps memory flat as payloads grow (the upload is memory-mapped as it is spooled and processed in row-group-sized chunks) and reports bad input as a 422 naming the line, column and value.
 
-The same CSV routes also run on a **C engine**: `/api/convert/c/csv-to-zstd-parquet` and `/api/convert/c/base64-csv-to-zstd-parquet`. They are served by `csvparquet.dll`, a dependency-free C11 port of the Rust library's CSV path, and produce the same types, values and error messages ([details](#c-engine)).
+The same routes also run on a **C engine**: `/api/convert/c/csv-to-zstd-parquet`, `/api/convert/c/base64-csv-to-zstd-parquet` and `/api/convert/c/json-to-zstd-parquet`. They are served by `csvparquet.dll`, a dependency-free C11 port of the Rust library, and produce the same types, values and error messages ([details](#c-engine)).
 
 The original routes `POST /api/convert` (CSV) and `POST /api/convert/json-to-parquet` remain and use [DuckDB](https://duckdb.org): one `COPY` per request on a shared warm DuckDB instance, with a configurable codec. DuckDB types decimals and integers beyond 64 bits as `DOUBLE`, so prefer the ZSTD routes when exact numbers matter.
 
@@ -276,6 +276,7 @@ The Playwright runner supports fresh browser contexts and CDP network throttling
 | `/api/convert/json-to-zstd-parquet` | UTF-8 JSON array of objects, or objects separated by whitespace (NDJSON) | `application/json`, `application/x-ndjson` or `application/ndjson` |
 | `/api/convert/c/csv-to-zstd-parquet` | As `csv-to-zstd-parquet`, converted by the C engine | As `csv-to-zstd-parquet` |
 | `/api/convert/c/base64-csv-to-zstd-parquet` | As `base64-csv-to-zstd-parquet`, converted by the C engine | As `base64-csv-to-zstd-parquet` |
+| `/api/convert/c/json-to-zstd-parquet` | As `json-to-zstd-parquet`, converted by the C engine | As `json-to-zstd-parquet` |
 
 Query options: `level` (ZSTD 1-22, default 3); for CSV, `delimiter` (one character such as `;` or `|`, or `tab`; default `,`); and `keep=true` to keep the file under `/api/results/` instead of sending it (below).
 
@@ -350,6 +351,7 @@ Every column's type is decided from **every value in the file**, not a sample, a
 - **JSON**: numbers follow the same rules (their original text is kept, so `123456789123456789.123456` is exact); JSON strings are never turned into numbers or booleans, only into dates and timestamps; objects become `STRUCT` and arrays `LIST` columns; a field that mixes kinds (a number here, a string or object there) becomes `VARCHAR` holding each value's exact JSON text. CSV, JSON and NDJSON carrying the same data produce identical Parquet types and values.
 - **NULLs**: an unquoted empty CSV field is NULL; a quoted empty field (`""`) is an empty string in a VARCHAR column. JSON `null` and missing keys are NULL.
 - **Rejected rather than guessed** (422 with line, column and value): malformed quoting, a row with the wrong number of fields, invalid UTF-8, duplicate keys in one JSON object, and column names that differ only in case (DuckDB treats column names case-insensitively).
+- **JSON nesting** is limited to what DuckDB reads: a schema more than 255 Parquet definition levels deep (127 nested lists, or 255 nested objects) is a 422. DuckDB cannot read deeper files and invalidates the whole database when it tries, and the Rust engine used to crash the process on them. The parser itself stops at 512 levels.
 - **Row order** is preserved. Row groups hold at most 122,880 rows, like DuckDB's.
 
 Send `X-Parquet-Schema` to choose the columns, their order and their types instead, using DuckDB names (`VARCHAR`, `BOOLEAN`, `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p,s)`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMP_NS`, `TIMESTAMPTZ`). The output then holds exactly those columns, which must exist in the CSV header or JSON objects. **Values are never rounded or truncated**: `1.235` for `DECIMAL(10,2)`, or nanoseconds for `TIMESTAMP`, is a 422 naming the value; widen the type instead. An empty JSON array needs a schema.
@@ -362,6 +364,7 @@ Register the downloaded bytes with DuckDB-WASM (`db.registerFileBuffer('data.par
 - `TIMESTAMPTZ` values are UTC instants. DuckDB-WASM without the ICU extension renders them in UTC (`2025-01-31 04:30:00+00`); with ICU loaded it uses the session `TimeZone`.
 - `X-Parquet-Schema` tells the client the column types before it opens the file. Calling the service from the browser on another origin needs `Cors:AllowedOrigins`.
 - Nanosecond `TIMESTAMPTZ` and `TIME` values are kept as text, because older DuckDB builds read those Parquet types with only microsecond precision.
+- Keep JSON lists shallow for the browser. DuckDB-WASM 1.4.3 reads 16 nested lists in 44 ms but 24 in 8.5 s, and the time keeps doubling with each level; native DuckDB reads 127 at once. Structs and the usual one or two levels of lists cost nothing extra.
 
 ### Performance
 
@@ -377,6 +380,8 @@ Measured on the 4-core, 16 GB Linux container used for this work, with synthetic
 | 500 MB CSV, header seen before | **1.24 s** | 1.41 s | — |
 | 500 MB CSV as Base64 (675 MB, 76-character lines) | **1.51 s** (was 1.64) | 1.71 s (was 1.70) | — |
 | Four 100 MB uploads at once | **0.91 s** (was 1.08) | 0.99 s (was 1.09) | — |
+| 210 MB JSON array (785k records, the 100 MB CSV's data) | 0.84 s | **0.52 s** | — |
+| 208 MB NDJSON (the same records) | 0.80 s | **0.56 s** | — |
 
 **On a 1 Gbit/s link** (curl limited to 125 MB/s, so the upload alone takes 4.0 s for 500 MB, or 1.6 s gzipped):
 
@@ -393,23 +398,32 @@ Measured on the 4-core, 16 GB Linux container used for this work, with synthetic
 - **Output and accuracy.** The data written is the same as before this change: 124.7 MB from C, byte for byte, and 125.9 MB from Rust, whose footer only names the new library version. Its values are the same however the body arrives: whole, in pieces, compressed, or with a remembered schema; so are its bytes when the length is known in advance (`Content-Length` or `X-Uncompressed-Length`), because the work units are sized from it. It is the only output where every amount is an exact `DECIMAL`. All 3,899,745 rows of the 500 MB conversion were compared against the source CSV with DuckDB: every value, the row order and the amount total (to the cent) matched.
 - **Memory.** One 500 MB conversion in a fresh process peaked at 121 MB (Rust, was 262 MB) and 127 MB (C) of anonymous memory, against 18 MB idle. The memory-mapped upload shows up as reclaimable file cache, not heap.
 - **Base64** costs no more than raw CSV on a fast link: the body is decoded while it is received, at about 2.2 GB/s with line breaks (the BCL decoder skips whitespace itself). On a real network, send raw CSV when you can, because Base64 is a third larger.
-- **Library alone.** With all of the 500 MB CSV in memory, Rust converts it in 0.89-0.96 s (1.18-1.22 s before this change) and C in 1.06-1.10 s. The original library took 8.9 s.
+- **Library alone.** With all of the 500 MB CSV in memory, Rust converts it in 0.89-0.96 s (1.18-1.22 s before this change) and C in 1.06-1.10 s. The original library took 8.9 s. For JSON the C library is the faster one: a 196 MB NDJSON file of 1 million records converts in 0.27 s in C and 0.58 s in Rust. Both write the same values in the same row groups, and the C file is about 12% smaller.
 - The DuckDB column was measured in the previous session.
 
 ### C engine
 
-`/api/convert/c/csv-to-zstd-parquet` and `/api/convert/c/base64-csv-to-zstd-parquet` take the same requests, options and headers as the Rust CSV routes, including compressed bodies, `keep=true` and remembered schemas. They are served by `csvparquet` ([native/csv-parquet-c](native/csv-parquet-c/README.md)), a C11 library whose only dependency is zstd. It writes the Parquet file itself; .NET feeds it the memory-mapped upload as it arrives and receives the bytes through a callback.
+`/api/convert/c/csv-to-zstd-parquet`, `/api/convert/c/base64-csv-to-zstd-parquet` and `/api/convert/c/json-to-zstd-parquet` take the same requests, options and headers as the Rust routes, including compressed bodies, `keep=true`, declared schemas and (for CSV) remembered schemas. They are served by `csvparquet` ([native/csv-parquet-c](native/csv-parquet-c/README.md)), a C11 library whose only dependency is zstd. It writes the Parquet file itself, nested `STRUCT` and `LIST` columns included; .NET feeds it the memory-mapped upload (CSV as it arrives, JSON once it is complete) and receives the bytes through a callback.
 
 **Same output as Rust.** Both engines produce the same types and values, and report the same errors in the same words.
 
-- **Checked against Rust:** 3,200 randomized files mixing every type with dirty values, quoting and explicit schemas, plus the .NET accuracy suite run against both routes.
-- **Checked by fuzzing:** libFuzzer under AddressSanitizer and UndefinedBehaviorSanitizer, which also feeds every input to a session in pieces and with right and wrong expected schemas and requires byte-identical output.
+- **Checked against Rust, CSV:** 3,200 randomized files mixing every type with dirty values, quoting and explicit schemas, plus the .NET accuracy suite run against both routes.
+- **Checked against Rust, JSON:** every value was read back by DuckDB and PyArrow and compared, along with status, message and types:
+  - 3,000 randomized documents, valid and broken: nested objects and lists, mixed kinds, escapes, non-ASCII keys, declared schemas;
+  - 1,500 more with the C engine forced into chunks of 1-333 bytes;
+  - multi-megabyte inputs with defects at random places;
+  - the 210 MB financial JSON.
+- **Checked by fuzzing:** libFuzzer under AddressSanitizer and UndefinedBehaviorSanitizer, which also feeds every CSV input to a session in pieces and with right and wrong expected schemas and requires byte-identical output, and converts every JSON input in tiny chunks too (5.1 million JSON inputs without a failure).
 - **Exact float parsing:** checked bit for bit against Python on about 1.27 million literals.
-- **Readable in the browser:** DuckDB-WASM 1.4.3 reads the output.
+- **Readable in the browser:** DuckDB-WASM 1.4.3 in headless Chromium reads the output, nested JSON columns included. It reads the C and Rust files identically, down to a checksum over every field of the 210 MB financial JSON.
 
-It converts CSV only; JSON stays on the Rust route.
+Porting the JSON converter surfaced four defects, now fixed:
+- **Rust: a different error on large inputs.** On uploads over 1 MiB the Rust engine's chunk scan reported `unbalanced brackets` or an unclosed string at a later position, instead of the parser's first error. Both engines now report the first error whatever the size.
+- **Rust: a crash on deep nesting.** JSON nested about 250 levels deep overflowed a worker thread's stack in the Parquet writer and took down the process. The 255-level limit above prevents it, and both libraries' workers now get 8 MiB stacks.
+- **C, CSV messages: non-printable characters and long names.** Messages showed non-printable characters raw where Rust escapes them (`\u{a0}`), and cut long column names at 60 characters where Rust quotes them whole.
+- **C, CSV messages: decimals.** Decimal errors left out Rust's ` (DECIMAL(p,s))` suffix.
 
-**Speed and memory.** End to end, the C and Rust routes are within about 10% of each other ([Performance](#performance)); both spend their time the same way, on ZSTD compression, converting values and parsing. Peak memory is about the same since the Rust engine was rebuilt on sessions.
+**Speed and memory.** End to end, the C and Rust CSV routes are within about 10% of each other ([Performance](#performance)); both spend their time the same way, on ZSTD compression, converting values and parsing. For JSON the C route is about a third faster (0.52 s against 0.84 s for 210 MB), and its conversion uses less memory: 63 MB beyond the input for a 196 MB file, against 90 MB.
 
 ### How the native converters use every core
 

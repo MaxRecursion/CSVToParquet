@@ -19,16 +19,17 @@
 #error "csvparquet writes little-endian Parquet values directly and needs a little-endian target"
 #endif
 
-#define CP_MSG 600
 #define CP_DEFAULT_ROW_GROUP_ROWS 122880
 
 /* ---------------------------------------------------------------------------------------------------------------
- * Errors
+ * Errors. A message has no length limit (names in it are quoted whole, as the Rust engine does); out of memory uses a
+ * static text, so reporting it never allocates.
  * ------------------------------------------------------------------------------------------------------------- */
 typedef struct cp_error {
     int code;
-    char msg[CP_MSG];
+    char *msg; /* NUL-terminated while code != CP_OK */
 } cp_error;
+#define CP_ERROR_INIT {CP_OK, NULL}
 
 /* MinGW GCC builds use MinGW's own C99 printf (__USE_MINGW_ANSI_STDIO=1, see build.sh), checked as gnu_printf. */
 #if defined(__MINGW32__) && !defined(__clang__)
@@ -39,11 +40,15 @@ typedef struct cp_error {
 #define CP_PRINTF(f, a)
 #endif
 
+/* Each keeps the first error: they do nothing once e->code != CP_OK. */
 void cp_fail(cp_error *e, int code, const char *fmt, ...) CP_PRINTF(3, 4);
-#define CP_OOM(e) cp_fail((e), CP_INTERNAL, "out of memory")
-
-/* Appends `value` to `out` as a quoted, escaped, length-limited preview for error messages. */
-void cp_preview(char *out, size_t cap, const uint8_t *value, size_t n);
+void cp_fail_text(cp_error *e, int code, const char *text, size_t n);
+void cp_fail_oom(cp_error *e);
+#define CP_OOM(e) cp_fail_oom(e)
+void cp_error_free(cp_error *e);                        /* back to CP_ERROR_INIT */
+void cp_error_move(cp_error *dst, cp_error *src);       /* dst (freed first) takes src, which is cleared */
+void cp_error_copy(cp_error *dst, const cp_error *src); /* dst is freed first */
+static inline const char *cp_error_text(const cp_error *e) { return e->msg ? e->msg : ""; }
 
 /* ---------------------------------------------------------------------------------------------------------------
  * Growable byte buffer with a sticky failure flag: callers write freely and check `failed` once.
@@ -70,6 +75,15 @@ static inline void cp_buf_u32le(cp_buf *b, uint32_t v) {
     uint8_t t[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
     cp_buf_put(b, t, 4);
 }
+
+/* Rust's {:?} of a string: quoted, with \" \\ \n \r \t \0 and \u{..} for control characters, other characters
+   that are not printable, and grapheme extenders (Rust 1.97 tables). Invalid UTF-8 shows as U+FFFD. */
+void cp_debug_str(cp_buf *out, const uint8_t *s, size_t n);
+/* The engines' preview of a value in an error message: the Debug form of its first 60 characters, then U+2026 after
+   the closing quote if there are more. */
+void cp_preview(cp_buf *out, const uint8_t *s, size_t n);
+/* A JSON string literal. */
+void cp_json_str(cp_buf *out, const uint8_t *s, size_t n);
 
 /* Multiplication and addition of sizes with overflow detection (return 0 on overflow). */
 static inline int cp_mul_size(size_t a, size_t b, size_t *out) {
@@ -127,6 +141,9 @@ typedef struct cp_infer {
 
 void cp_infer_init(cp_infer *s);
 void cp_infer_text(cp_infer *s, const uint8_t *v, size_t n);
+void cp_infer_json_number(cp_infer *s, const uint8_t *v, size_t n);
+void cp_infer_json_string(cp_infer *s, const uint8_t *v, size_t n);
+void cp_infer_json_bool(cp_infer *s);
 void cp_infer_merge(cp_infer *into, const cp_infer *from);
 cp_type cp_infer_finish(const cp_infer *s);
 
@@ -207,14 +224,19 @@ typedef struct cp_str {
 
 enum cp_physical { PQ_BOOLEAN = 0, PQ_INT32 = 1, PQ_INT64 = 2, PQ_FLOAT = 4, PQ_DOUBLE = 5, PQ_BYTE_ARRAY = 6, PQ_FLBA = 7 };
 
+/* A leaf column: one definition level (and, inside a LIST, one repetition level) per entry, and the values of the
+   entries whose definition level is max_def, in order. A flat column has max_def 1 and max_rep 0: one entry per row,
+   1 for a value and 0 for NULL. */
 typedef struct cp_column {
     cp_type type;
     int physical;
     int flba_length;
-    uint8_t *def; /* 1 = value present, 0 = NULL; one per row */
-    size_t rows;
-    size_t def_cap;
-    void *values; /* non-null values only, in row order */
+    uint8_t *def;
+    uint8_t *rep; /* only when max_rep > 0 */
+    size_t rows;  /* entries */
+    size_t def_cap, rep_cap;
+    int max_def, max_rep;
+    void *values;
     size_t count;
     size_t cap;
     size_t value_size;
@@ -266,13 +288,28 @@ typedef struct cp_encoder {
 int cp_encoder_init(cp_encoder *enc, int level);
 void cp_encoder_free(cp_encoder *enc);
 
-/* Appends the pages of rows [row0,row0+rows) of `col`, whose non-null values start at index `value0`, to `out`. */
+/* Appends the pages of entries [row0,row0+rows) of `col`, whose values start at index `value0`, to `out`. A nested
+   column's range starts and ends at record boundaries (repetition level 0), and so does each page. */
 int cp_encode_column(cp_encoder *enc, const cp_column *col, size_t row0, size_t rows, size_t value0, cp_buf *out,
                      cp_chunk_meta *meta, cp_error *err);
 
-/* Serialises the footer (FileMetaData) and the trailing length and magic. */
+/* Serialises the footer (FileMetaData) and the trailing length and magic for flat columns. */
 int cp_write_footer(cp_buf *out, const char *const *names, const cp_column *columns, size_t ncols,
                     const cp_rowgroup_meta *groups, size_t ngroups, int64_t rows);
+
+/* A schema element below the root, in depth-first order: a group (children >= 1) or a leaf (children < 0). */
+typedef struct cp_schema_elem {
+    const uint8_t *name;
+    size_t name_len;
+    int repetition; /* groups: 1 optional, 2 repeated; leaves are optional */
+    int children;
+    int list; /* a group annotated as LIST */
+} cp_schema_elem;
+
+/* The footer for a schema tree with `top` top-level elements; leaves[i] is the i-th leaf in depth-first order, and
+   each row group's column metadata follows that order. */
+int cp_write_footer_tree(cp_buf *out, const cp_schema_elem *elems, size_t nelems, size_t top, const cp_column *leaves,
+                         size_t nleaves, const cp_rowgroup_meta *groups, size_t ngroups, int64_t rows);
 
 /* ---------------------------------------------------------------------------------------------------------------
  * The shared worker pool (threads.c).
@@ -310,11 +347,19 @@ size_t cp_job_outstanding_locked(const cp_job *job);
 /* With the pool lock held: sleeps until one of the job's tasks finishes, or `ms` pass. */
 void cp_job_wait_locked(cp_job *job, unsigned ms);
 
+/* Shared by the CSV and JSON entry points (csv.c). */
+int cp_validate_options(const cp_options *o, int json, cp_error *err); /* 0, or -1 with err set */
+void cp_set_message(char *message, size_t cap, const char *text, size_t n); /* NUL-terminated, cut at a character */
+
 #ifdef CP_TESTING
 extern size_t cp_testing_chunk_target; /* non-zero: chunk size in bytes, for tests only */
 extern size_t cp_testing_window_bytes; /* non-zero: bytes in flight while building, for tests only */
 extern int cp_testing_masks; /* the structural index's mask builder, for tests only (see csv.c) */
 void cp_testing_parse(const uint8_t *data, size_t len, uint8_t delim, int masks, cp_buf *out);
+extern size_t cp_testing_json_target; /* non-zero: JSON chunk size in bytes */
+extern size_t cp_testing_json_block;  /* non-zero: JSON structural scan block in bytes, a multiple of 64 */
+size_t cp_testing_json_bounds(const uint8_t *data, size_t start, size_t end, size_t target, size_t block, size_t *out,
+                              size_t cap);
 #endif
 
 #endif

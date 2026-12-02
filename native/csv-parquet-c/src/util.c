@@ -3,60 +3,213 @@
 
 #include "cp.h"
 
-void cp_fail(cp_error *e, int code, const char *fmt, ...) {
-    if (e == NULL || e->code != CP_OK) return; /* keep the first error */
+const char cp_oom_text[] = "out of memory";
+
+static void set_text(cp_error *e, int code, char *text) {
     e->code = code;
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(e->msg, sizeof e->msg, fmt, args);
-    va_end(args);
+    e->msg = text;
 }
 
-void cp_preview(char *out, size_t cap, const uint8_t *value, size_t n) {
-    static const char hex[] = "0123456789abcdef";
-    size_t o = 0;
-    if (cap < 8) {
-        if (cap) out[0] = 0;
+void cp_fail(cp_error *e, int code, const char *fmt, ...) {
+    if (e == NULL || e->code != CP_OK) return; /* keep the first error */
+    va_list args, again;
+    va_start(args, fmt);
+    va_copy(again, args);
+    int n = vsnprintf(NULL, 0, fmt, args);
+    va_end(args);
+    char *text = n >= 0 ? (char *)malloc((size_t)n + 1) : NULL;
+    if (text) vsnprintf(text, (size_t)n + 1, fmt, again);
+    va_end(again);
+    if (text) set_text(e, code, text);
+    else cp_fail_oom(e);
+}
+
+void cp_fail_text(cp_error *e, int code, const char *text, size_t n) {
+    if (e == NULL || e->code != CP_OK) return;
+    char *copy = (char *)malloc(n + 1);
+    if (!copy) {
+        cp_fail_oom(e);
         return;
     }
-    out[o++] = '"';
-    size_t shown = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (shown == 60 || o + 8 >= cap) {
-            out[o++] = '"';
-            /* U+2026 HORIZONTAL ELLIPSIS */
-            out[o++] = (char)0xE2;
-            out[o++] = (char)0x80;
-            out[o++] = (char)0xA6;
-            out[o] = 0;
-            return;
-        }
-        uint8_t c = value[i];
-        if (c == '"' || c == '\\') {
-            out[o++] = '\\';
-            out[o++] = (char)c;
-        } else if (c == '\n') {
-            out[o++] = '\\';
-            out[o++] = 'n';
-        } else if (c == '\r') {
-            out[o++] = '\\';
-            out[o++] = 'r';
-        } else if (c == '\t') {
-            out[o++] = '\\';
-            out[o++] = 't';
-        } else if (c < 0x20 || c == 0x7f) {
-            out[o++] = '\\';
-            out[o++] = 'x';
-            out[o++] = hex[c >> 4];
-            out[o++] = hex[c & 15];
-        } else {
-            out[o++] = (char)c;
-        }
-        /* count characters, not bytes: UTF-8 continuation bytes do not start a character */
-        if ((c & 0xC0) != 0x80) shown++;
+    if (n) memcpy(copy, text, n);
+    copy[n] = 0;
+    set_text(e, code, copy);
+}
+
+void cp_fail_oom(cp_error *e) {
+    if (e == NULL || e->code != CP_OK) return;
+    set_text(e, CP_INTERNAL, (char *)cp_oom_text);
+}
+
+void cp_error_free(cp_error *e) {
+    if (e->msg && e->msg != cp_oom_text) free(e->msg);
+    e->code = CP_OK;
+    e->msg = NULL;
+}
+
+void cp_error_move(cp_error *dst, cp_error *src) {
+    cp_error_free(dst);
+    *dst = *src;
+    src->code = CP_OK;
+    src->msg = NULL;
+}
+
+void cp_error_copy(cp_error *dst, const cp_error *src) {
+    cp_error_free(dst);
+    if (src->code == CP_OK) return;
+    if (src->msg == NULL || src->msg == cp_oom_text) {
+        *dst = *src;
+        return;
     }
-    out[o++] = '"';
-    out[o] = 0;
+    cp_fail_text(dst, src->code, src->msg, strlen(src->msg));
+}
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * Rust's Debug formatting of strings ({:?}), which the Rust engine's messages use for names and values.
+ * ------------------------------------------------------------------------------------------------------------- */
+#include "debugtab.h"
+
+static int debug_escaped(uint32_t c) {
+    size_t lo = 0, hi = sizeof cp_debug_escaped / sizeof cp_debug_escaped[0];
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (c < cp_debug_escaped[mid][0]) hi = mid;
+        else if (c > cp_debug_escaped[mid][1]) lo = mid + 1;
+        else return 1;
+    }
+    return 0;
+}
+
+/* Decodes the character at s[0, n) like String::from_utf8_lossy: a valid sequence gives its code point, an invalid
+   one U+FFFD for its maximal subpart. Returns the bytes consumed (n > 0). */
+static size_t decode_lossy(const uint8_t *s, size_t n, uint32_t *out) {
+    uint8_t c = s[0];
+    if (c < 0x80) {
+        *out = c;
+        return 1;
+    }
+    size_t need;
+    uint8_t lo = 0x80, hi = 0xBF;
+    uint32_t cp;
+    if (c >= 0xC2 && c <= 0xDF) {
+        need = 1;
+        cp = c & 0x1F;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+        need = 2;
+        cp = c & 0x0F;
+        if (c == 0xE0) lo = 0xA0;
+        if (c == 0xED) hi = 0x9F;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+        need = 3;
+        cp = c & 0x07;
+        if (c == 0xF0) lo = 0x90;
+        if (c == 0xF4) hi = 0x8F;
+    } else {
+        *out = 0xFFFD;
+        return 1;
+    }
+    size_t i = 1;
+    for (; i <= need; i++) {
+        if (i >= n) break;
+        uint8_t b = s[i];
+        if (i == 1 ? (b < lo || b > hi) : (b & 0xC0) != 0x80) break;
+        cp = (cp << 6) | (b & 0x3F);
+    }
+    if (i <= need) {
+        *out = 0xFFFD;
+        return i;
+    }
+    *out = cp;
+    return need + 1;
+}
+
+static void put_escape(cp_buf *out, uint32_t c) {
+    char text[16];
+    int k = snprintf(text, sizeof text, "\\u{%x}", (unsigned)c);
+    cp_buf_put(out, text, (size_t)k);
+}
+
+/* Appends at most `limit` characters of s (all of them when limit is SIZE_MAX) in Debug form, without the quotes.
+   Returns the number of characters there were beyond the limit: 0 or 1. */
+static int debug_chars(cp_buf *out, const uint8_t *s, size_t n, size_t limit) {
+    size_t i = 0, shown = 0;
+    while (i < n) {
+        if (shown == limit) return 1;
+        uint8_t c = s[i];
+        if (c >= 0x20 && c < 0x7F && c != '"' && c != '\\') {
+            size_t j = i + 1;
+            while (j < n && j - i < limit - shown && s[j] >= 0x20 && s[j] < 0x7F && s[j] != '"' && s[j] != '\\') j++;
+            cp_buf_put(out, s + i, j - i);
+            shown += j - i;
+            i = j;
+            continue;
+        }
+        uint32_t cp;
+        size_t used = decode_lossy(s + i, n - i, &cp);
+        switch (cp) {
+        case 0: cp_buf_put(out, "\\0", 2); break;
+        case '\t': cp_buf_put(out, "\\t", 2); break;
+        case '\r': cp_buf_put(out, "\\r", 2); break;
+        case '\n': cp_buf_put(out, "\\n", 2); break;
+        case '"': cp_buf_put(out, "\\\"", 2); break;
+        case '\\': cp_buf_put(out, "\\\\", 2); break;
+        default:
+            if (cp < 0x20 || cp == 0x7F || (cp >= 0x80 && debug_escaped(cp))) put_escape(out, cp);
+            else if (cp == 0xFFFD) cp_buf_put(out, "\xEF\xBF\xBD", 3); /* also for an invalid sequence */
+            else cp_buf_put(out, s + i, used);
+        }
+        i += used;
+        shown++;
+    }
+    return 0;
+}
+
+void cp_debug_str(cp_buf *out, const uint8_t *s, size_t n) {
+    cp_buf_byte(out, '"');
+    debug_chars(out, s, n, SIZE_MAX);
+    cp_buf_byte(out, '"');
+}
+
+void cp_preview(cp_buf *out, const uint8_t *s, size_t n) {
+    cp_buf_byte(out, '"');
+    int more = debug_chars(out, s, n, 60);
+    cp_buf_byte(out, '"');
+    if (more) cp_buf_put(out, "\xE2\x80\xA6", 3); /* U+2026 HORIZONTAL ELLIPSIS */
+}
+
+void cp_json_str(cp_buf *b, const uint8_t *s, size_t n) {
+    /* serde_json's escapes, so the summaries match the Rust engine's byte for byte */
+    static const char hex[] = "0123456789abcdef";
+    cp_buf_byte(b, '"');
+    size_t i = 0;
+    while (i < n) {
+        size_t j = i;
+        while (j < n && s[j] >= 0x20 && s[j] != '"' && s[j] != '\\') j++;
+        cp_buf_put(b, s + i, j - i);
+        if (j == n) break;
+        uint8_t c = s[j];
+        char e[6] = {'\\', 0, 0, 0, 0, 0};
+        size_t len = 2;
+        switch (c) {
+        case '"': e[1] = '"'; break;
+        case '\\': e[1] = '\\'; break;
+        case '\n': e[1] = 'n'; break;
+        case '\r': e[1] = 'r'; break;
+        case '\t': e[1] = 't'; break;
+        case 0x08: e[1] = 'b'; break;
+        case 0x0C: e[1] = 'f'; break;
+        default:
+            e[1] = 'u';
+            e[2] = '0';
+            e[3] = '0';
+            e[4] = hex[c >> 4];
+            e[5] = hex[c & 15];
+            len = 6;
+        }
+        cp_buf_put(b, e, len);
+        i = j + 1;
+    }
+    cp_buf_byte(b, '"');
 }
 
 int cp_buf_reserve(cp_buf *b, size_t extra) {

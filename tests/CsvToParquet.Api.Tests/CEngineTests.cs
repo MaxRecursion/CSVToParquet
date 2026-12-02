@@ -14,6 +14,35 @@ public sealed class CEngineTests(TestApp app) : IClassFixture<TestApp>
     private const string RustCsvRoute = "/api/convert/csv-to-zstd-parquet";
     private const string CCsvRoute = "/api/convert/c/csv-to-zstd-parquet";
     private const string CBase64Route = "/api/convert/c/base64-csv-to-zstd-parquet";
+    private const string RustJsonRoute = "/api/convert/json-to-zstd-parquet";
+    private const string CJsonRoute = "/api/convert/c/json-to-zstd-parquet";
+
+    /// <summary>NDJSON with nested objects and lists, mixed kinds, exact decimals, timestamps, escapes and non-ASCII
+    /// text: every shape the JSON converters treat differently.</summary>
+    private static string MixedJson()
+    {
+        var json = new StringBuilder();
+        for (var i = 0; i < 4_000; i++)
+        {
+            json.Append(CultureInfo.InvariantCulture,
+                $"{{\"id\":{i},\"amount\":{i * 7 % 100_000 - 50_000}.{i % 100:D2},\"zip\":\"{i % 99_999:D5}\",");
+            json.Append(CultureInfo.InvariantCulture,
+                $"\"at\":\"2025-01-31T10:{i % 60:D2}:00+05:30\",\"day\":\"2025-{i % 12 + 1:D2}-{i % 28 + 1:D2}\",");
+            json.Append(CultureInfo.InvariantCulture, $"\"ratio\":{i % 9 + 1}.5e{i % 40 - 20},\"flag\":{(i % 2 == 0 ? "true" : "false")},");
+            json.Append(CultureInfo.InvariantCulture,
+                $"\"order\":{{\"lines\":[{{\"sku\":\"s{i % 13}\",\"qty\":{i % 5}}},{{\"sku\":null}}],\"tags\":{(i % 3 == 0 ? "[]" : "[\"a\",\"b\"]")}}},");
+            json.Append((i % 4) switch
+            {
+                0 => "\"mixed\":5,",
+                1 => "\"mixed\":\"five\",",
+                2 => "\"mixed\":{\"k\": [1, 2]},",
+                _ => ""
+            });
+            json.Append(CultureInfo.InvariantCulture, $"\"note\":{(i % 5 == 0 ? "null" : "\"caf\\u00e9 \\\"q\\\" 日本語 😀\"")}}}\n");
+        }
+
+        return json.ToString();
+    }
 
     /// <summary>Every inferred type, NULLs, quoted empty strings, escaped quotes, multi-line fields and non-ASCII text.</summary>
     private static string MixedCsv()
@@ -50,7 +79,8 @@ public sealed class CEngineTests(TestApp app) : IClassFixture<TestApp>
         foreach (var (path, mediaTypes) in new Dictionary<string, string[]>
         {
             [CBase64Route] = ["text/plain", "application/octet-stream"],
-            [CCsvRoute] = ["text/csv", "application/octet-stream", "multipart/form-data"]
+            [CCsvRoute] = ["text/csv", "application/octet-stream", "multipart/form-data"],
+            [CJsonRoute] = ["application/json", "application/x-ndjson", "application/ndjson"]
         })
         {
             var post = paths.GetProperty(path).GetProperty("post");
@@ -252,12 +282,120 @@ public sealed class CEngineTests(TestApp app) : IClassFixture<TestApp>
         Assert.Empty(await app.WaitForEmptyWorkDirectoryAsync());
     }
 
+    [Fact]
+    public async Task CAndRust_ConvertJsonToTheSameValuesAndTypes()
+    {
+        var json = MixedJson();
+        var rust = await ConvertAsync(RustJsonRoute, json, "application/x-ndjson");
+        var c = await ConvertAsync(CJsonRoute, json, "application/x-ndjson");
+        try
+        {
+            Assert.Equal(rust.Schema, c.Schema);
+            Assert.Equal("4000", c.Rows);
+            var types = TestApp.ParquetColumnTypes(c.Path);
+            Assert.Equal(TestApp.ParquetColumnTypes(rust.Path), types);
+            Assert.Equal("DECIMAL(18,2)", types["amount"]);
+            Assert.Equal("VARCHAR", types["zip"]);
+            Assert.Equal("TIMESTAMP WITH TIME ZONE", types["at"]);
+            Assert.Equal("DATE", types["day"]);
+            Assert.Equal("DOUBLE", types["ratio"]);
+            Assert.Equal("STRUCT(lines STRUCT(sku VARCHAR, qty BIGINT)[], tags VARCHAR[])", types["order"]);
+            Assert.Equal("VARCHAR", types["mixed"]);
+
+            using var connection = new DuckDBConnection("Data Source=:memory:");
+            connection.Open();
+            using var command = connection.CreateCommand();
+            string Scalar(string sql)
+            {
+                command.CommandText = sql.Replace("{rust}", Escape(rust.Path)).Replace("{c}", Escape(c.Path));
+                return Convert.ToString(command.ExecuteScalar(), CultureInfo.InvariantCulture)!;
+            }
+
+            Assert.Equal("0", Scalar("""
+                SELECT count(*) FROM (
+                  (SELECT * FROM read_parquet('{rust}', file_row_number = true) EXCEPT ALL SELECT * FROM read_parquet('{c}', file_row_number = true))
+                  UNION ALL
+                  (SELECT * FROM read_parquet('{c}', file_row_number = true) EXCEPT ALL SELECT * FROM read_parquet('{rust}', file_row_number = true)))
+                """));
+            Assert.Equal("{\"k\": [1, 2]}", Scalar("SELECT mixed FROM read_parquet('{c}') WHERE id = 2"));
+            Assert.Equal("five", Scalar("SELECT mixed FROM read_parquet('{c}') WHERE id = 1"));
+            Assert.Equal("café \"q\" 日本語 😀", Scalar("SELECT note FROM read_parquet('{c}') WHERE id = 1"));
+            Assert.Equal("s4", Scalar("SELECT \"order\".lines[1].sku FROM read_parquet('{c}') WHERE id = 4"));
+            Assert.Equal("0", Scalar("SELECT len(\"order\".tags) FROM read_parquet('{c}') WHERE id = 3"));
+            Assert.Equal(Scalar("SELECT sum(amount)::VARCHAR FROM read_parquet('{rust}')"),
+                Scalar("SELECT sum(amount)::VARCHAR FROM read_parquet('{c}')"));
+            Assert.StartsWith("csvparquet", Scalar("SELECT created_by FROM parquet_file_metadata('{c}')"));
+        }
+        finally
+        {
+            File.Delete(rust.Path);
+            File.Delete(c.Path);
+        }
+    }
+
+    [Fact]
+    public async Task JsonWithDeclaredSchema_KeepsExactValuesAndSkipsOtherKeys()
+    {
+        var json = """[{"amount":"12.50","id":1,"skip":{"x":[1]}},{"id":2,"amount":0.1}]""";
+        using var client = app.CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Post, CJsonRoute)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        };
+        request.Headers.Add("X-Parquet-Schema", """{"id":"INTEGER","amount":"DECIMAL(10,2)"}""");
+        using var response = await client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("""{"id":"INTEGER","amount":"DECIMAL(10,2)"}""", response.Headers.GetValues("X-Parquet-Schema").Single());
+        var path = Path.Combine(Path.GetTempPath(), $"c-engine-test-{Guid.NewGuid():N}.parquet");
+        await File.WriteAllBytesAsync(path, await response.Content.ReadAsByteArrayAsync());
+        try
+        {
+            using var connection = new DuckDBConnection("Data Source=:memory:");
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = $"SELECT string_agg(amount::VARCHAR, ',' ORDER BY id) FROM read_parquet('{Escape(path)}')";
+            Assert.Equal("12.50,0.10", command.ExecuteScalar());
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData("{\"a\":1}\n{\"a\":2,}", "line 2 (byte 15): expected a property name")]
+    [InlineData("{\"a\":1,\"a\":2}", "duplicate key \"a\" in one object")]
+    [InlineData("{\"a\":1}\n{\"A\":2}", "differ only in case")]
+    [InlineData("{\"a\":\"\\ud800\"}", "an unpaired UTF-16 surrogate escape")]
+    [InlineData("[{\"a\":1},]", "each array element must be an object")]
+    [InlineData("{\"a\":\"ÿ\"}\n{\"a\":", "not valid UTF-8")] // invalid UTF-8 outranks a later syntax error
+    public async Task JsonErrors_MatchTheRustEngine(string json, string expected)
+    {
+        // U+00FF in the test text stands for the invalid byte 0xFF.
+        var bytes = json.SelectMany(ch => ch == 'ÿ' ? [(byte)0xFF] : Encoding.UTF8.GetBytes(ch.ToString())).ToArray();
+        var details = new List<string>();
+        using var client = app.CreateClient();
+        foreach (var route in new[] { RustJsonRoute, CJsonRoute })
+        {
+            using var content = new ByteArrayContent(bytes);
+            content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-ndjson");
+            using var response = await client.PostAsync(route, content);
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+            using var problem = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            details.Add(problem.RootElement.GetProperty("detail").GetString()!);
+            Assert.Contains(expected, details[^1]);
+        }
+
+        Assert.Equal(details[0], details[1]);
+        Assert.Empty(await app.WaitForEmptyWorkDirectoryAsync());
+    }
+
     private sealed record Converted(string Path, string? Rows, string? Schema);
 
-    private async Task<Converted> ConvertAsync(string route, string csv)
+    private async Task<Converted> ConvertAsync(string route, string body, string mediaType = "text/csv")
     {
         using var client = app.CreateClient();
-        using var response = await client.PostAsync(route, new StringContent(csv, Encoding.UTF8, "text/csv"));
+        using var response = await client.PostAsync(route, new StringContent(body, Encoding.UTF8, mediaType));
         if (!response.IsSuccessStatusCode) Assert.Fail(await response.Content.ReadAsStringAsync());
         var path = Path.Combine(Path.GetTempPath(), $"c-engine-test-{Guid.NewGuid():N}.parquet");
         await File.WriteAllBytesAsync(path, await response.Content.ReadAsByteArrayAsync());

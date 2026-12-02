@@ -52,7 +52,12 @@ pub(crate) fn pool() -> &'static ThreadPool {
     POOL.get_or_init(|| {
         let requested = REQUESTED_THREADS.load(Ordering::Relaxed);
         let threads = if requested > 0 { requested } else { logical_processors() };
-        let builder = ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("parquet-worker-{i}"));
+        // 8 MiB of stack (reserved, not committed): nested JSON recurses once per level in parsing and in the Parquet
+        // writer, whose frames are large.
+        let builder = ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .stack_size(8 << 20)
+            .thread_name(|i| format!("parquet-worker-{i}"));
         #[cfg(windows)]
         let builder = builder.start_handler(processor_groups::spread);
         builder.build().expect("create the conversion thread pool")
