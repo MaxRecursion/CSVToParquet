@@ -1,0 +1,238 @@
+<div class="app-shell">
+    <header class="topbar">
+        <div class="topbar-inner">
+            <div class="product">
+                <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+                <span>Finance Bench</span>
+            </div>
+            <nav aria-label="Sections">
+                <a href="#analysis">Analysis</a>
+                <a href="#benchmark-results">Measurements</a>
+            </nav>
+            <span class="synthetic-tag"><span></span>Synthetic data</span>
+        </div>
+    </header>
+
+    <main>
+        <section class="intro">
+            <div>
+                <p class="eyebrow">Browser analytics</p>
+                <h1>Financial reporting benchmark</h1>
+                <p class="subtitle">Compare JSON, Parquet and server aggregation on the same financial workload.</p>
+            </div>
+            <div class="status" role="status" data-testid="status"><span class="@(_busy ? "running" : "")"></span>@_status</div>
+        </section>
+
+        <section class="surface setup" aria-labelledby="setup-title">
+            <div class="section-heading">
+                <div>
+                    <h2 id="setup-title">Benchmark setup</h2>
+                    <p>Transport settings for the dashboard and timed runs.</p>
+                </div>
+            </div>
+
+            <fieldset class="setup-fields" disabled="@_busy">
+                <label>Execution engine
+                    <select @bind="_engine" data-testid="engine-select">
+                        @foreach (var engine in BrowserBenchmark.Engines)
+                        {
+                            <option value="@engine">@BrowserBenchmark.EngineLabel(engine)</option>
+                        }
+                    </select>
+                </label>
+                <label>Dataset size
+                    <select @bind="_size" data-testid="size-select">
+                        @foreach (var size in BrowserBenchmark.Sizes)
+                        {
+                            <option value="@size">@size.ToString("N0") records</option>
+                        }
+                    </select>
+                </label>
+                <label>JSON compression
+                    <select @bind="_jsonCodec" data-testid="json-codec">
+                        @foreach (var codec in BrowserBenchmark.JsonCodecs)
+                        {
+                            <option value="@codec">@BrowserBenchmark.CodecLabel(codec)</option>
+                        }
+                    </select>
+                </label>
+                <label>Parquet compression
+                    <select @bind="_parquetCodec" data-testid="parquet-codec">
+                        @foreach (var codec in BrowserBenchmark.ParquetCodecs)
+                        {
+                            <option value="@codec">@BrowserBenchmark.CodecLabel(codec)</option>
+                        }
+                    </select>
+                </label>
+
+                <label class="checkbox compare-choice"><input type="checkbox" @bind="_comparison" data-testid="comparison-enabled"> Side-by-side dashboard</label>
+                <label>Comparison engine
+                    <select @bind="_secondaryEngine" disabled="@(!_comparison)" data-testid="secondary-engine-select">
+                        @foreach (var engine in BrowserBenchmark.Engines)
+                        {
+                            <option value="@engine">@BrowserBenchmark.EngineLabel(engine)</option>
+                        }
+                    </select>
+                </label>
+                <label>Execution mode
+                    <select @bind="_mode" data-testid="benchmark-mode">
+                        <option value="cold">Cold engine</option>
+                        <option value="warm">Warm engine</option>
+                    </select>
+                </label>
+                <label>Repetitions
+                    <input type="number" min="1" max="20" @bind="_repetitions" data-testid="repetitions">
+                </label>
+                <label>Run scope
+                    <select @bind="_scope" data-testid="benchmark-scope">
+                        <option value="all">All four engines</option>
+                        <option value="selected">Selected engines</option>
+                    </select>
+                </label>
+            </fieldset>
+            <div class="setup-actions">
+                <label class="checkbox"><input type="checkbox" @bind="_measureMemory" disabled="@_busy"> Measure overall browser memory</label>
+                <div class="action-buttons">
+                    <button type="button" class="button secondary" @onclick="LoadDashboardAsync" disabled="@_busy" data-testid="load-dashboard">Load dashboard</button>
+                    <button type="button" class="button primary" @onclick="RunBenchmarkAsync" disabled="@_busy" data-testid="run-benchmark">Run benchmark</button>
+                </div>
+            </div>
+            <p class="fine-print">Cold creates a fresh DuckDB worker in this tab. Warm primes the engine once. Each timed run refetches its response, then filters to Europe.</p>
+        </section>
+        @if (_error is not null)
+        {
+            <div class="error" role="alert">@_error</div>
+        }
+
+        <section class="analysis" id="analysis" aria-labelledby="analysis-title">
+            <div class="section-heading">
+                <div>
+                    <p class="eyebrow">Reporting workspace</p>
+                    <h2 id="analysis-title">Financial overview</h2>
+                </div>
+            </div>
+            <fieldset class="surface filter-fields" disabled="@(_busy || _primarySnapshot is null)" aria-label="Analysis controls">
+                <label>Region
+                    <select value="@_query.Region" @onchange="SetRegion" data-testid="region-filter">
+                        <option value="">All regions</option>
+                        @foreach (var region in Regions)
+                        {
+                            <option value="@region">@region</option>
+                        }
+                    </select>
+                </label>
+                <label>Division
+                    <select value="@_query.Division" @onchange="SetDivision" data-testid="division-filter">
+                        <option value="">All divisions</option>
+                        @foreach (var division in Divisions)
+                        {
+                            <option value="@division">@division</option>
+                        }
+                    </select>
+                </label>
+                <label>Period
+                    <select value="@_query.Period" @onchange="SetPeriod">
+                        <option value="">All periods</option>
+                        @foreach (var period in Periods)
+                        {
+                            <option value="@period">@period</option>
+                        }
+                    </select>
+                </label>
+                <label>Transaction currency
+                    <select value="@_query.Currency" @onchange="SetCurrency">
+                        <option value="">All currencies</option>
+                        @foreach (var currency in Currencies)
+                        {
+                            <option value="@currency">@currency</option>
+                        }
+                    </select>
+                </label>
+                <label>Group by
+                    <select value="@_query.Group" @onchange="SetGroup" data-testid="group-by">
+                        @foreach (var dimension in Dimensions)
+                        {
+                            <option value="@dimension.Value">@dimension.Label</option>
+                        }
+                    </select>
+                </label>
+                <label>Then by
+                    <select value="@_query.ThenGroup" @onchange="SetThenGroup" data-testid="then-group-by">
+                        <option value="">None</option>
+                        @foreach (var dimension in Dimensions)
+                        {
+                            <option value="@dimension.Value">@dimension.Label</option>
+                        }
+                    </select>
+                </label>
+                <label>Sort transactions
+                    <select value="@_query.Sort" @onchange="SetSort" data-testid="sort-by">
+                        <option value="id">Transaction ID</option>
+                        <option value="actual">Actual</option>
+                        <option value="variance">Variance</option>
+                        <option value="timestamp">Timestamp</option>
+                        <option value="center">Cost center</option>
+                    </select>
+                </label>
+                <label>Sort direction
+                    <select value="@(_query.Descending ? "desc" : "asc")" @onchange="SetSortOrder" data-testid="sort-direction">
+                        <option value="asc">Ascending</option>
+                        <option value="desc">Descending</option>
+                    </select>
+                </label>
+                <button class="button quiet reset" type="button" @onclick="ResetFilters">Reset filters</button>
+            </fieldset>
+
+            @if (_sampleDisplay is not null)
+            {
+                <div class="dashboards"><FinanceDashboard Data="_sampleDisplay" Label="@_sampleLabel" /></div>
+            }
+            else if (_primarySnapshot is not null)
+            {
+                <div class="dashboards @(Comparing && _secondarySnapshot is not null ? "compare" : "")" data-testid="dashboards">
+                    <FinanceDashboard Data="_primarySnapshot" Label="@_primaryLabel" />
+                    @if (Comparing && _secondarySnapshot is not null)
+                    {
+                        <FinanceDashboard Data="_secondarySnapshot" Label="@_secondaryLabel" />
+                    }
+                </div>
+                <div class="pagination">
+                    <button type="button" class="button secondary" @onclick="PreviousPage" disabled="@(_busy || _query.Page == 0)" data-testid="page-prev">Previous</button>
+                    <span>Page @(_query.Page + 1) of @PageCount · @RowCount.ToString("N0") rows</span>
+                    <button type="button" class="button secondary" @onclick="NextPage" disabled="@(_busy || _query.Page + 1 >= PageCount)" data-testid="page-next">Next</button>
+                </div>
+            }
+            else
+            {
+                <div class="surface empty">Load a dataset to view revenue, budget, trends and transactions.</div>
+            }
+        </section>
+
+        <section class="analysis" id="benchmark-results" aria-labelledby="results-title" data-testid="benchmark-results">
+            <div class="section-heading">
+                <div>
+                    <p class="eyebrow">Measured performance</p>
+                    <h2 id="results-title">Benchmark results</h2>
+                </div>
+                @if (_samples.Count > 0)
+                {
+                    <div class="action-buttons">
+                        <button type="button" class="button quiet" @onclick="ClearSamples" disabled="@_busy">Clear</button>
+                        <button type="button" class="button secondary" @onclick='() => ExportAsync("csv")' disabled="@_busy" data-testid="export-csv">Export CSV</button>
+                        <button type="button" class="button secondary" @onclick='() => ExportAsync("json")' disabled="@_busy" data-testid="export-json">Export JSON</button>
+                    </div>
+                }
+            </div>
+            @if (_samples.Count > 0)
+            {
+                <BenchmarkResults Samples="_samples" />
+            }
+            else
+            {
+                <div class="surface empty">Run the benchmark to compare actual latency, bandwidth, query time and memory.</div>
+            }
+        </section>
+    </main>
+
+    <footer>Finance Bench · Deterministic synthetic transactions · Reporting amounts in USD</footer>
+</div>

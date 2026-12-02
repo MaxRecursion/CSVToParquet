@@ -4,6 +4,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace CsvToParquet.Api.Tests;
 
@@ -97,27 +98,36 @@ public sealed class ParallelRequestTests
         };
         using var client = app.CreateClient();
 
-        // Take the only conversion slot and hold it for several seconds.
-        var held = client.PostAsync("/api/convert", CsvContent(Csv(SlowRows, tag: "slot-holder")));
-        await WaitUntilConvertingAsync(app);
+        // Hold the slot in a controlled preparation callback. File creation alone could indicate
+        // that a reduced-speed CSV conversion is almost done on a fast host.
+        var converter = app.Services.GetRequiredService<ParquetConverter>();
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var path = Path.Combine(app.WorkDirectory, "slot-holder.parquet");
+        var held = converter.ExportQueryAsync(_ =>
+        {
+            entered.SetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(10)))
+            {
+                throw new TimeoutException("The test did not release the conversion slot.");
+            }
 
-        using var queued = await client.PostAsync("/api/convert", CsvContent(Csv(rows: 10, tag: "queued")));
+            return "SELECT 1 AS id";
+        }, path, "zstd", CancellationToken.None);
 
-        Assert.False(held.IsCompleted, "The slot holder finished too early for this test to prove anything.");
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, queued.StatusCode);
-        Assert.Equal(TimeSpan.FromSeconds(5), queued.Headers.RetryAfter?.Delta);
-        var problem = await queued.Content.ReadFromJsonAsync<ProblemDetails>();
-        Assert.Contains("MaxConcurrentConversions", problem?.Detail ?? "", StringComparison.Ordinal);
-
-        using var holder = await held;
-        Assert.Equal(HttpStatusCode.OK, holder.StatusCode);
-        var path = await SaveAsync(await holder.Content.ReadAsByteArrayAsync());
         try
         {
-            Assert.Equal(SlowRows, TestApp.CountParquetRows(path));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using var queued = await client.PostAsync("/api/convert", CsvContent(Csv(rows: 10, tag: "queued")));
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, queued.StatusCode);
+            Assert.Equal(TimeSpan.FromSeconds(5), queued.Headers.RetryAfter?.Delta);
+            var problem = await queued.Content.ReadFromJsonAsync<ProblemDetails>();
+            Assert.Contains("MaxConcurrentConversions", problem?.Detail ?? "", StringComparison.Ordinal);
         }
         finally
         {
+            release.Set();
+            await held;
             File.Delete(path);
         }
 

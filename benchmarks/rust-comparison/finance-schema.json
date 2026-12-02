@@ -1,0 +1,16 @@
+{
+  "id": "INTEGER",
+  "r": "VARCHAR",
+  "c": "VARCHAR",
+  "d": "VARCHAR",
+  "cc": "VARCHAR",
+  "p": "VARCHAR",
+  "fx": "VARCHAR",
+  "a": "DECIMAL(18,2)",
+  "b": "DECIMAL(18,2)",
+  "f": "DECIMAL(18,2)",
+  "dt": "DATE",
+  "ts": "TIMESTAMP",
+  "ref": "VARCHAR",
+  "n": "VARCHAR"
+}

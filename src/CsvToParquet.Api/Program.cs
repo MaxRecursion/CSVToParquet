@@ -13,6 +13,12 @@ builder.Host.UseWindowsService(); // no-op unless started by the Service Control
 
 builder.Services.Configure<ConversionOptions>(builder.Configuration.GetSection(ConversionOptions.SectionName));
 builder.Services.AddSingleton<ParquetConverter>();
+builder.Services.AddSingleton<RustParquetConverter>();
+builder.Services.AddSingleton<CParquetConverter>();
+builder.Services.AddSingleton<SchemaCache>();
+builder.Services.AddSingleton<ResultStore>();
+builder.Services.AddHostedService<ResultCleanup>();
+builder.Services.AddSingleton<FinancialParquetSource>();
 builder.Services.AddOpenApi();
 
 // Admission control for parallel requests: at most MaxConcurrentRequests are in flight, the next
@@ -46,6 +52,36 @@ builder.Services.AddRateLimiter(limiter =>
         context.RequestServices.GetRequiredService<IOptions<ConversionOptions>>().Value;
 });
 
+// Lets a browser app on another origin (such as the Blazor WebAssembly client) call the conversion routes and read the
+// X-Parquet-* headers. Without Cors:AllowedOrigins the policy allows no origin, so no CORS headers are sent.
+var corsOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+builder.Services.AddCors(cors =>
+{
+    cors.AddPolicy(NativeConversionEndpoints.CorsPolicy, policy =>
+    {
+        if (corsOrigins.Length > 0)
+        {
+            policy.WithOrigins(corsOrigins).WithMethods("POST").AllowAnyHeader()
+                .WithExposedHeaders(NativeConversionEndpoints.ExposedHeaders);
+        }
+    });
+    // Kept results are read with range requests, for example by DuckDB-WASM in the browser.
+    cors.AddPolicy(ResultStore.CorsPolicy, policy =>
+    {
+        if (corsOrigins.Length > 0)
+        {
+            policy.WithOrigins(corsOrigins).WithMethods("GET", "HEAD", "DELETE").AllowAnyHeader()
+                .WithExposedHeaders(ResultStore.ExposedHeaders);
+        }
+    });
+});
+
+// Enable this explicitly when running the synthetic benchmark, including a local Release build.
+if (builder.Configuration.GetValue<bool>("Benchmark:Enabled"))
+{
+    builder.WebHost.UseStaticWebAssets();
+}
+
 var app = builder.Build();
 
 PrepareWorkDirectory(app.Services.GetRequiredService<IOptions<ConversionOptions>>().Value.WorkDirectory, app.Logger);
@@ -53,6 +89,11 @@ PrepareWorkDirectory(app.Services.GetRequiredService<IOptions<ConversionOptions>
 // Opens the shared DuckDB instance now, so the first request does not pay for it and a bad setting fails at start-up.
 _ = app.Services.GetRequiredService<ParquetConverter>();
 
+// Loads the native converters now: a missing or stale library (wrong ABI version) fails the start-up, not a request.
+_ = app.Services.GetRequiredService<RustParquetConverter>();
+_ = app.Services.GetRequiredService<CParquetConverter>();
+
+app.UseCors();
 app.UseRateLimiter();
 
 // Internal tool: the OpenAPI document and Swagger UI are served in every environment.
@@ -61,6 +102,35 @@ app.UseSwaggerUI(o => o.SwaggerEndpoint("/openapi/v1.json", "CSV to Parquet v1")
 app.MapGet("/", () => Results.Redirect("/swagger")).ExcludeFromDescription();
 
 app.MapConvertEndpoint();
+app.MapJsonConvertEndpoint();
+app.MapZstdConversionEndpoints();
+app.Services.GetRequiredService<ResultStore>().MapEndpoints(app);
+if (app.Configuration.GetValue<bool>("NativeComparison:Enabled")) app.MapNativeComparison();
+
+if (app.Configuration.GetValue<bool>("Benchmark:Enabled"))
+{
+    app.Use(async (http, next) =>
+    {
+        if (http.Request.Path.Equals("/benchmark", StringComparison.OrdinalIgnoreCase))
+        {
+            http.Response.Redirect($"{http.Request.PathBase}/benchmark/");
+            return;
+        }
+
+        if (http.Request.Path.StartsWithSegments("/benchmark"))
+        {
+            http.Response.Headers["Cross-Origin-Opener-Policy"] = "same-origin";
+            http.Response.Headers["Cross-Origin-Embedder-Policy"] = "require-corp";
+        }
+        await next(http);
+    });
+    // Asset endpoints negotiate the precompressed files. The file provider also covers
+    // unlisted dashboard assets in published or development static-web-asset layouts.
+    app.UseWhen(http => http.Request.Path.StartsWithSegments("/benchmark"), branch => branch.UseStaticFiles());
+    app.MapStaticAssets();
+    app.MapFallbackToFile("/benchmark/{*path:nonfile}", "benchmark/index.html");
+    app.MapBenchmarkEndpoints();
+}
 
 app.Run();
 

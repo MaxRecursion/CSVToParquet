@@ -158,6 +158,63 @@ A review of Phase 9 raised nine findings. Each was checked against DuckDB 1.5.5 
 - [x] 10.9 Section 4 and section 7 now list T8–T14, which the Phase 9 edit of this file had missed.
 - [ ] 10.10 Open: the 507 disk check is per request, so requests arriving together all pass it against the same free space. This predates Phase 9 (uploads were never limited), but Phase 9 raised default conversion concurrency from 2 to one per core. A fix would reserve each admitted request's `2 x Content-Length` until it ends, releasing the CSV's share once it is preallocated. Left for a decision because it can turn today's successes into 507s.
 
+### Phase 11: Review of the Rust converter and multi-input routes
+See [REVIEW.md](REVIEW.md) for the findings and measurements.
+- [x] 11.1 Native library 0.2 (ABI 2): lossless whole-file type inference, strict CSV/JSON parsers, parallel chunked conversion and row-group encoding; 22 Rust tests; rebuilt win-x64, win-arm64 and linux-x64 binaries.
+- [x] 11.2 API: portable-RID library loading with an ABI check at start-up, ProblemDetails with line/column detail, `MaxNativeUploadBytes` (2 GiB), 507 check, streaming Base64 decode, `delimiter`, `X-Parquet-Rows`/`X-Parquet-Schema` headers, optional CORS.
+- [x] 11.3 `/api/convert` detects types from every row by default (`DuckDbCsvSampleRows`), removing silent rounding of late values.
+- [x] 11.4 Benchmark client opt-in, stale artifacts removed, `global.json` accepts any .NET 10 SDK.
+- [x] 11.5 Tests: `AccuracyTests`, native LargeFile tests, option, start-up and CORS tests; 130 .NET tests pass.
+- [x] 11.6 Base64 is decoded by the BCL decoder, which skips whitespace itself (2.2 GB/s with line breaks, against 0.7 GB/s for the byte-by-byte stripping it replaces); `Base64CsvTests` compares it with `Convert.FromBase64String` over every buffer and read size. 147 .NET tests pass.
+
+### Phase 12: C engine
+See [native/csv-parquet-c/README.md](native/csv-parquet-c/README.md) and the follow-up in [REVIEW.md](REVIEW.md).
+- [x] 12.1 `csvparquet` (C11, zstd 1.6.0, ABI 1): the Rust library's CSV path ported with the same type rules, exact decimal and float conversion, error messages and Parquet layout; ordered parallel scheduler; Win32 and pthreads.
+- [x] 12.2 Tests: 1,876 unit checks under ASan/UBSan (including chunked against serial parses at every chunk size), about 45 minutes of libFuzzer with the same property, row-group statistics checked against the data, DuckDB-WASM 1.4.3 reading every type, and 3,200 randomized files compared with the Rust library.
+- [x] 12.3 Both engines validate UTF-8 in a pass before parsing (the reported error no longer depends on chunking), omit the column list from a summary that would not fit (wide CSVs no longer come back as 422), and keep DuckDB's infinity sentinels out of `TIMESTAMP_NS`. 23 Rust tests.
+- [x] 12.4 API: `CParquetConverter` (memory-mapped input, write callback, ABI check at start-up, threads split between concurrent conversions, `CLibraryPath`); `/api/convert/c/csv-to-zstd-parquet` and `/api/convert/c/base64-csv-to-zstd-parquet`; schema types validated before the upload is read.
+- [x] 12.5 `build.sh` stops on any error and checks each binary's exports; MinGW builds use C99 printf. Rebuilt all six prebuilt binaries.
+- [x] 12.6 .NET tests: the accuracy suite and the 100 MB Kestrel tests run against both engines; `CEngineTests` compares C and Rust output value for value.
+- [x] 12.7 Speed: 64-bit decimal fast path, eight-byte quote counting, SSE2 field scanning. 500 MB: C library 0.99-1.07 s, Rust 1.03 s; end to end the routes tie, and the C route uses about a third less memory.
+
+### Phase 13: Every core, in both native engines
+- [x] 13.1 C: process-wide worker pool with prioritised per-conversion task queues (`cp_configure`, ABI 2); the API configures it at start-up and no longer splits threads per request.
+- [x] 13.2 Both: chunks of 64 KiB to 1 MiB for quote counting, UTF-8 and inference; row groups of up to 122,880 rows whatever the core count; parsing by chunk and encoding by column within each row group.
+- [x] 13.3 C: per-worker inference states (private copies, cache-line padded) and a window of `4 + workers / 4` row groups. Rust: nested chunk parsing only when row groups are fewer than workers.
+- [x] 13.4 Both: workers spread over every Windows processor group.
+- [x] 13.5 Verified with ASan/UBSan and TSan (1,883 C checks, including six concurrent conversions), fuzzing, 23 Rust tests, C-against-Rust value comparisons, and 181 .NET tests; measured old against new in the library and end to end.
+
+### Phase 14: Convert while the upload arrives
+- [x] 14.1 C, ABI 3: sessions (`cp_session_open/feed/finish/close`) fed the input received so far, chunked on a fixed grid so any feeding gives the whole-input file byte for byte; host callbacks (`write` with drop, `begin`, `is_cancelled`); exact and expected schemas; failures reported as soon as they are certain. `cp_convert_csv` is a session fed once.
+- [x] 14.2 Rust, ABI 3: the same session engine on the rayon pool with a per-session priority queue (`fp_session_*`), `fp_convert_v3` writing through the host for CSV and JSON. The same data as the previous version (only the version in the footer differs); about 20% faster on the 500 MB file with 14.6, and half the peak memory.
+- [x] 14.3 API: the body is spooled into a growing memory-mapped file that a session reads on its own thread; a conversion slot is taken only for what is left after the last byte. Bodies with `Content-Encoding` gzip, deflate or br are decompressed while received (the limit applies to the decompressed size too). The Parquet streams from `begin`; a failure after it breaks the connection.
+- [x] 14.4 API: `keep=true` keeps the file under `/api/results/{id}` (GET/HEAD with range requests, DELETE), with retention (`ResultRetentionMinutes`) and CORS for range reads from DuckDB-WASM.
+- [x] 14.5 API: the schema cache (`SchemaCacheEntries`) passes the types last written for a header as an expected schema; `X-Parquet-Schema-Cache` says hit, stale or miss. The output never depends on it.
+- [x] 14.6 Both engines: SIMD structural index for record parsing (AVX2 or SSE2, scalar fallback for irregular records), checked against the scalar parser on 60,000 random inputs each and by the fuzzer.
+- [x] 14.7 Verified: 223,035 C checks under ASan/UBSan and TSan, 1.2 million fuzzed inputs on the session code (which found and fixed one race), 28 Rust tests, 195 .NET tests including `StreamingTests` on both engines; measured end to end on loopback and on throttled links.
+
+### Phase 15: JSON in the C engine
+- [x] 15.1 C, ABI 4: `cp_convert_json`, a step-for-step port of `json.rs`:
+  - a strict reader with Rust's errors and offsets;
+  - shape inference merged in record order;
+  - Rust's chunk boundaries, found by a parallel structural scan;
+  - Dremel shredding of STRUCT and LIST values into leaf columns;
+  - declared flat schemas;
+  - row groups per chunk, split by `maxRowGroupRows`.
+- [x] 15.2 C writer: repetition and definition levels of any width, pages cut at record boundaries, and a schema-tree footer (optional groups, 3-level LISTs, `path_in_schema`). CSV output unchanged apart from the version string.
+- [x] 15.3 C messages: Rust's `{:?}` string formatting (Unicode 17 tables from Rust 1.97), no length limit, serde_json's escapes in summaries. This also fixed CSV message differences: control and non-printable characters, long names, the decimal suffix.
+- [x] 15.4 Rust 0.3.1:
+  - the chunk scan never reports errors, so the first error is reported whatever the input size;
+  - schemas deeper than 255 definition levels are a 422 (DuckDB cannot read them, and they crashed the process);
+  - 8 MiB worker stacks.
+- [x] 15.5 API: `INativeEngine` (CSV sessions and whole JSON), `POST /api/convert/c/json-to-zstd-parquet` and the `/api/convert/c/json-to-parquet` comparison route.
+- [x] 15.6 Verified:
+  - 236,000+ C checks under ASan/UBSan and TSan, and 5.1 million fuzzed JSON inputs;
+  - 4,500 random documents against Rust (1,500 of them in tiny chunks) on status, message, types and every value;
+  - multi-megabyte broken inputs, and the 210 MB financial JSON value for value;
+  - 30 Rust tests and 203 .NET tests;
+  - 210 MB JSON over HTTP in 0.52 s (C) against 0.84 s (Rust).
+
 ## 6. Large-file safeguards
 
 - [x] S1: Body size limit lifted per request via `IHttpMaxRequestBodySizeFeature`, before the body is read (Phase 4). Implemented by task 4.2.

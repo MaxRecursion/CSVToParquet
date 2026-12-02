@@ -1,0 +1,16 @@
+{
+  "name": "csv-to-parquet-benchmarks",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "assets": "node build-assets.mjs",
+    "test": "playwright test",
+    "browser": "node browser-benchmark.mjs"
+  },
+  "devDependencies": {
+    "@duckdb/duckdb-wasm": "1.32.0",
+    "@playwright/test": "1.65.1",
+    "esbuild": "0.28.2"
+  }
+}

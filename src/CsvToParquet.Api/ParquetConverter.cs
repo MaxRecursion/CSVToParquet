@@ -48,7 +48,7 @@ public sealed class ParquetConverter : IDisposable
         _logger = logger;
         _slots = new SemaphoreSlim(_options.EffectiveMaxConcurrentConversions);
         _slotWaitMs = _options.ConversionQueueTimeoutSeconds > 0 ? _options.ConversionQueueTimeoutSeconds * 1000 : Timeout.Infinite;
-        _copyOptions = BuildCopyOptions(_options);
+        _copyOptions = BuildCopyOptions(_options, _options.ParquetCompression);
 
         // No live process can share our id, so an existing folder was left by one that crashed.
         _spillDirectory = Path.Combine(Path.GetFullPath(_options.WorkDirectory), $"{SpillDirectoryPrefix}{Environment.ProcessId}");
@@ -96,7 +96,48 @@ public sealed class ParquetConverter : IDisposable
     }
 
     /// <summary>Converts <paramref name="csvPath"/> to <paramref name="parquetPath"/>, or returns null if no conversion slot came free in time.</summary>
-    public async Task<ConversionTimings?> ConvertAsync(string csvPath, string parquetPath, CancellationToken ct)
+    /// <remarks>
+    /// By default (<see cref="ConversionOptions.DuckDbCsvSampleRows"/> = -1) DuckDB detects column types from every row rather than its default sample of 20,480
+    /// rows. With the sample, a column of integers whose first decimal appears later is typed BIGINT and that value is
+    /// silently rounded (12.5 becomes 13), and a late "007" loses its leading zeros. Reading the whole file to detect types
+    /// costs an extra pass, which correct output is worth. DuckDB 1.5 still types decimals and integers beyond 64 bits as
+    /// DOUBLE (it rejects HUGEINT and per-column DECIMAL candidates), so exact numbers need the native ZSTD routes.
+    /// </remarks>
+    public Task<ConversionTimings?> ConvertAsync(string csvPath, string parquetPath, CancellationToken ct) =>
+        ExportAsync(_ => $"SELECT * FROM read_csv('{Escape(csvPath)}', sample_size = {_options.DuckDbCsvSampleRows})", parquetPath, _copyOptions, ct);
+
+    public Task<ConversionTimings?> ConvertJsonAsync(string jsonPath, string parquetPath, string compression,
+        JsonReadOptions options, CancellationToken ct) =>
+        ExportQueryAsync($"SELECT * FROM read_json('{Escape(jsonPath)}', {options.BuildReaderOptions()})", parquetPath, compression, ct);
+
+    /// <summary>Exports an application-owned SELECT. Never pass request SQL to this method.</summary>
+    public Task<ConversionTimings?> ExportQueryAsync(string trustedSelect, string parquetPath, string compression, CancellationToken ct) =>
+        ExportQueryAsync(_ => trustedSelect, parquetPath, compression, ct);
+
+    /// <summary>Exports an application-owned SELECT, optionally preparing its input on the same connection.</summary>
+    public Task<ConversionTimings?> ExportQueryAsync(Func<DuckDBConnection, string> prepareTrustedSelect, string parquetPath,
+        string compression, CancellationToken ct) =>
+        ExportAsync(prepareTrustedSelect, parquetPath, BuildCopyOptions(_options, compression), ct);
+
+    internal long GetTrackedMemoryBytes()
+    {
+        using var connection = _database.Duplicate();
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT coalesce(sum(memory_usage_bytes), 0)::BIGINT FROM duckdb_memory()";
+        return (long)command.ExecuteScalar()!;
+    }
+
+    private Task<ConversionTimings?> ExportAsync(Func<DuckDBConnection, string> prepareTrustedSelect, string parquetPath,
+        string copyOptions, CancellationToken ct)
+    {
+        return RunInConversionSlotAsync(() => RunCopyAsync(prepareTrustedSelect, parquetPath, copyOptions, ct), ct);
+    }
+
+    internal Task<ConversionTimings?> ExportZstdAsync(string select, string parquetPath, int level, CancellationToken ct) =>
+        ExportAsync(_ => select, parquetPath, $"FORMAT parquet, COMPRESSION zstd, COMPRESSION_LEVEL {level}", ct);
+
+    internal async Task<ConversionTimings?> RunInConversionSlotAsync(Func<Task> convert, CancellationToken ct)
     {
         var queued = Stopwatch.StartNew();
         if (!await _slots.WaitAsync(_slotWaitMs, ct))
@@ -108,9 +149,7 @@ public sealed class ParquetConverter : IDisposable
         var conversion = Stopwatch.StartNew();
         try
         {
-            await RunCopyAsync(
-                $"COPY (SELECT * FROM read_csv('{Escape(csvPath)}')) TO '{Escape(parquetPath)}' ({_copyOptions});",
-                ct);
+            await convert();
         }
         finally
         {
@@ -151,7 +190,8 @@ public sealed class ParquetConverter : IDisposable
     /// row groups, so it stops once the row group being written is done: measured over a 100 MB CSV at the default
     /// settings, 57 ms typical and 617 ms worst.
     /// </remarks>
-    private Task RunCopyAsync(string sql, CancellationToken ct)
+    private Task RunCopyAsync(Func<DuckDBConnection, string> prepareTrustedSelect, string parquetPath, string copyOptions,
+        CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -159,11 +199,16 @@ public sealed class ParquetConverter : IDisposable
         {
             try
             {
-                using var connection = _database.Duplicate();
-                connection.Open();
-                using var command = connection.CreateCommand();
-                command.CommandText = sql;
-                ExecuteInterruptibly(command, ct);
+                using (var connection = _database.Duplicate())
+                {
+                    connection.Open();
+                    var select = prepareTrustedSelect(connection);
+                    using var command = connection.CreateCommand();
+                    command.CommandText = $"COPY ({select}) TO '{Escape(parquetPath)}' ({copyOptions});";
+                    ExecuteInterruptibly(command, ct);
+                }
+
+                ct.ThrowIfCancellationRequested();
                 completion.SetResult();
             }
             catch (Exception) when (ct.IsCancellationRequested)
@@ -237,11 +282,15 @@ public sealed class ParquetConverter : IDisposable
         command.ExecuteNonQuery();
     }
 
-    private static string BuildCopyOptions(ConversionOptions options)
+    private static string BuildCopyOptions(ConversionOptions options, string compression)
     {
-        // ParquetCompression is checked against an allow-list by Validate(), so it is safe unquoted.
-        var parts = new List<string> { "FORMAT parquet", $"COMPRESSION {options.ParquetCompression.ToLowerInvariant()}" };
-        if (options.ParquetCompressionLevel is int level)
+        if (!ConversionOptions.IsSupportedParquetCompression(compression))
+        {
+            throw new ArgumentException("Unsupported Parquet compression codec.", nameof(compression));
+        }
+
+        var parts = new List<string> { "FORMAT parquet", $"COMPRESSION {compression.ToLowerInvariant()}" };
+        if (compression.Equals("zstd", StringComparison.OrdinalIgnoreCase) && options.ParquetCompressionLevel is int level)
         {
             parts.Add($"COMPRESSION_LEVEL {level}");
         }
