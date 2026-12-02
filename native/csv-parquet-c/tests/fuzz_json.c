@@ -1,17 +1,20 @@
 /*
- * libFuzzer harness for cp_convert_json (./build.sh fuzz; run build/fuzz_json corpus/).
+ * libFuzzer harness for JSON conversions (./build.sh fuzz; run build/fuzz_json corpus/).
  *
- * Input layout: three option bytes, then the JSON.
+ * Input layout: four option bytes, then the JSON.
  *   byte 0  bits 0-1 rows per row group (0 = default); bit 2 a declared schema; bit 3 failing writer; bit 4 cancel;
  *           bits 5-7 the scan block (64 bytes times 1-8) for the chunked run
  *   byte 1  chunk size - 1 for the chunked run
  *   byte 2  the declared type of key "a" (key "b" is always BIGINT)
+ *   byte 3  how a session is fed: the seed of its pieces
  *
  * Every input is converted whole and again in tiny chunks and scan blocks: the status and the message must agree
  * (the row-group count aside), which checks that the parallel structural scan and the chunked parse behave exactly
- * like a serial parse. The scan's boundaries must match a byte-at-a-time scan of the same rule. A successful output
- * must be framed by PAR1 and hold a well-formed Thrift footer. Optional runs check that a failing writer and
- * cancellation report the right status and release everything (LeakSanitizer).
+ * like a serial parse. The scan's boundaries must match a byte-at-a-time scan of the same rule. A session fed the
+ * input in random pieces, with the same chunk size, must give the chunked run's status, message and bytes; so must
+ * one expecting the inferred types (kept), and one expecting wrong types (dropped). A successful output must be framed
+ * by PAR1 and hold a well-formed Thrift footer. Optional runs check that a failing writer and cancellation report the
+ * right status and release everything (LeakSanitizer).
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -26,11 +29,16 @@ typedef struct sink {
     int fail_at; /* -1: never */
     int writes;
     int begins;
+    int may_drop; /* only expected types are ever dropped, and only before begin */
 } sink;
 
 static int32_t CP_CALL sink_write(void *ctx, const uint8_t *p, size_t n) {
     sink *s = (sink *)ctx;
-    if (p == NULL && n == 0) abort(); /* JSON never drops output */
+    if (p == NULL && n == 0) {
+        if (!s->may_drop || s->begins) abort();
+        s->len = 0;
+        return 0;
+    }
     if (s->fail_at >= 0 && s->writes >= s->fail_at) return 1;
     s->writes++;
     if (s->len + n > s->cap) {
@@ -144,11 +152,28 @@ static void check_parquet(const sink *s) {
 typedef struct result {
     int32_t status;
     char message[8192];
+    uint8_t *out; /* kept when asked for */
+    size_t out_len;
 } result;
+
+static void check_outcome(const sink *s, const result *r) {
+    if (r->status < CP_OK || r->status > CP_BAD_OPTIONS) FAIL("unknown status %d", r->status);
+    if (strlen(r->message) >= sizeof r->message) FAIL("message not terminated");
+    if (r->status == CP_OK && s->begins != 1) FAIL("begin called %d times", s->begins);
+    if ((r->status == CP_INVALID_INPUT || r->status == CP_BAD_OPTIONS) && s->begins) FAIL("begin before a data error");
+    if (r->status == CP_OK) check_parquet(s);
+}
+
+static void keep_output(sink *s, result *r) {
+    free(r->out);
+    r->out = s->data;
+    r->out_len = s->len;
+    s->data = NULL;
+}
 
 static void convert(const uint8_t *json, size_t n, const cp_options *o, size_t target, size_t block, int fail_at,
                     int cancel, result *r) {
-    sink s = {NULL, 0, 0, fail_at, 0, 0};
+    sink s = {NULL, 0, 0, fail_at, 0, 0, 0};
     cp_host h;
     memset(&h, 0, sizeof h);
     h.struct_size = (int32_t)sizeof h;
@@ -161,12 +186,98 @@ static void convert(const uint8_t *json, size_t n, const cp_options *o, size_t t
     r->status = cp_convert_json(json, n, o, &h, r->message, sizeof r->message);
     cp_testing_json_target = 0;
     cp_testing_json_block = 0;
-    if (r->status < CP_OK || r->status > CP_BAD_OPTIONS) FAIL("unknown status %d", r->status);
-    if (strlen(r->message) >= sizeof r->message) FAIL("message not terminated");
-    if (r->status == CP_OK && s.begins != 1) FAIL("begin called %d times", s.begins);
-    if ((r->status == CP_INVALID_INPUT || r->status == CP_BAD_OPTIONS) && s.begins) FAIL("begin before a data error");
-    if (r->status == CP_OK) check_parquet(&s);
-    free(s.data);
+    check_outcome(&s, r);
+    keep_output(&s, r);
+}
+
+/* A session fed growing prefixes of the input, each from its own copy (kept until the session closes, so the address
+   changes as with a growing mapping), then finished. */
+static void convert_fed(const uint8_t *json, size_t n, const cp_options *o, size_t target, size_t block, uint8_t seed,
+                        result *r) {
+    sink s = {NULL, 0, 0, -1, 0, 0, o->schema_mode == CP_SCHEMA_EXPECTED};
+    cp_host h;
+    memset(&h, 0, sizeof h);
+    h.struct_size = (int32_t)sizeof h;
+    h.context = &s;
+    h.write = sink_write;
+    h.begin = sink_begin;
+    cp_options fed = *o;
+    fed.format = CP_FORMAT_JSON;
+    cp_testing_json_target = target;
+    cp_testing_json_block = block;
+    cp_session *session = NULL;
+    uint8_t *copies[64];
+    int ncopies = 0;
+    r->status = cp_session_open(&fed, &session, r->message, sizeof r->message);
+    uint32_t x = 2654435761u * (uint32_t)(seed + 1);
+    size_t at = 0;
+    while (r->status == CP_OK && ncopies < 64 && seed & 1) {
+        x = x * 1103515245u + 12345u;
+        at += (x >> 16) % (n / 3 + 2);
+        if (at >= n) break;
+        uint8_t *copy = (uint8_t *)malloc(at ? at : 1);
+        if (!copy) abort();
+        memcpy(copy, json, at);
+        copies[ncopies++] = copy;
+        r->status = cp_session_feed(session, copy, at, &h, r->message, sizeof r->message);
+    }
+    if (r->status == CP_OK) r->status = cp_session_finish(session, json, n, &h, r->message, sizeof r->message);
+    cp_session_close(session);
+    while (ncopies > 0) free(copies[--ncopies]);
+    cp_testing_json_target = 0;
+    cp_testing_json_block = 0;
+    check_outcome(&s, r);
+    keep_output(&s, r);
+}
+
+static void same_outcome(const char *what, const result *want, const result *got) {
+    if (want->status != got->status || strcmp(want->message, got->message) ||
+        (got->status == CP_OK && (want->out_len != got->out_len || memcmp(want->out, got->out, got->out_len))))
+        FAIL("%s: %d %s (%zu bytes)\nchunked: %d %s (%zu bytes)", what, got->status, got->message, got->out_len,
+             want->status, want->message, want->out_len);
+}
+
+/* A summary's columns as an expected schema, by type name (the escapes cp_json_str writes). */
+static const char *unquote(const char *p, char *out, size_t cap) {
+    size_t k = 0;
+    for (p++; *p != '"'; p++) {
+        char ch = *p;
+        if (ch == '\\') {
+            switch (*++p) {
+            case 'n': ch = '\n'; break;
+            case 'r': ch = '\r'; break;
+            case 't': ch = '\t'; break;
+            case 'b': ch = '\b'; break;
+            case 'f': ch = '\f'; break;
+            case 'u': {
+                unsigned v = 0;
+                sscanf(p + 1, "%4x", &v);
+                p += 4;
+                ch = (char)v;
+                break;
+            }
+            default: ch = *p;
+            }
+        }
+        if (k + 1 < cap) out[k++] = ch;
+    }
+    out[k] = 0;
+    return p + 1;
+}
+
+static int expected_schema(const char *summary, cp_column_spec *specs, char (*names)[256], char (*types)[2048], int max) {
+    const char *p = strstr(summary, "\"columns\":[");
+    int n = 0;
+    if (!p) return 0;
+    for (p += 11; n < max && *p == '{'; n++) {
+        p = unquote(p + 8, names[n], 256);
+        p = unquote(p + 8, types[n], 2048);
+        memset(&specs[n], 0, sizeof specs[n]);
+        specs[n].name = names[n];
+        specs[n].type = types[n];
+        if (*++p == ',') p++;
+    }
+    return n;
 }
 
 /* The summary without its "rowGroups" member, which depends on chunking. */
@@ -211,10 +322,10 @@ static size_t reference_bounds(const uint8_t *d, size_t start, size_t end, size_
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
-    if (size < 3) return 0;
-    const uint8_t b0 = data[0], b1 = data[1], b2 = data[2];
-    const uint8_t *json = data + 3;
-    size_t n = size - 3;
+    if (size < 4) return 0;
+    const uint8_t b0 = data[0], b1 = data[1], b2 = data[2], b3 = data[3];
+    const uint8_t *json = data + 4;
+    size_t n = size - 4;
 
     cp_options o;
     memset(&o, 0, sizeof o);
@@ -223,6 +334,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     o.max_row_group_rows = b0 & 3;
     cp_column_spec specs[2];
     memset(specs, 0, sizeof specs);
+    static result whole, chunked, fed;
     if (b0 & 4) {
         static const int kinds[] = {CP_VARCHAR, CP_BOOLEAN, CP_TINYINT, CP_SMALLINT, CP_INTEGER, CP_BIGINT, CP_FLOAT,
                                     CP_DOUBLE, CP_DECIMAL, CP_DATE, CP_TIMESTAMP, CP_TIMESTAMP_NS, CP_TIMESTAMPTZ,
@@ -238,9 +350,29 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     }
 
     size_t target = (size_t)b1 + 1, block = 64 * (size_t)(1 + (b0 >> 5));
-    static result whole, chunked;
     convert(json, n, &o, 0, 0, -1, 0, &whole);
     convert(json, n, &o, target, block, -1, 0, &chunked);
+
+    /* sessions with the chunked run's chunk size: the same status, message and bytes */
+    convert_fed(json, n, &o, target, block, b3, &fed);
+    same_outcome("fed in pieces", &chunked, &fed);
+    if (chunked.status == CP_OK && o.schema_count == 0) {
+        static cp_column_spec guess[8];
+        static char names[8][256], types[8][2048];
+        int nguess = expected_schema(chunked.message, guess, names, types, 8);
+        if (nguess > 0 && nguess < 8 && !strstr(chunked.message, "\\u0000")) {
+            cp_options e = o;
+            e.schema = guess;
+            e.schema_count = nguess;
+            e.schema_mode = CP_SCHEMA_EXPECTED;
+            convert_fed(json, n, &e, target, block, b3, &fed);
+            same_outcome("expecting the inferred types", &chunked, &fed);
+            guess[b3 % nguess].type = strcmp(types[b3 % nguess], "VARCHAR") ? "VARCHAR" : "BIGINT";
+            convert_fed(json, n, &e, target, block, (uint8_t)(b3 ^ 1), &fed);
+            same_outcome("expecting wrong types", &chunked, &fed);
+        }
+    }
+
     strip_row_groups(whole.message);
     strip_row_groups(chunked.message);
     if (whole.status != chunked.status || strcmp(whole.message, chunked.message))

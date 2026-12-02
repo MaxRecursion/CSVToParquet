@@ -8,15 +8,15 @@
 - **JSON is strict RFC 8259** (no trailing commas, comments, `NaN` or unescaped control characters): a top-level array of objects, or objects separated by whitespace such as NDJSON. Objects become `STRUCT` and arrays `LIST` columns; JSON strings only ever become dates and timestamps; a key with values of different kinds becomes `VARCHAR` holding each value's JSON text. Duplicate keys in one object and keys that differ only in case are errors.
 - **The error messages are the Rust library's, word for word**, including the line, byte, column and value, and names quoted the way Rust's `{:?}` quotes them (`\u{a0}`, `\u{301}`, from Rust 1.97's Unicode 17 tables in `src/debugtab.h`).
 
-The ASP.NET host (`src/CsvToParquet.Api/CParquetConverter.cs`) feeds a CSV upload to a **session** while it arrives: the spooled body is memory-mapped, and every megabyte or so the session is handed the bytes received so far. A JSON upload is converted once it is complete. The Parquet bytes come back through a write callback, so the library does no file I/O.
+The ASP.NET host (`src/CsvToParquet.Api/CParquetConverter.cs`) feeds every upload, CSV or JSON, to a **session** while it arrives: the spooled body is memory-mapped, and every megabyte or so the session is handed the bytes received so far. The Parquet bytes come back through a write callback, so the library does no file I/O.
 
-## ABI (version 4)
+## ABI (version 5)
 
 ```c
-int32_t cp_abi_version(void);           /* 4 */
+int32_t cp_abi_version(void);           /* 5 */
 int32_t cp_configure(int32_t threads);  /* starts the shared pool (0 = one worker per logical processor); returns its size */
 
-/* a conversion fed while the input arrives */
+/* a conversion fed while the input arrives: CSV, or JSON with options->format = CP_FORMAT_JSON */
 int32_t cp_session_open(const cp_options *options, cp_session **session, char *message, size_t capacity);
 int32_t cp_session_feed(cp_session *session, const uint8_t *data, uint64_t length, const cp_host *host,
                         char *message, size_t capacity);
@@ -28,12 +28,12 @@ void cp_session_close(cp_session *session);
 int32_t cp_convert_csv(const uint8_t *data, uint64_t length, const cp_options *options, const cp_host *host,
                        char *message, size_t capacity);
 
-/* JSON records held in memory (delimiter 0; a schema is exact and scalar) */
+/* JSON records held in memory: a JSON session fed once (delimiter 0) */
 int32_t cp_convert_json(const uint8_t *data, uint64_t length, const cp_options *options, const cp_host *host,
                         char *message, size_t capacity);
 ```
 
-Version 4 added `cp_convert_json`.
+Version 5 added JSON sessions: `cp_options.format` chooses CSV or JSON for `cp_session_open`, and `cp_column_spec.type` gives a JSON column's type by the name the summaries use, nested types included, such as `STRUCT("a" BIGINT, "tags" VARCHAR[])`. Version 4 added `cp_convert_json`.
 
 `include/csvparquet.h` documents the structs, column kinds and status codes:
 
@@ -47,9 +47,9 @@ Version 4 added `cp_convert_json`.
 
 On success, `message` holds `{"rows":N,"rowGroups":N,"columns":[{"name":..,"type":..}]}`. The `"columns"` member is left out when the summary would not fit in the buffer. Otherwise `message` holds the error text.
 
-- **Feeding.** Each `cp_session_feed` passes everything received so far, at an address that may change between calls (a host that grows a mapping); every byte once passed must stay readable at that address until `cp_session_close`. A feed returns once the new bytes are chunked and their tasks queued. A failure is returned as soon as it is certain: a bad header at once, invalid UTF-8 once every chunk before it is checked. The session then stays failed.
+- **Feeding.** Each `cp_session_feed` passes everything received so far, at an address that may change between calls (a host that grows a mapping); every byte once passed must stay readable at that address until `cp_session_close`. A feed returns once the new bytes are chunked and their tasks queued. A failure is returned as soon as it is certain: for CSV a bad header at once, and invalid UTF-8 once every chunk before it is checked; for JSON invalid UTF-8 once every byte before it is checked. Any other JSON error waits for `cp_session_finish`, because invalid UTF-8 later on would outrank it. The session then stays failed.
 - **The host's callbacks.** `write` receives the file in order; `write(NULL, 0)` means *drop everything written so far*. `begin(columns, rows)` comes once, before the first byte that can no longer be dropped: from then on only internal failures (memory, the host, cancellation) can stop the conversion, so a host may start sending the file. `is_cancelled` is polled about every 50 ms. Every callback runs on the thread that made the current call.
-- **Schemas.** With `CP_SCHEMA_EXACT` the output holds exactly the given columns and types, and row groups are built and written while the input arrives. With `CP_SCHEMA_EXPECTED` the schema is a guess at every header column's inferred type (the host remembers the types of earlier uploads with the same header). Row groups are built with it while the input arrives, and every value is still observed for inference. If inference over the whole file agrees, the result is kept and `begin` follows the last byte almost at once. If not, the host is told to drop what it received and the file is converted again with the inferred types. **The output is always what inference alone would give.** Without a schema, inference runs while the input arrives, and the rows are built and streamed after the last byte.
+- **Schemas.** With `CP_SCHEMA_EXACT` the output holds exactly the given columns and types, and row groups are built and written while the input arrives; a JSON exact schema takes scalar types only. With `CP_SCHEMA_EXPECTED` the schema is a guess at every column's inferred type: for CSV the whole header in order, for JSON every top-level key in order of first appearance, with its type by name. The host remembers the types of earlier uploads with the same CSV header or the same first JSON record's keys. Row groups are built with the guess while the input arrives, and every value is still observed for inference. If inference over the whole file agrees, the result is kept and `begin` follows the last byte almost at once. If not, the host is told to drop what it received and the file is converted again with the inferred types. A JSON guess naming a type inference never gives (or nesting too deeply) is ignored. **The output is always what inference alone would give.** Without a schema, inference runs while the input arrives, and the rows are built and streamed after the last byte.
 - **Concurrency.** Sessions are independent and every call is thread-safe; a session is used by one thread at a time. All conversions share the one pool, and `cp_options.threads` caps how many of a conversion's tasks run at once (0 = no cap). The pool lives as long as the process, so the library must never be unloaded.
 - **Failure handling.** The library never aborts the process. Every allocation is checked, and running out of memory returns status 2. Internal sizes are checked for overflow, and the parser never reads outside the input.
 - **Exports.** The binaries export exactly these eight functions; `build.sh` fails if they export anything else.
@@ -78,15 +78,15 @@ Errors come from the earliest failing chunk, so a parallel parse reports exactly
 
 ### JSON
 
-`cp_convert_json` (`src/json.c`) follows the Rust engine's `json.rs` step for step, so that types, values and messages agree:
+A JSON session (`src/json.c`) follows the Rust engine's `json.rs` step for step, so that types, values and messages agree, and works on the bytes as they arrive:
 
-1. **UTF-8 and structure, in parallel.** One task per 1 MiB checks UTF-8 and summarises each 64 KiB block: its parity of unescaped quotes, and its change in bracket depth whether it starts inside or outside a string. Quotes count as escaped after an odd run of backslashes, as in simdjson, and the masks are built 64 bytes at a time with SSE2.
-2. **Chunks where Rust cuts them.** A serial pass over the block summaries gives every block's starting state. Chunk boundaries follow the Rust rule: the first top-level record end at least `len / (2 x workers)` bytes (1-16 MiB) after the previous boundary. The search rescans at most one block per boundary. On valid JSON the boundaries, and so the row groups, are the Rust engine's.
-3. **Inference.** One task per chunk parses every record with a strict reader that reports Rust's errors at Rust's offsets. The task records each position's shape: the kinds seen, a scalar type state, and fields in order of first appearance. The shapes merge in chunk order into one tree, which becomes the column types, with Rust's checks for empty keys and keys that differ only in case.
-4. **Build.** One task per chunk parses its records again and shreds them into leaf columns. Each value carries a Dremel repetition and definition level. A missing key, a null and an empty list each record the level at which the value stops. Values point into the input, except strings that had escapes. Every 122,880 records the task notes where each leaf's next row group starts.
+1. **UTF-8 and structure.** Each 1 MiB span is checked as UTF-8 once its bytes (and the three after it) have arrived, and each 64 KiB block of the records is summarised: its parity of unescaped quotes, and its change in bracket depth whether it starts inside or outside a string. Quotes count as escaped after an odd run of backslashes, as in simdjson, and the masks are built 64 bytes at a time with SSE2. A block is summarised for an escaped and an unescaped first byte (they differ only when it starts with a quote or backslash), so no block looks back at the bytes before it. Several tasks' worth of new bytes, such as a whole input, are scanned in parallel; a feed's megabyte is scanned on the calling thread.
+2. **Chunks where Rust cuts them, once certain.** The block summaries give every block's starting state, and a search resumed where the bytes ran out finds the boundaries by the Rust rule: the first top-level record end at least `target` bytes after the previous boundary, where `target` is `length / (2 x workers)` (1-16 MiB) for a known length and 4 MiB otherwise. A record end becomes a boundary only once it is certain to lie before the records' end: once a byte follows it (NDJSON), or something other than whitespace does (an array, whose end is its closing bracket). The boundaries therefore depend only on the bytes and the target, never on how the input arrived; on valid JSON they, and so the row groups, are the Rust engine's.
+3. **Inference.** As soon as a chunk's bytes are known to be valid UTF-8, one task parses every record with a strict reader that reports Rust's errors at Rust's offsets. The task records each position's shape: the kinds seen, a scalar type state, and fields in order of first appearance. The shapes merge in chunk order into one tree, which becomes the column types, with Rust's checks for empty keys and keys that differ only in case.
+4. **Build.** One task per chunk parses its records again and shreds them into leaf columns. Each value carries a Dremel repetition and definition level. A missing key, a null and an empty list each record the level at which the value stops. Values point into the input, except strings that had escapes. Every 122,880 records the task notes where each leaf's next row group starts. With an exact schema or expected types the chunks are built while the input arrives. A build with expected types also treats a key the types lack as a misfit, and a misfit drops what was built and written (`write(NULL, 0)`); otherwise the chunks are built after inference.
 5. **Encode and write.** One task per leaf column encodes all of a chunk's row groups. The calling thread writes them in order. The footer describes the schema tree: optional groups for structs, 3-level `LIST` groups (`<name> (LIST)` / `repeated group list` / `element`), and `path_in_schema` for each leaf.
 
-At most `workers + 2` chunks are built or waiting to be written at once. Every error is the one a serial parse would meet first, whatever the chunking: a chunk's error is reported only once every earlier chunk has parsed cleanly, which also means that chunk starts at a true record boundary. Definition levels are bytes. A schema nesting deeper than 255 levels (127 lists, or 255 objects) is rejected: DuckDB cannot read deeper levels, and fails in a way that invalidates the whole database.
+At most `workers + 2` chunks are built or waiting to be written at once. Every error is the one a serial parse of the whole input would meet first, whatever the chunking: invalid UTF-8 anywhere, then the layout (an array without its closing bracket, say), then the earliest chunk's error. A chunk's error is reported only once every earlier chunk has parsed cleanly, which also means that chunk starts at a true record boundary. Definition levels are bytes. A schema nesting deeper than 255 levels (127 lists, or 255 objects) is rejected: DuckDB cannot read deeper levels, and fails in a way that invalidates the whole database. Expected types are kept only when they equal the inferred tree, field names and order included.
 
 ### The CSV structural index
 
@@ -94,14 +94,14 @@ Records are parsed 64 bytes at a time: AVX2 (or SSE2 on older x64 CPUs) builds b
 
 ## Speed
 
-On the 4-core build container, a 196 MB NDJSON file (1 million records with ten fields: integers, decimals, dates, timestamps, strings, booleans) held in memory converts in 0.27 s (740 MB/s), against 0.58 s for the Rust library, and 0.83 s on one worker. It uses 63 MB of memory beyond the input (Rust 90 MB).
+On the 4-core build container, a 196 MB NDJSON file (1 million records with ten fields: integers, decimals, dates, timestamps, strings, booleans) held in memory converts in 0.27-0.28 s (700+ MB/s), against 0.49 s for the Rust library, and 0.83 s on one worker. It uses 63 MB of memory beyond the input (Rust 90 MB). Fed while it arrives over a 1 Gbit/s link, a 210 MB JSON upload is converted by the time its last byte arrives when its first record's keys were seen before, and about 0.2 s after it with inferred types ([README](../../README.md#performance)).
 
 The 500 MB benchmark CSV (3.9 million rows, 12 columns) held in memory converts in 1.06-1.10 s, 0.92 s with a correct expected schema (inference and building share one parse) and 0.79 s with an exact one. Fed while it arrives over a 1 Gbit/s link, the file is complete 0.95 s after the last byte with inferred types and about 0.02 s with a known schema. Peak memory is bounded by the window of row groups in flight, about 130 MB for this file. See the [README](../../README.md#performance) for the end-to-end numbers.
 
 ## Build
 
 ```sh
-./build.sh test        # 236,000+ unit checks under AddressSanitizer + UndefinedBehaviorSanitizer (clang)
+./build.sh test        # 1,149,000+ unit checks under AddressSanitizer + UndefinedBehaviorSanitizer (clang)
 ./build.sh native      # build/libcsvparquet.so for this machine
 ./build.sh fuzz        # libFuzzer harnesses: build/fuzz_csv and build/fuzz_json corpus/
 ./build.sh prebuilt    # win-x64 (MinGW-w64 GCC), win-arm64 and linux-x64 (Zig) into ../prebuilt/<rid>/
@@ -113,7 +113,7 @@ The 500 MB benchmark CSV (3.9 million rows, 12 columns) held in memory converts 
 
 ## Testing
 
-- **Unit tests.** `tests/test_main.c` and `tests/test_json.c` make 236,000+ checks under ASan and UBSan, and pass under ThreadSanitizer too. They cover:
+- **Unit tests.** `tests/test_main.c` and `tests/test_json.c` make 1,149,000+ checks under ASan and UBSan, and pass under ThreadSanitizer too. They cover:
   - inference, decimals and known hard double and float inputs;
   - temporal parsing and UTF-8;
   - whole conversions with 1 to 8 threads, including 300,000-row multi-chunk files;
@@ -129,15 +129,17 @@ The 500 MB benchmark CSV (3.9 million rows, 12 columns) held in memory converts 
     - the parallel block scan against a byte-at-a-time scan on 3,000 random inputs with 64-256-byte blocks;
     - 1,500 random documents, valid and broken, converted whole and in chunks of 1-64 bytes, which must agree;
     - nesting at the 255- and 512-level limits;
-    - a failing writer, cancellation, and five JSON conversions at once.
+    - a failing writer, cancellation, and five JSON conversions at once;
+    - **JSON sessions**: 25 inputs fed at every cut point and byte by byte, with chunks of 1, 8 and the default size, and 300 random documents fed in random pieces with random chunk sizes, in every schema mode (inference, an exact schema, the inferred types expected, and two kinds of wrong expected types), must give the whole-input conversion's status, message and Parquet bytes; a 3.7 MB document in random pieces with real block sizes too, where right expected types are never dropped and types disproved by the last record are dropped exactly once; invalid UTF-8 fails the very feed that completes its 1 MiB span, any other error only the finish; and the type-name rules for expected and exact schemas.
 - **Float parsing.** Checked bit for bit against Python's correctly rounded conversions on about 1.27 million generated literals. `test_csvparquet --double` and `--float` print the parsed bits of stdin lines for such comparisons.
 - **Fuzzing.** `tests/fuzz_csv.c` converts each input unchunked and in tiny chunks, and requires the same status, message, rows and types. With the same chunks, a session fed at pseudo-random cut points must give exactly the whole-input result, Parquet bytes included, as must sessions given the inferred types as an expected schema, and a wrong one. It also checks that the structural index parses every input like the scalar parser, and that a successful output is framed by `PAR1` with a well-formed Thrift footer. Optional runs inject a failing writer and cancellation. Fuzzing the session code found one race: a task of a dropped guess could free its segment after a rebuild had queued its chunk again; the task now lets go of everything before it reports itself done. After that fix: 1.2 million inputs in 40 minutes on two workers, then the run recorded below with the structural index.
-- **JSON fuzzing.** `tests/fuzz_json.c` converts each input whole and in tiny chunks and scan blocks (status and message must agree), checks the block scan against the byte-at-a-time rule, and checks a declared schema, a failing writer and cancellation. 14 minutes on three workers ran 5.1 million inputs without a failure.
+- **JSON fuzzing.** `tests/fuzz_json.c` converts each input whole and in tiny chunks and scan blocks (status and message must agree), checks the block scan against the byte-at-a-time rule, and checks a declared schema, a failing writer and cancellation. It also feeds each input to a session in pseudo-random pieces, with the chunked run's chunk size, and requires its status, message and Parquet bytes; then twice more with the inferred types expected, right and wrong. 14 minutes on three workers ran 5.1 million inputs without a failure before sessions; 20 minutes ran 1.6 million more with them.
 - **JSON against Rust.** Each test checked status, message, column types, and every value read back by DuckDB and by PyArrow (`native/csv-parquet-c` has no test dependency on Python; these ran in the build container):
   - 3,000 random documents: nested objects and lists, every scalar form, escapes, non-ASCII keys, mutations into invalid JSON, declared schemas and small row groups;
   - 1,500 more with the C engine forced into chunks of 1-333 bytes and scan blocks of 64 bytes and up;
   - multi-megabyte valid and broken inputs, split into chunks by both engines;
-  - a 196 MB NDJSON file, value for value.
+  - a 196 MB NDJSON file, value for value;
+  - sessions of both libraries, fed through their C ABIs in random pieces: 1,350 random documents and six multi-megabyte ones, each with no schema, the inferred types expected and wrong expected types, against the C library's whole conversion.
 - **Differential tests (CSV).** Randomized CSVs were converted by both libraries, mixing every type with dirty values, quoting, CRLF, empty fields and explicit schemas. Statuses, messages, schemas and every value agreed on 3,200 files. Both libraries also produce byte-identical Parquet to their previous versions on the 500 MB benchmark file.
 - **Statistics and DuckDB-WASM.** The min/max and null-count statistics of every column chunk were checked against the data of their row groups. DuckDB-WASM 1.4.3, the version the benchmark client bundles, read every type with exact values in headless Chromium. For JSON it read nested lists, structs, lists of structs, empty and null lists, and the 210 MB financial file exactly as it reads the Rust engine's files; that comparison included a checksum over every field.
-- **.NET tests.** The API tests run the accuracy suite against both engines. `CEngineTests` checks value-for-value equality with the Rust output, wide files, concurrent requests and identical error messages; `StreamingTests` covers compressed uploads, kept results with range requests, the schema cache and early failures on both engines.
+- **.NET tests.** The API tests run the accuracy suite against both engines. `CEngineTests` checks value-for-value equality with the Rust output, wide files, concurrent requests and identical error messages; `StreamingTests` covers compressed uploads, kept results with range requests, the schema cache (CSV headers and first JSON records) and early failures on both engines, for CSV and JSON.

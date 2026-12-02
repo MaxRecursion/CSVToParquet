@@ -12,28 +12,27 @@ mod columns;
 mod csv;
 mod host;
 mod json;
+mod json_session;
 mod pipeline;
 mod scalar;
 mod schema;
 mod session;
 
 use std::{
-    ffi::{CStr, c_char, c_void},
+    ffi::{CStr, c_char},
     fmt::Display,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
 };
 
 use serde::Deserialize;
 
 pub use host::Host;
-pub use session::Session;
-use host::{CancelFn, Output};
-use session::{Mode, Span};
+use json_session::JsonSession;
+use session::{CsvSession, Mode, Span};
 
 /// Bumped whenever an exported signature, a struct layout or the options/summary format changes.
-pub const ABI_VERSION: i32 = 3;
+pub const ABI_VERSION: i32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -86,39 +85,14 @@ impl From<std::io::Error> for Error {
     }
 }
 
-/// Cancellation as seen by the JSON converter. Only the calling thread invokes the host callback; worker threads read
-/// the flag it sets, so they never call back into the host runtime.
-pub(crate) struct Cancel {
-    callback: Option<CancelFn>,
-    context: *mut c_void,
-    flag: AtomicBool,
-}
-
-impl Cancel {
-    /// Asks the host whether the request was cancelled. Call from the calling thread only.
-    pub(crate) fn poll(&self) -> bool {
-        if !self.flag.load(Ordering::Relaxed) && self.callback.is_some_and(|f| unsafe { f(self.context) } != 0) {
-            self.flag.store(true, Ordering::Relaxed);
-        }
-        self.flag.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn check(&self) -> Result<(), Error> {
-        if self.poll() { Err(Error::cancelled()) } else { Ok(()) }
-    }
-
-    pub(crate) fn flag(&self) -> &AtomicBool {
-        &self.flag
-    }
-}
-
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Options {
     /// ZSTD level 1-22; 3 when absent.
     pub(crate) zstd_level: Option<i32>,
     /// Optional ordered `{ "column": "TYPE" }` object: with schemaMode "exact" (the default) the output holds exactly
-    /// these columns in this order; with "expected" (CSV only) it is a guess at every header column's inferred type.
+    /// these columns in this order; with "expected" it is a guess at every column's inferred type (for CSV the whole
+    /// header in order, for JSON every key in order of first appearance, nested types named as the summaries name them).
     pub(crate) schema: Option<serde_json::Map<String, serde_json::Value>>,
     /// "exact" or "expected".
     pub(crate) schema_mode: Option<String>,
@@ -126,8 +100,10 @@ pub(crate) struct Options {
     pub(crate) delimiter: Option<String>,
     /// Upper bound for rows per row group.
     pub(crate) max_row_group_rows: Option<usize>,
-    /// The input's length when known in advance (CSV sessions); only sizes the work units.
+    /// The input's length when known in advance (sessions); only sizes the work units.
     pub(crate) expected_length: Option<u64>,
+    /// Sessions: "csv" (the default) or "json".
+    pub(crate) format: Option<String>,
 }
 
 #[derive(Debug)]
@@ -195,41 +171,70 @@ pub(crate) fn session_options(options: &Options) -> Result<session::Options, Err
     })
 }
 
-/// Converts a whole input held in memory, writing the Parquet file through `host`.
-pub(crate) fn convert_bytes(data: Span, format: Format, options: &Options, host: Host) -> Result<Summary, Error> {
-    match format {
-        Format::Csv => {
-            let mut session = Session::open(session_options(options)?, data_len(&data));
-            session.finish(data, host)
+/// A JSON session's options, checked. An expected schema naming types inference never gives is ignored.
+pub(crate) fn json_options(options: &Options) -> Result<json_session::Options, Error> {
+    if options.delimiter.is_some() {
+        return Err(Error::options("a delimiter only applies to CSV"));
+    }
+    let writer = writer_config(options)?;
+    let mode = match options.schema_mode.as_deref() {
+        None | Some("exact") => Mode::Exact,
+        Some("expected") => Mode::Expected,
+        Some(_) => return Err(Error::options("schemaMode must be \"exact\" or \"expected\"")),
+    };
+    let schema = match &options.schema {
+        None => None,
+        Some(map) if mode == Mode::Expected => schema::parse_expected(map)?,
+        Some(map) => Some(schema::parse(map)?),
+    };
+    Ok(json_session::Options {
+        level: writer.level,
+        max_rows: writer.max_row_group_rows,
+        mode,
+        schema,
+        expected_length: options.expected_length.unwrap_or(0),
+    })
+}
+
+/// A conversion fed piece by piece: CSV or JSON. Used by one thread at a time.
+pub struct Session(SessionKind);
+
+enum SessionKind {
+    Csv(CsvSession),
+    Json(JsonSession),
+}
+
+impl Session {
+    pub(crate) fn open(options: &Options, hint: u64) -> Result<Session, Error> {
+        Ok(Session(match options.format.as_deref() {
+            None | Some("csv") => SessionKind::Csv(CsvSession::open(session_options(options)?, hint)),
+            Some("json") => SessionKind::Json(JsonSession::open(json_options(options)?, hint)),
+            Some(_) => return Err(Error::options("unknown input format")),
+        }))
+    }
+
+    pub(crate) fn feed(&mut self, data: Span, host: Host) -> Result<(), Error> {
+        match &mut self.0 {
+            SessionKind::Csv(s) => s.feed(data, host),
+            SessionKind::Json(s) => s.feed(data, host),
         }
-        Format::Json => {
-            if options.delimiter.is_some() {
-                return Err(Error::options("a delimiter only applies to CSV"));
-            }
-            if options.schema_mode.as_deref().is_some_and(|m| m != "exact") {
-                return Err(Error::options("an expected schema only applies to CSV"));
-            }
-            let writer = writer_config(options)?;
-            let schema = options.schema.as_ref().map(schema::parse).transpose()?;
-            let cancel = Cancel { callback: host.is_cancelled, context: host.context, flag: AtomicBool::new(false) };
-            cancel.check()?;
-            let output = Output::new();
-            output.set_host(Some(host));
-            let result = json::convert(span_bytes(&data), schema, &output, &writer, &cancel);
-            output.set_host(None);
-            let summary = result?;
-            cancel.check()?;
-            Ok(summary)
+    }
+
+    pub(crate) fn finish(&mut self, data: Span, host: Host) -> Result<Summary, Error> {
+        match &mut self.0 {
+            SessionKind::Csv(s) => s.finish(data, host),
+            SessionKind::Json(s) => s.finish(data, host),
         }
     }
 }
 
-fn data_len(data: &Span) -> u64 {
-    span_bytes(data).len() as u64
-}
-
-fn span_bytes(data: &Span) -> &[u8] {
-    data.slice()
+/// Converts a whole input held in memory, writing the Parquet file through `host`: a session fed once.
+pub(crate) fn convert_bytes(data: Span, format: Format, options: &Options, host: Host) -> Result<Summary, Error> {
+    let length = data.len() as u64;
+    match format {
+        Format::Csv => CsvSession::open(session_options(options)?, length).finish(data, host),
+        Format::Json => JsonSession::open(json_options(options)?, length).finish(data, host),
+    }
 }
 
 /// Writes `text` into the caller's buffer, NUL-terminated and cut at a character boundary.
@@ -338,7 +343,8 @@ pub unsafe extern "C" fn fp_convert_v3(
     report(result, message, capacity, |s| s.to_json(capacity))
 }
 
-/// Opens a CSV session with `options` (as for `fp_convert_v3`, plus `schemaMode` and `expectedLength`).
+/// Opens a session with `options` (as for `fp_convert_v3`, plus `format` ("csv", the default, or "json"),
+/// `schemaMode` and `expectedLength`).
 ///
 /// # Safety
 /// `options` null or a NUL-terminated string; `session` writable; a non-null `message` writable for `capacity`.
@@ -356,7 +362,7 @@ pub unsafe extern "C" fn fp_session_open(
     unsafe { *session = ptr::null_mut() };
     let result = guarded(|| {
         let options = unsafe { parse_options(options) }?;
-        Ok(Session::open(session_options(&options)?, 0))
+        Session::open(&options, 0)
     });
     report(result, message, capacity, |s| {
         unsafe { *session = Box::into_raw(Box::new(s)) };
@@ -430,6 +436,7 @@ pub unsafe extern "C" fn fp_session_close(session: *mut Session) {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+    use std::ffi::c_void;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use std::{
         fs,

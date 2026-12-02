@@ -214,6 +214,53 @@ The C library (`csvparquet`, ABI 4) now converts JSON as well, behind `POST /api
 - **Rust:** 30 tests.
 - **.NET:** 203 tests. `CEngineTests` now converts mixed and nested JSON through both routes, compares every row with DuckDB, and checks a declared schema and six error messages against the Rust route.
 
+## Follow-up: JSON while it uploads
+
+JSON uploads are now converted while they arrive, like CSV, on both engines: C ABI 5, Rust ABI 4 (crate 0.4.0). A JSON record shape seen before brings back its types, so a repeated upload is converted by the time its last byte arrives.
+
+**Changes**
+
+- **JSON sessions in both libraries.** `cp_session_open` takes `cp_options.format`, and `fp_session_open` a `"format":"json"` option; `cp_convert_json` and `fp_convert_v3` are now sessions fed once, so whole-input and streamed JSON share one code path. While the bytes arrive, a session:
+  - checks UTF-8 (C in 1 MiB spans, Rust incrementally with `simdutf8`);
+  - scans the structure;
+  - cuts chunks where the whole input would be cut;
+  - infers each chunk's shape on the pool;
+  - with an exact schema or expected types, also builds, encodes and writes the chunks.
+- **Cuts only once certain.** A boundary follows the first top-level record end at least `target` bytes after the previous one, as before. It is made only once it is certain to lie before the records' end: once any byte follows it (NDJSON), or anything but whitespace does (an array, whose end is its closing bracket). The cuts therefore depend on the bytes and the target alone. `target` comes from the expected length (`Content-Length` or `X-Uncompressed-Length`) exactly as for a whole input, so the file is the same byte for byte; with no length it is 4 MiB.
+- **Error order kept.** Invalid UTF-8 anywhere outranks the layout, which outranks the earliest chunk's error. Invalid UTF-8 is therefore answered as soon as everything before it is checked, and every other JSON error at the end.
+- **Expected JSON types.** The schema's types are passed by name as the summaries write them, nested ones included (`STRUCT("a" BIGINT, "tags" VARCHAR[])`, a new `cp_column_spec.type` in C), and parsed strictly. A name the parser does not know makes the guess unusable, and the conversion infers as if none were given. A build with expected types treats a key the types lack, or a value that does not fit, as a misfit. A misfit drops what was written (`write(NULL, 0)`) and leaves inference to finish alone. At the end the guess is kept only if it equals the inferred tree, field order included.
+- **Host.** Every ZSTD route now runs one session loop, fed every MiB. JSON types are remembered under the top-level keys of the first record, read with `Utf8JsonReader` from the spool's first bytes, so a JSON array and NDJSON with the same first record share an entry. `X-Parquet-Schema-Cache` now applies to JSON too.
+
+**Defects found and fixed**
+
+- **C: quadratic structural scan on long runs of backslashes.** Each 64 KiB block looked back over the run of backslashes before it to learn whether its first byte was escaped. A JSON string of escaped backslashes therefore cost time quadratic in its length: 0.09, 0.23 and 0.75 s for 8, 16 and 32 MB, which projects to minutes of CPU for a 500 MB upload. Blocks are now summarised for both escape states (only those starting with a quote or backslash need the second pass), and the states are chained in order: 0.03, 0.07 and 0.14 s.
+- **Host: the byte-order mark was never stripped from schema-cache keys.** In C#, `"\xEF\xBB\xBF"u8` is six bytes (each `\xNN` is a UTF-16 character), not the three of the mark. CSV keys therefore included the mark, which was harmless. JSON keys would have failed to parse, so a JSON upload with a mark would never have been cached. It is now `"\uFEFF"u8`, with a test.
+- **Rust: a rare false "conversion stalled".** A task stopped counting as outstanding before it bumped the event counter. A driver that looked in between saw no outstanding task and no new event, and failed the conversion with an internal error. It surfaced in an early run of the new session tests, and 40 runs passed after the fix. The CSV session had the same window. Both drivers now note the outstanding count before looking at results, as the C driver already did.
+
+**Results (4 cores, end to end over HTTP)**
+
+| 210 MB JSON array | Rust route | C route |
+|---|---:|---:|
+| Loopback, previous release (best of seven) | 0.82 s | 0.50 s |
+| Loopback, types inferred | 0.56 s | 0.43 s |
+| Loopback, first record seen before | 0.54 s | **0.36 s** |
+| 1 Gbit/s, previous release | 2.23 s | 1.94 s |
+| 1 Gbit/s, types inferred | 1.99 s | 1.85 s |
+| 1 Gbit/s, first record seen before (the upload alone takes about 1.65 s) | **1.66 s** | **1.65 s** |
+
+- **Same output.** The C library writes the same bytes as before for whole inputs, CSV and JSON. So does the C route, fed while the body arrives, with inferred or remembered types. The Rust route's bytes equal the Rust library's whole-input output.
+- **Library alone.** C is unchanged at 0.28 s for the 196 MB NDJSON file. Rust takes 0.49 s, down from 0.58 s.
+
+**Verification**
+
+- **C unit tests:** 1,149,901 checks under ASan and UBSan, and clean under TSan. JSON sessions are fed at every cut point and byte by byte: 25 inputs with three chunk sizes, then 300 random documents in random pieces. Each runs in five schema modes: inference, exact, the inferred types expected, and two wrong guesses. Each must match the whole-input conversion's status, message and Parquet bytes, as must a 3.7 MB document in random pieces with real block sizes. Further checks:
+  - a guess disproved by the last record is dropped exactly once;
+  - invalid UTF-8 fails exactly the feed that completes its span.
+- **JSON fuzzer:** it now also feeds each input to a session in pseudo-random pieces, and again with right and wrong expected types, requiring the same status, message and bytes as the chunked conversion. 1.62 million inputs in 20 minutes, without a failure.
+- **Against each other:** both libraries' sessions were fed through their C ABIs in random pieces. The corpus was 1,350 random documents (valid and broken, nested, escaped, declared schemas) and six multi-megabyte ones, with no schema, right and wrong expected types. Status, message, types and every value agreed, with each other and with C's whole conversion.
+- **Rust:** 35 tests, including the boundary scan against a byte-at-a-time rule on 4,000 random inputs, JSON sessions fed at every cut point and byte by byte in every schema mode, megabytes in random pieces, certain errors, and the type-name parser.
+- **.NET:** 210 tests. New `StreamingTests` cover remembered JSON schemas on both routes: miss, hit with identical bytes, NDJSON sharing the entry, and stale with inference's output. They also cover early invalid UTF-8, late errors winning, and the JSON cache key.
+
 ## Not verified here, and follow-ups
 
 - The Windows DLLs, Rust and C, were cross-compiled and inspected but not executed (Wine does not run in the build container), so the C library's Win32 threading code and both libraries' processor-group placement have only been compiled. Run `dotnet test -c Release` on the Windows/IIS host once.

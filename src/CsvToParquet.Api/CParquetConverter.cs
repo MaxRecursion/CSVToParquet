@@ -11,11 +11,11 @@ namespace CsvToParquet.Api;
 /// library.
 /// </summary>
 /// <remarks>
-/// <para>CSV conversions are sessions fed while the upload arrives: the library chunks, validates and type-checks what
-/// has arrived (and with a known schema builds row groups) on its pool, and finishes once the last byte is in. JSON is
-/// converted once the upload is complete. The library does no file I/O: the spooled upload is memory-mapped, and the
-/// Parquet bytes come back through callbacks. It never terminates the process: every failure, out-of-memory included,
-/// comes back as a status code and a message.</para>
+/// <para>Conversions are sessions fed while the upload arrives: the library chunks, validates and type-checks what
+/// has arrived (and with a known or remembered schema builds row groups) on its pool, and finishes once the last byte is
+/// in. The library does no file I/O: the spooled upload is memory-mapped, and the Parquet bytes come back through
+/// callbacks. It never terminates the process: every failure, out-of-memory included, comes back as a status code and a
+/// message.</para>
 /// <para>Every conversion runs on the library's one process-wide worker pool, started here at start-up with
 /// <c>Conversion:NativeThreads</c> workers (0 = one per logical processor, in every processor group on Windows).</para>
 /// <para>The library is loaded once at start-up, and a missing library or one built for another ABI version fails the
@@ -23,7 +23,7 @@ namespace CsvToParquet.Api;
 /// </remarks>
 internal sealed unsafe class CParquetConverter : INativeEngine
 {
-    public const int ExpectedAbiVersion = 4;
+    public const int ExpectedAbiVersion = 5;
 
     /// <summary><c>cp_column_spec</c></summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -34,6 +34,7 @@ internal sealed unsafe class CParquetConverter : INativeEngine
         public int Precision;
         public int Scale;
         public int Reserved;
+        public byte* Type; // JSON: the type by name, nested ones included; Kind, Precision and Scale are then ignored
     }
 
     /// <summary><c>cp_options</c></summary>
@@ -49,6 +50,8 @@ internal sealed unsafe class CParquetConverter : INativeEngine
         public int SchemaMode;
         public ColumnSpec* Schema;
         public long ExpectedLength;
+        public int Format; // CP_FORMAT_CSV 0 or CP_FORMAT_JSON 1 (cp_session_open)
+        public int Reserved;
     }
 
     /// <summary>The column kinds of <c>enum cp_kind</c>, by DuckDB type name.</summary>
@@ -75,7 +78,6 @@ internal sealed unsafe class CParquetConverter : INativeEngine
     private readonly delegate* unmanaged[Cdecl]<nint, byte*, ulong, NativeHost*, byte*, nuint, int> _feed;
     private readonly delegate* unmanaged[Cdecl]<nint, byte*, ulong, NativeHost*, byte*, nuint, int> _finish;
     private readonly delegate* unmanaged[Cdecl]<nint, void> _close;
-    private readonly delegate* unmanaged[Cdecl]<byte*, ulong, Options*, NativeHost*, byte*, nuint, int> _convertJson;
 
     public string Name => "c";
 
@@ -108,8 +110,6 @@ internal sealed unsafe class CParquetConverter : INativeEngine
         _feed = (delegate* unmanaged[Cdecl]<nint, byte*, ulong, NativeHost*, byte*, nuint, int>)NativeLibrary.GetExport(library, "cp_session_feed");
         _finish = (delegate* unmanaged[Cdecl]<nint, byte*, ulong, NativeHost*, byte*, nuint, int>)NativeLibrary.GetExport(library, "cp_session_finish");
         _close = (delegate* unmanaged[Cdecl]<nint, void>)NativeLibrary.GetExport(library, "cp_session_close");
-        _convertJson = (delegate* unmanaged[Cdecl]<byte*, ulong, Options*, NativeHost*, byte*, nuint, int>)
-            NativeLibrary.GetExport(library, "cp_convert_json");
         var configure = (delegate* unmanaged[Cdecl]<int, int>)NativeLibrary.GetExport(library, "cp_configure");
         Threads = configure(settings.NativeThreads);
         logger.LogInformation("C Parquet converter ready: {Path}, {Threads} worker threads", LibraryPath, Threads);
@@ -117,10 +117,13 @@ internal sealed unsafe class CParquetConverter : INativeEngine
 
     /// <summary>Opens a session. The schema is validated here, before any upload byte is read.</summary>
     /// <exception cref="NativeConversionException">400 for an unsupported type or an impossible DECIMAL.</exception>
-    public ICsvSession Open(CsvSessionOptions settings)
+    public INativeSession Open(SessionOptions settings)
     {
-        using var schema = new PinnedSchema(settings.Schema);
-        var options = schema.Options(settings.Level, settings.Delimiter, settings.Mode, settings.ExpectedLength);
+        var json = settings.Format == NativeInputFormat.Json;
+        // remembered JSON types go by name (nested ones included); the library parses them, and ignores any it cannot
+        using var schema = new PinnedSchema(settings.Schema, byName: json && settings.Mode == SchemaMode.Expected);
+        var options = schema.Options(settings.Level, json ? '\0' : settings.Delimiter, settings.Mode, settings.ExpectedLength,
+            json ? 1 : 0);
         var message = new byte[NativeStatus.MessageCapacity];
         nint session;
         int status;
@@ -130,45 +133,39 @@ internal sealed unsafe class CParquetConverter : INativeEngine
         return new Session(this, session, message);
     }
 
-    public NativeConversionResult ConvertJson(byte* data, ulong length, int level,
-        IReadOnlyCollection<KeyValuePair<string, string>>? schema, HostBinding host)
-    {
-        using var pinned = new PinnedSchema(schema);
-        var options = pinned.Options(level, '\0', SchemaMode.Exact, 0); // JSON takes no delimiter and only an exact schema
-        var message = new byte[NativeStatus.MessageCapacity];
-        var native = host.Host;
-        int status;
-        fixed (byte* text = message)
-            status = _convertJson(data, length, &options, &native, text, (nuint)message.Length);
-        var detail = NativeStatus.Text(message);
-        NativeStatus.ThrowIfFailed(status, detail, host, "C Parquet");
-        return NativeConversionResult.Parse(detail);
-    }
-
-    /// <summary>A schema as <c>cp_column_spec</c> entries, pinned (names included) until disposed.</summary>
+    /// <summary>A schema as <c>cp_column_spec</c> entries, pinned (names included) until disposed. The library copies
+    /// what it needs when the session opens.</summary>
     private sealed class PinnedSchema : IDisposable
     {
-        private readonly GCHandle[] _names;
+        private readonly List<GCHandle> _strings = [];
         private GCHandle _specs;
 
+        /// <param name="byName">Pass each type as its name instead of parsing it here.</param>
         /// <exception cref="NativeConversionException">400 for an unsupported type or an impossible DECIMAL.</exception>
-        public PinnedSchema(IReadOnlyCollection<KeyValuePair<string, string>>? schema)
+        public PinnedSchema(IReadOnlyCollection<KeyValuePair<string, string>>? schema, bool byName)
         {
-            var specs = schema is null ? [] : ParseSchema(schema);
-            _names = new GCHandle[specs.Length];
-            var native = new ColumnSpec[specs.Length];
+            var native = new ColumnSpec[schema?.Count ?? 0];
             try
             {
-                for (var i = 0; i < specs.Length; i++)
+                if (schema is not null && byName)
                 {
-                    _names[i] = GCHandle.Alloc(specs[i].Name, GCHandleType.Pinned);
-                    native[i] = new ColumnSpec
+                    var i = 0;
+                    foreach (var (name, type) in schema)
+                        native[i++] = new ColumnSpec { Name = Pin(NativeStatus.Utf8(name)), Type = Pin(NativeStatus.Utf8(type)) };
+                }
+                else if (schema is not null)
+                {
+                    var specs = ParseSchema(schema);
+                    for (var i = 0; i < specs.Length; i++)
                     {
-                        Name = (byte*)_names[i].AddrOfPinnedObject(),
-                        Kind = specs[i].Kind,
-                        Precision = specs[i].Precision,
-                        Scale = specs[i].Scale
-                    };
+                        native[i] = new ColumnSpec
+                        {
+                            Name = Pin(specs[i].Name),
+                            Kind = specs[i].Kind,
+                            Precision = specs[i].Precision,
+                            Scale = specs[i].Scale
+                        };
+                    }
                 }
 
                 _specs = GCHandle.Alloc(native, GCHandleType.Pinned);
@@ -179,12 +176,19 @@ internal sealed unsafe class CParquetConverter : INativeEngine
                 throw;
             }
 
-            Count = specs.Length;
+            Count = native.Length;
         }
 
         public int Count { get; }
 
-        public Options Options(int level, char delimiter, SchemaMode mode, long expectedLength) => new()
+        private byte* Pin(byte[] text)
+        {
+            var handle = GCHandle.Alloc(text, GCHandleType.Pinned);
+            _strings.Add(handle);
+            return (byte*)handle.AddrOfPinnedObject();
+        }
+
+        public Options Options(int level, char delimiter, SchemaMode mode, long expectedLength, int format) => new()
         {
             StructSize = sizeof(Options),
             ZstdLevel = level,
@@ -193,18 +197,19 @@ internal sealed unsafe class CParquetConverter : INativeEngine
             SchemaCount = Count,
             SchemaMode = (int)mode,
             Schema = Count > 0 ? (ColumnSpec*)_specs.AddrOfPinnedObject() : null,
-            ExpectedLength = Math.Max(expectedLength, 0)
+            ExpectedLength = Math.Max(expectedLength, 0),
+            Format = format
         };
 
         public void Dispose()
         {
-            foreach (var name in _names)
-                if (name.IsAllocated) name.Free();
+            foreach (var handle in _strings)
+                if (handle.IsAllocated) handle.Free();
             if (_specs.IsAllocated) _specs.Free();
         }
     }
 
-    private sealed class Session(CParquetConverter library, nint handle, byte[] message) : ICsvSession
+    private sealed class Session(CParquetConverter library, nint handle, byte[] message) : INativeSession
     {
         private nint _handle = handle;
 

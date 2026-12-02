@@ -18,13 +18,14 @@ namespace CsvToParquet.Api;
 /// the same routes under <c>/api/convert/c/</c> converted by the native C library.
 /// </summary>
 /// <remarks>
-/// <para>CSV is converted while it is uploaded: the body is spooled to a memory-mapped file that a native session reads
-/// as it grows, chunking, validating and type-checking it (and, with a known schema, encoding it) on the library's pool.
-/// Once the last byte is in, a conversion slot is taken for what is left.</para>
+/// <para>CSV and JSON are converted while they are uploaded: the body is spooled to a memory-mapped file that a native
+/// session reads as it grows, chunking, validating and type-checking it (and, with a known schema, encoding it) on the
+/// library's pool. Once the last byte is in, a conversion slot is taken for what is left.</para>
 /// <para>The Parquet file streams back from the moment the library knows it can no longer fail because of the data,
 /// while later row groups are still being encoded; <c>keep=true</c> instead keeps it for range reads under
 /// <c>/api/results/{id}</c>. Bodies may be compressed with <c>Content-Encoding: gzip</c>, <c>deflate</c> or <c>br</c>.
-/// A CSV header seen before brings back the types last written for it (<see cref="SchemaCache"/>).</para>
+/// A CSV header, or a first JSON record's keys, seen before brings back the types last written for it
+/// (<see cref="SchemaCache"/>).</para>
 /// </remarks>
 internal static class NativeConversionEndpoints
 {
@@ -36,7 +37,7 @@ internal static class NativeConversionEndpoints
     private const int MaxSchemaHeaderLength = 8 * 1024;
     private const int SpoolBufferSize = 1024 * 1024;
 
-    /// <summary>Bytes a CSV session is fed at a time while the upload arrives.</summary>
+    /// <summary>Bytes a session is fed at a time while the upload arrives.</summary>
     private const long FeedStep = 1024 * 1024;
 
     /// <summary>Response headers a browser client (the Blazor app) may read when CORS is enabled.</summary>
@@ -417,10 +418,7 @@ internal static class NativeConversionEndpoints
             spool = new UploadSpool(stem + ".input", job.ExpectedLength);
             output = new ParquetOutputFile(stem + ".parquet");
             var (spooled, written) = (spool, output);
-            run = Task.Factory.StartNew(
-                () => job.Format == NativeInputFormat.Json
-                    ? RunJson(engine, spooled, written, slots, job, ct)
-                    : RunCsv(engine, spooled, written, slots, cache, job, ct),
+            run = Task.Factory.StartNew(() => RunSession(engine, spooled, written, slots, cache, job, ct),
                 CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
             try
@@ -431,8 +429,8 @@ internal static class NativeConversionEndpoints
             }
             catch (SpoolStoppedException)
             {
-                // The conversion failed while the upload arrived, and its failure is final (a bad header, or invalid
-                // UTF-8 with everything before it checked): answer it without spooling the rest.
+                // The conversion failed while the upload arrived, and its failure is final (a bad CSV header, or
+                // invalid UTF-8 with everything before it checked): answer it without spooling the rest.
                 var failure = await FailureOf(run);
                 await DrainAsync(http);
                 throw failure;
@@ -565,10 +563,12 @@ internal static class NativeConversionEndpoints
             $"upload;dur={Stopwatch.GetElapsedTime(start, uploaded).TotalMilliseconds:F1}, queue;dur={queued:F1}, convert;dur={converting:F1}");
     }
 
-    /// <summary>The CSV session: fed while the upload arrives, finished in a conversion slot.</summary>
-    private static unsafe NativeRun RunCsv(INativeEngine engine, UploadSpool spool, ParquetOutputFile output,
+    /// <summary>The session: fed while the upload arrives, finished in a conversion slot. Without a schema, types
+    /// remembered for the upload's CSV header or first JSON record's keys are expected (<see cref="SchemaCache"/>).</summary>
+    private static unsafe NativeRun RunSession(INativeEngine engine, UploadSpool spool, ParquetOutputFile output,
         ParquetConverter slots, SchemaCache cache, NativeJob job, CancellationToken ct)
     {
+        var json = job.Format == NativeInputFormat.Json;
         try
         {
             string? key = null;
@@ -578,7 +578,11 @@ internal static class NativeConversionEndpoints
                 for (long want = 64 * 1024; ; )
                 {
                     var (pointer, length, complete) = spool.WaitForData(want, ct);
-                    key = SchemaCache.KeyOf(spool.Bytes(pointer, length), job.Delimiter, complete, out var needMore);
+                    var prefix = spool.Bytes(pointer, length);
+                    bool needMore;
+                    key = json
+                        ? SchemaCache.JsonKeyOf(prefix, complete, out needMore)
+                        : SchemaCache.KeyOf(prefix, job.Delimiter, complete, out needMore);
                     if (!needMore) break;
                     want = Math.Max(length + 1, length * 2);
                 }
@@ -586,11 +590,13 @@ internal static class NativeConversionEndpoints
                 if (key is not null) guess = cache.Get(key);
             }
 
+            // a name or type holding NUL cannot reach a library through a C string: such a guess is not used
+            if (guess is not null && guess.Any(c => c.Name.Contains('\0') || c.Type.Contains('\0'))) guess = null;
             output.Guess = guess;
             output.CacheKnown = key is not null;
             var schema = job.Schema?.ToList() ?? guess?.Select(c => KeyValuePair.Create(c.Name, c.Type)).ToList();
-            var options = new CsvSessionOptions(job.Level, job.Delimiter, schema,
-                job.Schema is null && guess is not null ? SchemaMode.Expected : SchemaMode.Exact, job.ExpectedLength);
+            var options = new SessionOptions(json ? NativeInputFormat.Json : NativeInputFormat.Csv, job.Level, job.Delimiter,
+                schema, job.Schema is null && guess is not null ? SchemaMode.Expected : SchemaMode.Exact, job.ExpectedLength);
             using var binding = new HostBinding(output, ct);
             using var session = engine.Open(options);
             long fed = 0;
@@ -617,32 +623,6 @@ internal static class NativeConversionEndpoints
                     fed = length;
                 }
             }
-        }
-        catch (Exception ex)
-        {
-            output.Fail(ex);
-            spool.Stop(ex);
-            throw;
-        }
-    }
-
-    /// <summary>A JSON upload, converted once it is complete.</summary>
-    private static unsafe NativeRun RunJson(INativeEngine engine, UploadSpool spool, ParquetOutputFile output,
-        ParquetConverter slots, NativeJob job, CancellationToken ct)
-    {
-        try
-        {
-            var (pointer, length, _) = spool.WaitForData(long.MaxValue, ct);
-            using var binding = new HostBinding(output, ct);
-            NativeConversionResult? result = null;
-            var timings = slots.RunInConversionSlotAsync(() =>
-            {
-                output.SlotAt = Stopwatch.GetTimestamp();
-                result = engine.ConvertJson((byte*)pointer, (ulong)length, job.Level, job.Schema, binding);
-                return Task.CompletedTask;
-            }, ct).GetAwaiter().GetResult() ?? throw new ServerBusyException();
-            output.Complete();
-            return new NativeRun(result!, timings, output.SlotAt);
         }
         catch (Exception ex)
         {

@@ -57,7 +57,7 @@ fn key_encode(first: usize) -> u64 {
     (first as u64) << 1
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -80,16 +80,16 @@ impl Span {
         if ptr.is_null() || len == 0 { Self { ptr: NonNull::<u8>::dangling().as_ptr(), len: 0 } } else { Self { ptr, len } }
     }
 
-    pub(crate) fn slice(&self) -> &[u8] {
-        self.bytes()
+    pub(crate) fn len(&self) -> usize {
+        self.len
     }
 
-    fn bytes<'a>(&self) -> &'a [u8] {
+    pub(crate) fn bytes<'a>(&self) -> &'a [u8] {
         // SAFETY: see `new`; every reader is a task of the session or the session itself.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
-    fn sub(&self, start: usize, end: usize) -> Span {
+    pub(crate) fn sub(&self, start: usize, end: usize) -> Span {
         Span { ptr: self.bytes()[start..end].as_ptr(), len: end - start }
     }
 }
@@ -571,8 +571,8 @@ enum Until {
     Written,
 }
 
-/// A conversion fed piece by piece. Used by one thread at a time.
-pub struct Session {
+/// A CSV conversion fed piece by piece. Used by one thread at a time.
+pub(crate) struct CsvSession {
     sh: Arc<Shared>,
     output: Arc<Output>,
     level: i32,
@@ -657,8 +657,8 @@ thread_local! {
     pub(crate) static TEST_WINDOW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-impl Session {
-    pub(crate) fn open(options: Options, hint: u64) -> Session {
+impl CsvSession {
+    pub(crate) fn open(options: Options, hint: u64) -> CsvSession {
         let workers = pipeline::threads().max(1);
         let groups = (4 + workers / 4).min(16);
         #[allow(unused_mut)]
@@ -686,7 +686,7 @@ impl Session {
             chunks_done: AtomicUsize::new(0),
             count_left: AtomicUsize::new(0),
         });
-        Session {
+        CsvSession {
             sh,
             output: Output::new(),
             level: options.level,
@@ -1346,6 +1346,9 @@ impl Session {
     fn drive(&mut self, until: Until) -> Result<(), Error> {
         loop {
             let seen = self.events();
+            // tasks publish their results before they stop counting as outstanding: with none outstanding now,
+            // whatever they left is seen below
+            let busy = self.outstanding();
             let mut progress = false;
             self.poll_cancel();
             if self.sh.abort.load(Ordering::Acquire) {
@@ -1383,7 +1386,7 @@ impl Session {
                 }
             }
             if !progress {
-                if self.outstanding() == 0 && self.events() == seen {
+                if busy == 0 && self.outstanding() == 0 {
                     return Err(Error::internal("internal error: the conversion stalled"));
                 }
                 self.wait_some(seen);
@@ -1456,7 +1459,7 @@ fn make_plan(width: usize, fields: Vec<(usize, Field)>) -> Plan {
     Plan { schema: Arc::new(Schema::new(fields.into_iter().map(|(_, f)| f).collect::<Vec<_>>())), target, width }
 }
 
-impl Drop for Session {
+impl Drop for CsvSession {
     /// Stops the tasks and waits until none is queued or running: they read the input and the session's state.
     fn drop(&mut self) {
         self.sh.abort.store(true, Ordering::Release);
@@ -1478,7 +1481,7 @@ impl Drop for Session {
 #[cfg(test)]
 pub(crate) fn chunk_bounds(body: &[u8], block: usize) -> Vec<usize> {
     TEST_BLOCK.with(|b| b.set(block));
-    let mut s = Session::open(
+    let mut s = CsvSession::open(
         Options { delimiter: b',', level: 1, max_rows: 1, mode: Mode::Infer, schema: None, expected_length: 0 },
         0,
     );
@@ -1524,7 +1527,7 @@ mod tests {
         let options: crate::Options = serde_json::from_str(options).unwrap();
         let mut r = Received::default();
         let host = host_for(&mut r);
-        let mut session = Session::open(session_options(&options).unwrap(), 0);
+        let mut session = CsvSession::open(session_options(&options).unwrap(), 0);
         let mut copies: Vec<Vec<u8>> = Vec::new();
         let mut early = None;
         for &cut in cuts {
@@ -1738,7 +1741,7 @@ mod tests {
         let mut r = Received::default();
         let host = host_for(&mut r);
         let feed_once = |data: &[u8]| {
-            let mut s = Session::open(session_options(&options).unwrap(), 0);
+            let mut s = CsvSession::open(session_options(&options).unwrap(), 0);
             s.feed(unsafe { Span::new(data.as_ptr(), data.len()) }, host).map_err(|e| e.message)
         };
         assert!(feed_once(b"\xff\xfea").unwrap_err().contains("UTF-16"));
@@ -1750,7 +1753,7 @@ mod tests {
         for _ in 0..2000 {
             bad.extend_from_slice(b"2,3\n");
         }
-        let mut s = Session::open(session_options(&options).unwrap(), 0);
+        let mut s = CsvSession::open(session_options(&options).unwrap(), 0);
         let mut result = Ok(());
         for _ in 0..2000 {
             result = s.feed(unsafe { Span::new(bad.as_ptr(), bad.len()) }, host);
@@ -1763,11 +1766,11 @@ mod tests {
         assert!(e.message.contains("not valid UTF-8 at line 2"), "{}", e.message);
         TEST_BLOCK.with(|b| b.set(0));
         // a session dropped with work queued stops its tasks first
-        let mut s = Session::open(session_options(&options).unwrap(), 0);
+        let mut s = CsvSession::open(session_options(&options).unwrap(), 0);
         let half = &bad[..bad.len() / 2];
         s.feed(unsafe { Span::new(half.as_ptr(), half.len()) }, host).unwrap();
         drop(s);
-        let mut s = Session::open(session_options(&options).unwrap(), 0);
+        let mut s = CsvSession::open(session_options(&options).unwrap(), 0);
         s.feed(unsafe { Span::new(bad.as_ptr(), 8) }, host).unwrap();
         let shorter = s.feed(unsafe { Span::new(bad.as_ptr(), 4) }, host).unwrap_err();
         assert_eq!(shorter.kind, Kind::BadOptions);

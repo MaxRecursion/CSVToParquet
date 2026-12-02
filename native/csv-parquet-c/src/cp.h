@@ -351,6 +351,19 @@ void cp_job_wait_locked(cp_job *job, unsigned ms);
 int cp_validate_options(const cp_options *o, int json, cp_error *err); /* 0, or -1 with err set */
 void cp_set_message(char *message, size_t cap, const char *text, size_t n); /* NUL-terminated, cut at a character */
 
+/* Every session starts with its format, so that the cp_session_* entry points (csv.c) can tell CSV from JSON. */
+typedef struct cp_session_head {
+    int32_t format; /* CP_FORMAT_* */
+} cp_session_head;
+
+/* JSON sessions (json.c); `hint` is the expected input length when the options give none (0: unknown). */
+int cp_json_open(const cp_options *o, uint64_t hint, cp_session **out, cp_error *err);
+int32_t cp_json_feed(cp_session *s, const uint8_t *data, uint64_t length, const cp_host *host, char *message,
+                     size_t message_capacity);
+int32_t cp_json_finish(cp_session *s, const uint8_t *data, uint64_t length, const cp_host *host, char *message,
+                       size_t message_capacity);
+void cp_json_close(cp_session *s);
+
 #ifdef CP_TESTING
 extern size_t cp_testing_chunk_target; /* non-zero: chunk size in bytes, for tests only */
 extern size_t cp_testing_window_bytes; /* non-zero: bytes in flight while building, for tests only */
