@@ -12,9 +12,106 @@ An internal ASP.NET Core 10 minimal API that converts CSV, Base64 CSV and JSON u
 
 The same routes also run on a **C engine**: `/api/convert/c/csv-to-zstd-parquet`, `/api/convert/c/base64-csv-to-zstd-parquet` and `/api/convert/c/json-to-zstd-parquet`. They are served by `csvparquet.dll`, a dependency-free C11 port of the Rust library, and produce the same types, values and error messages ([details](#c-engine)).
 
+New to the project? [Architecture](#architecture) explains how the pieces fit together.
+
 The original routes `POST /api/convert` (CSV) and `POST /api/convert/json-to-parquet` remain and use [DuckDB](https://duckdb.org): one `COPY` per request on a shared warm DuckDB instance, with a configurable codec. DuckDB types decimals and integers beyond 64 bits as `DOUBLE`, so prefer the ZSTD routes when exact numbers matter.
 
 The DuckDB routes spool the upload to a temp file, convert it on a dedicated thread (never a thread-pool thread), and stream the Parquet back from disk with `Content-Length`. The ZSTD routes convert on a dedicated thread while the upload is spooled, and stream the Parquet from the moment it can no longer fail because of the data, while later row groups are still being written. Both delete their files when the response ends. Requests are served in parallel: `MaxConcurrentRequests` caps how many are admitted and `MaxConcurrentConversions` caps how many convert at once; the rest queue. A client that disconnects has its conversion cancelled.
+
+## Architecture
+
+This section explains how the pieces fit together, in plain terms; the rest of this README has the details.
+
+### The big picture
+
+A browser app (Blazor WebAssembly) needs to query large tables of financial data. Sending that data as CSV or JSON is slow, and it loses the types: is `00501` a number? Is `12.50` exactly twelve and a half? **Parquet** is a compact, column-by-column file format that stores exact types, and **DuckDB-WASM** runs SQL on a Parquet file right inside the browser.
+
+This project is the converter in the middle: a web service that receives CSV or JSON and sends back a Parquet file.
+
+```mermaid
+flowchart LR
+    client["Browser app (Blazor WebAssembly)<br/>or any HTTP client"]
+    subgraph server["CsvToParquet.Api on IIS"]
+        routes["Routes and checks<br/>size, type, disk, queue"]
+        spool["Upload spool<br/>memory-mapped temp file"]
+        rust["Rust engine<br/>finance_parquet"]
+        c["C engine<br/>csvparquet"]
+        duck["DuckDB<br/>original routes"]
+        out["Parquet file"]
+        keep["Kept results<br/>/api/results"]
+    end
+    wasm["DuckDB-WASM<br/>SQL in the browser"]
+    client -->|"CSV, JSON or Base64, optionally gzip"| routes
+    routes --> spool
+    spool --> rust
+    spool --> c
+    routes --> duck
+    rust --> out
+    c --> out
+    duck --> out
+    out -->|"streamed back"| client
+    out -->|"keep=true"| keep
+    keep -->|"HTTP range reads"| wasm
+    client -->|"loads the Parquet"| wasm
+```
+
+### The pieces
+
+| Piece | Where | What it does |
+|---|---|---|
+| Web API | `src/CsvToParquet.Api` | The ASP.NET Core 10 minimal API that IIS hosts. It receives uploads, checks them, runs a converter and returns the Parquet file. |
+| Rust engine | `native/finance-parquet` | The default converter, behind the `*-to-zstd-parquet` routes. A Rust library, loaded as `finance_parquet.dll`. |
+| C engine | `native/csv-parquet-c` | A second converter with the same output, behind the `/api/convert/c/...` routes. A C11 library (`csvparquet.dll`) whose only dependency is zstd. |
+| Prebuilt binaries | `native/prebuilt/<platform>` | Both engines compiled for Windows x64 and ARM64 and for Linux x64, and copied into the publish folder, so building and deploying need only the .NET SDK. |
+| DuckDB | NuGet `DuckDB.NET.Data.Full` | An embedded SQL database. It serves the original routes (`/api/convert`, `/api/convert/json-to-parquet`), and the tests use it to read the results back. |
+| Benchmark dashboard (opt-in) | `src/CsvToParquet.Bench.Client`, `src/CsvToParquet.Bench.Shared` | A Blazor WebAssembly app that queries Parquet with DuckDB-WASM and compares it with JSON: a working example of the browser side. |
+| Tests | `tests/CsvToParquet.Api.Tests` | xUnit tests of the API, of value accuracy and of both engines. Each engine also has its own tests (`cargo test`, `./build.sh test`). |
+| Browser benchmarks | `benchmarks/` | Playwright scripts that drive the dashboard in Chromium, and HTTP comparison scripts. |
+
+### What happens to one upload
+
+Taking `POST /api/convert/csv-to-zstd-parquet` as the example:
+
+1. **Admission.** A limiter caps how many requests run at once (`MaxConcurrentRequests`) and queues the rest; past the queue, a request gets 503. Before reading the body, the route rejects a wrong content type (415), an upload over the size limit (413), too little free disk space (507) or an invalid `X-Parquet-Schema` header (400).
+2. **Spooling.** The body is written to a temp file in `WorkDirectory`, and decompressed (gzip, deflate, Brotli) or Base64-decoded on the way. The file is memory-mapped, so the engine reads it directly instead of copying it into .NET memory.
+3. **Converting while it arrives.** For CSV, an engine *session* reads the file as it grows:
+   - it cuts the data into chunks at record boundaries;
+   - it checks that the text is valid UTF-8;
+   - it works out each column's type;
+   - when the types are already known, it also builds the Parquet row groups. Types are known when the client sends them in `X-Parquet-Schema`, or when an earlier upload had the same header.
+
+   JSON is converted once the upload is complete.
+4. **Finishing.** After the last byte, the request takes a conversion slot (`MaxConcurrentConversions`), so many uploads can arrive at once without overloading the CPU. The engine finishes the rest on its pool of worker threads.
+5. **Sending the result.** The engine hands the Parquet bytes to the API through a callback. Once nothing in the data can make the conversion fail, the API starts streaming the file to the client while later parts are still being written. With `keep=true` the file is kept under `/api/results/{id}` instead, and DuckDB-WASM reads only the parts it needs, with HTTP range requests.
+6. **Cleaning up.** Temp files are deleted when the response ends, and a client that disconnects cancels its conversion.
+
+Data that cannot be converted comes back as a 422 whose message names the line, column and value.
+
+### Inside a converter engine
+
+Both engines work the same way:
+
+```text
+upload ─► chunks at record boundaries ─► check UTF-8, work out the types ─► parse into typed columns
+       ─► compress each column with ZSTD ─► write row groups in order ─► Parquet footer
+```
+
+- **Every value decides the type.** A column becomes a number, date or timestamp only if every value in the whole file converts to that type without loss; otherwise it stays text. Money becomes an exact `DECIMAL`, and `00501` stays text. See [Exact types](#exact-types).
+- **Small tasks, shared threads.** The work is split into small tasks on one pool of worker threads per engine, one thread per CPU core. All uploads share the pool, and a single large upload uses every core.
+- **The same result however the work is split.** Rows keep their order, and the error reported is the first one in the file, as if the file were read from start to finish.
+- **Bounded memory.** Only a window of chunks is in memory at once: a 500 MB file needs about 130 MB.
+- **It never crashes the server.** Every failure, even running out of memory, comes back as an error code and a message.
+- **Nested JSON.** Objects become `STRUCT` columns and arrays `LIST` columns, which DuckDB queries directly (for example `o.items[1].price`).
+
+### Why two engines?
+
+The Rust engine is the default. The C engine produces the same output without a Rust toolchain, and it is faster on JSON and uses less memory. Keeping both lets the tests compare their output value for value, which has found bugs in each. A client chooses one by URL: `/api/convert/...` for Rust, `/api/convert/c/...` for C.
+
+**Further reading:**
+- [native/README.md](native/README.md): the two libraries, their interfaces and how the binaries are built.
+- [native/csv-parquet-c/README.md](native/csv-parquet-c/README.md): the C engine's internals.
+- [REVIEW.md](REVIEW.md): review findings and measurements.
+- [plan.md](plan.md): the work plan.
 
 ## Run locally
 
