@@ -72,10 +72,10 @@ impl Infer {
         if self.bits & BOOL != 0 && is_bool(s) {
             bits |= BOOL;
         }
-        if self.bits & NUMERIC != 0 {
-            if let Some(n) = NumberShape::parse(s) {
-                bits |= self.number_bits(&n, s);
-            }
+        if self.bits & NUMERIC != 0
+            && let Some(n) = NumberShape::parse(s)
+        {
+            bits |= self.number_bits(&n, s);
         }
         if self.bits & TEMPORAL != 0 && bits == 0 {
             bits |= self.temporal_bits(s);
@@ -151,20 +151,22 @@ impl Infer {
         if s.len() == 10 && wanted & (DATE | TS) != 0 && parse_date(s).is_some() {
             return DATE | TS;
         }
-        if s.len() >= 16 && wanted & (TS | TSTZ) != 0 {
-            if let Some(t) = parse_timestamp(s) {
-                self.frac = self.frac.max(t.frac_digits);
-                if t.to_nanos().is_none() {
-                    self.ns_overflow = true;
-                }
-                return if t.offset_seconds.is_some() { TSTZ } else { TS };
+        if s.len() >= 16
+            && wanted & (TS | TSTZ) != 0
+            && let Some(t) = parse_timestamp(s)
+        {
+            self.frac = self.frac.max(t.frac_digits);
+            if t.to_nanos().is_none() {
+                self.ns_overflow = true;
             }
+            return if t.offset_seconds.is_some() { TSTZ } else { TS };
         }
-        if wanted & TIME != 0 && (8..=18).contains(&s.len()) {
-            if let Some((_, frac)) = parse_time(s) {
-                self.frac = self.frac.max(frac);
-                return TIME;
-            }
+        if wanted & TIME != 0
+            && (8..=18).contains(&s.len())
+            && let Some((_, frac)) = parse_time(s)
+        {
+            self.frac = self.frac.max(frac);
+            return TIME;
         }
         0
     }
@@ -190,8 +192,10 @@ impl Infer {
             DataType::Boolean
         } else if b & INT != 0 {
             DataType::Int64
-        } else if b & DEC != 0 && decimal.is_some() {
-            decimal.unwrap()
+        } else if b & DEC != 0
+            && let Some(decimal) = decimal
+        {
+            decimal
         } else if b & F64 != 0 {
             DataType::Float64
         } else if b & DATE != 0 {
@@ -615,7 +619,7 @@ pub(crate) struct Timestamp {
 
 impl Timestamp {
     pub(crate) fn to_micros(&self) -> Option<i64> {
-        if self.nanos % 1000 != 0 {
+        if !self.nanos.is_multiple_of(1000) {
             return None;
         }
         self.seconds.checked_mul(1_000_000)?.checked_add((self.nanos / 1000) as i64)

@@ -885,6 +885,38 @@ static void test_sessions(void) {
         CHECK(cp_session_open(&o, &session, msg, sizeof msg) == CP_OK); /* closed unfinished, with work queued */
         CHECK(cp_session_feed(session, big.data, big.len / 2, &h, msg, sizeof msg) == CP_OK);
         cp_session_close(session);
+        CHECK(cp_session_feed(NULL, NULL, 0, &h, msg, sizeof msg) == CP_BAD_OPTIONS && strcmp(msg, "missing session") == 0);
+        for (int json = 0; json < 2; json++) { /* every format's sessions share these checks and messages */
+            cp_options m = options_of(2, 0, NULL, 0);
+            if (json) {
+                m.format = CP_FORMAT_JSON;
+                m.delimiter = 0;
+            }
+            const char *doc = json ? "{\"a\":1}\n" : "a\n1\n";
+            size_t len = strlen(doc);
+            CHECK(cp_session_open(&m, &session, msg, sizeof msg) == CP_OK);
+            CHECK(cp_session_feed(session, NULL, 4, &h, msg, sizeof msg) == CP_BAD_OPTIONS && strcmp(msg, "missing input") == 0);
+            CHECK(cp_session_feed(session, (const uint8_t *)doc, len, &h, msg, sizeof msg) == CP_BAD_OPTIONS &&
+                  strcmp(msg, "missing input") == 0); /* a failed session stays failed */
+            cp_session_close(session);
+            CHECK(cp_session_open(&m, &session, msg, sizeof msg) == CP_OK);
+            CHECK(cp_session_feed(session, (const uint8_t *)doc, len, &h, msg, sizeof msg) == CP_OK);
+            CHECK(cp_session_feed(session, (const uint8_t *)doc, len - 1, &h, msg, sizeof msg) == CP_BAD_OPTIONS &&
+                  strcmp(msg, "the input must keep every byte passed before") == 0);
+            cp_session_close(session);
+            cp_host no_write = h;
+            no_write.write = NULL;
+            CHECK(cp_session_open(&m, &session, msg, sizeof msg) == CP_OK);
+            CHECK(cp_session_feed(session, (const uint8_t *)doc, len, &no_write, msg, sizeof msg) == CP_BAD_OPTIONS &&
+                  strcmp(msg, "missing or incompatible host callbacks") == 0);
+            cp_session_close(session);
+            CHECK(cp_session_open(&m, &session, msg, sizeof msg) == CP_OK);
+            CHECK(cp_session_finish(session, (const uint8_t *)doc, len, &h, msg, sizeof msg) == CP_OK &&
+                  strncmp(msg, "{\"rows\":1,\"rowGroups\":1,", 24) == 0);
+            CHECK(cp_session_feed(session, (const uint8_t *)doc, len, &h, msg, sizeof msg) == CP_BAD_OPTIONS &&
+                  strcmp(msg, "the session is finished") == 0);
+            cp_session_close(session);
+        }
         cp_buf_free(&s.out);
         cp_buf_free(&s.columns);
     }

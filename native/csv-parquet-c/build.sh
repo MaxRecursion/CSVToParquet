@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-SOURCES="src/util.c src/scalar.c src/floatparse.c src/thrift.c src/parquet.c src/threads.c src/csv.c src/json.c"
+SOURCES="src/util.c src/scalar.c src/floatparse.c src/thrift.c src/parquet.c src/threads.c src/session.c src/csv.c src/json.c"
 ZSTD="third_party/zstd/lib/common/*.c third_party/zstd/lib/compress/*.c"
 INCLUDES="-Iinclude -Isrc -Ithird_party/zstd/lib -Ithird_party/zstd/lib/common"
 DEFINES="-DCSVPARQUET_BUILD -DZSTDLIB_VISIBLE= -DZSTDLIB_HIDDEN= -DZSTDERRORLIB_VISIBLE= -DZSTDERRORLIB_HIDDEN= -DXXH_NAMESPACE=CSVPARQUET_ZSTD_"

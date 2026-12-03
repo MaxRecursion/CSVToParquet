@@ -73,6 +73,26 @@ impl From<parquet::errors::ParquetError> for Error {
     }
 }
 
+/// A panic as the conversion's internal error.
+pub(crate) fn panic_error(panic: Box<dyn std::any::Any + Send>) -> Error {
+    let detail = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("unknown panic");
+    Error::internal(format!("native conversion failed: {detail}"))
+}
+
+/// Runs `f`, turning a panic into an internal error.
+pub(crate) fn guarded<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|panic| Err(panic_error(panic)))
+}
+
+/// The line of byte `offset`: 1 + the line feeds before it.
+pub(crate) fn line_of(bytes: &[u8], offset: usize) -> usize {
+    1 + memchr::memchr_iter(b'\n', &bytes[..offset.min(bytes.len())]).count()
+}
+
 impl From<arrow_schema::ArrowError> for Error {
     fn from(e: arrow_schema::ArrowError) -> Self {
         Error::internal(format!("Arrow: {e}"))
@@ -259,17 +279,6 @@ fn report<T>(result: Result<T, Error>, message: *mut c_char, capacity: usize, ok
             e.kind as i32
         }
     }
-}
-
-fn guarded<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
-    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|panic| {
-        let detail = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("unknown panic");
-        Err(Error::internal(format!("native conversion failed: {detail}")))
-    })
 }
 
 /// # Safety

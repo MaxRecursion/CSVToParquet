@@ -99,75 +99,72 @@ impl<'a> Reader<'a> {
         'a: 's,
     {
         let start = self.pos + 1;
-        let mut i = start;
         let data = self.data;
+        let Some(k) = memchr::memchr2(b'"', b'\\', &data[start..]) else {
+            return err(self.pos, "a string is never closed");
+        };
+        let at = start + k;
+        if data[start..at].iter().any(|&b| b < 0x20) {
+            return err(start, "a control character inside a string must be escaped");
+        }
+        if data[at] == b'"' {
+            self.pos = at + 1;
+            return Ok(unsafe { std::str::from_utf8_unchecked(&data[start..at]) });
+        }
+        // An escape: decode the whole string into scratch.
+        scratch.clear();
+        scratch.push_str(unsafe { std::str::from_utf8_unchecked(&data[start..at]) });
+        let mut i = at;
         loop {
-            let Some(k) = memchr::memchr2(b'"', b'\\', &data[i..]) else {
-                return err(self.pos, "a string is never closed");
-            };
-            let at = i + k;
-            if data[i..at].iter().any(|&b| b < 0x20) {
-                return err(i, "a control character inside a string must be escaped");
-            }
-            if data[at] == b'"' {
-                self.pos = at + 1;
-                return Ok(unsafe { std::str::from_utf8_unchecked(&data[start..at]) });
-            }
-            // An escape: decode the whole string into scratch.
-            scratch.clear();
-            scratch.push_str(unsafe { std::str::from_utf8_unchecked(&data[start..at]) });
-            i = at;
-            loop {
-                match data.get(i) {
-                    None => return err(self.pos, "a string is never closed"),
-                    Some(b'"') => {
-                        self.pos = i + 1;
-                        return Ok(scratch.as_str());
-                    }
-                    Some(b'\\') => {
-                        let escape = *data.get(i + 1).ok_or(JsonError { offset: i, message: "bad escape".into() })?;
-                        i += 2;
-                        let c = match escape {
-                            b'"' => '"',
-                            b'\\' => '\\',
-                            b'/' => '/',
-                            b'b' => '\u{8}',
-                            b'f' => '\u{c}',
-                            b'n' => '\n',
-                            b'r' => '\r',
-                            b't' => '\t',
-                            b'u' => {
-                                let hi = self.hex4(i)?;
-                                i += 4;
-                                let code = if (0xD800..0xDC00).contains(&hi) {
-                                    if data.get(i) != Some(&b'\\') || data.get(i + 1) != Some(&b'u') {
-                                        return err(i, "an unpaired UTF-16 surrogate escape");
-                                    }
-                                    let lo = self.hex4(i + 2)?;
-                                    if !(0xDC00..0xE000).contains(&lo) {
-                                        return err(i, "an unpaired UTF-16 surrogate escape");
-                                    }
-                                    i += 6;
-                                    0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
-                                } else if (0xDC00..0xE000).contains(&hi) {
-                                    return err(i - 6, "an unpaired UTF-16 surrogate escape");
-                                } else {
-                                    hi
-                                };
-                                char::from_u32(code).ok_or(JsonError { offset: i, message: "bad \\u escape".into() })?
-                            }
-                            _ => return err(i - 2, "an invalid escape sequence"),
-                        };
-                        scratch.push(c);
-                    }
-                    Some(_) => {
-                        let end = memchr::memchr2(b'"', b'\\', &data[i..]).map_or(data.len(), |k| i + k);
-                        if data[i..end].iter().any(|&b| b < 0x20) {
-                            return err(i, "a control character inside a string must be escaped");
+            match data.get(i) {
+                None => return err(self.pos, "a string is never closed"),
+                Some(b'"') => {
+                    self.pos = i + 1;
+                    return Ok(scratch.as_str());
+                }
+                Some(b'\\') => {
+                    let escape = *data.get(i + 1).ok_or(JsonError { offset: i, message: "bad escape".into() })?;
+                    i += 2;
+                    let c = match escape {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => {
+                            let hi = self.hex4(i)?;
+                            i += 4;
+                            let code = if (0xD800..0xDC00).contains(&hi) {
+                                if data.get(i) != Some(&b'\\') || data.get(i + 1) != Some(&b'u') {
+                                    return err(i, "an unpaired UTF-16 surrogate escape");
+                                }
+                                let lo = self.hex4(i + 2)?;
+                                if !(0xDC00..0xE000).contains(&lo) {
+                                    return err(i, "an unpaired UTF-16 surrogate escape");
+                                }
+                                i += 6;
+                                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                            } else if (0xDC00..0xE000).contains(&hi) {
+                                return err(i - 6, "an unpaired UTF-16 surrogate escape");
+                            } else {
+                                hi
+                            };
+                            char::from_u32(code).ok_or(JsonError { offset: i, message: "bad \\u escape".into() })?
                         }
-                        scratch.push_str(unsafe { std::str::from_utf8_unchecked(&data[i..end]) });
-                        i = end;
+                        _ => return err(i - 2, "an invalid escape sequence"),
+                    };
+                    scratch.push(c);
+                }
+                Some(_) => {
+                    let end = memchr::memchr2(b'"', b'\\', &data[i..]).map_or(data.len(), |k| i + k);
+                    if data[i..end].iter().any(|&b| b < 0x20) {
+                        return err(i, "a control character inside a string must be escaped");
                     }
+                    scratch.push_str(unsafe { std::str::from_utf8_unchecked(&data[i..end]) });
+                    i = end;
                 }
             }
         }
@@ -722,7 +719,7 @@ pub(crate) fn for_each_record(
             return Ok(Err(e));
         }
         count += 1;
-        if count % 8192 == 0 {
+        if count.is_multiple_of(8192) {
             stop.check()?;
         }
     }

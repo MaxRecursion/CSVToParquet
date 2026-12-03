@@ -14,10 +14,9 @@ use std::{
     collections::VecDeque,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 use arrow_array::{RecordBatch, RecordBatchOptions};
@@ -33,7 +32,8 @@ use crate::{
     json::{Ctx, JBuilder, JsonError, MAX_LEVEL, Node, Reader, for_each_record, is_ws, max_definition, struct_fields},
     pipeline::{self, Encoded, Stop},
     scalar::duckdb_name,
-    session::{Mode, Span, lock},
+    line_of, panic_error,
+    session::{Calls, Driver, Events, Mode, Span, lock},
 };
 
 #[cfg(test)]
@@ -117,8 +117,7 @@ struct Shared {
     misfit: AtomicBool,
     fail_index: AtomicUsize,
     internal: Mutex<Option<Error>>,
-    events: Mutex<u64>,
-    changed: Condvar,
+    events: Events,
     outstanding: AtomicUsize,
     builds: AtomicUsize,
 }
@@ -132,8 +131,7 @@ impl Shared {
                 sh.record_panic(panic);
             }
             sh.outstanding.fetch_sub(1, Ordering::AcqRel);
-            *lock(&sh.events) += 1;
-            sh.changed.notify_all();
+            sh.events.finished_one();
         });
     }
 
@@ -147,12 +145,7 @@ impl Shared {
     }
 
     fn record_panic(&self, panic: Box<dyn std::any::Any + Send>) {
-        let detail = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("unknown panic");
-        self.record_internal(Error::internal(format!("native conversion failed: {detail}")));
+        self.record_internal(panic_error(panic));
     }
 }
 
@@ -284,10 +277,6 @@ fn prefix_xor(mut x: u64) -> u64 {
     x
 }
 
-fn line_of(bytes: &[u8], offset: usize) -> usize {
-    1 + memchr::memchr_iter(b'\n', &bytes[..offset.min(bytes.len())]).count()
-}
-
 /// A JSON conversion fed piece by piece. Used by one thread at a time.
 pub(crate) struct JsonSession {
     sh: Arc<Shared>,
@@ -300,9 +289,8 @@ pub(crate) struct JsonSession {
     hint: u64,
     target: usize,
     window: usize,
-    // the input as of the latest call
-    data: Span,
-    final_input: bool,
+    calls: Calls,
+    // the input
     bom_known: bool,
     skip: usize,
     utf8_valid: usize,
@@ -340,9 +328,6 @@ pub(crate) struct JsonSession {
     file: Option<SerializedFileWriter<Sink>>,
     rows_written: u64,
     row_groups: usize,
-    last_poll: Instant,
-    failure: Option<Error>,
-    finished: bool,
 }
 
 impl JsonSession {
@@ -355,8 +340,7 @@ impl JsonSession {
                 misfit: AtomicBool::new(false),
                 fail_index: AtomicUsize::new(usize::MAX),
                 internal: Mutex::new(None),
-                events: Mutex::new(0),
-                changed: Condvar::new(),
+                events: Events::default(),
                 outstanding: AtomicUsize::new(0),
                 builds: AtomicUsize::new(0),
             }),
@@ -368,8 +352,7 @@ impl JsonSession {
             hint: if options.expected_length > 0 { options.expected_length } else { hint },
             target: 4 << 20,
             window: pipeline::threads().max(1) + 2,
-            data: unsafe { Span::new(std::ptr::null(), 0) },
-            final_input: false,
+            calls: Calls::new(),
             bom_known: false,
             skip: 0,
             utf8_valid: 0,
@@ -403,97 +386,31 @@ impl JsonSession {
             file: None,
             rows_written: 0,
             row_groups: 0,
-            last_poll: Instant::now(),
-            failure: None,
-            finished: false,
         }
     }
 
     /// Takes the bytes received so far.
     pub(crate) fn feed(&mut self, data: Span, host: Host) -> Result<(), Error> {
-        self.call(data, host, false).map(|_| ())
+        self.call(data, host, false, |s| {
+            s.take_input()?;
+            s.drive(Until::Idle)
+        })
     }
 
     /// Takes the complete input and finishes the conversion.
     pub(crate) fn finish(&mut self, data: Span, host: Host) -> Result<Summary, Error> {
-        self.call(data, host, true).map(|s| s.expect("a summary at the end"))
+        self.call(data, host, true, |s| {
+            s.take_input()?;
+            s.complete()
+        })
     }
 
-    fn call(&mut self, data: Span, host: Host, last: bool) -> Result<Option<Summary>, Error> {
-        if let Some(e) = &self.failure {
-            return Err(e.clone());
+    /// A call's start: a cancelled conversion stops; otherwise the new bytes are scanned and cut into chunks.
+    fn take_input(&mut self) -> Result<(), Error> {
+        if self.output.cancelled() {
+            return Err(Error::cancelled());
         }
-        if self.finished {
-            return Err(Error::options("the session is finished"));
-        }
-        if data.len() < self.data.len() {
-            return self.fail(Error::options("the input must keep every byte passed before"));
-        }
-        self.data = data;
-        self.output.set_host(Some(host));
-        if last {
-            self.final_input = true;
-        }
-        let result = catch_unwind(AssertUnwindSafe(|| -> Result<Option<Summary>, Error> {
-            if self.output.cancelled() {
-                return Err(Error::cancelled());
-            }
-            self.advance()?;
-            if last {
-                self.complete().map(Some)
-            } else {
-                self.drive(Until::Idle)?;
-                Ok(None)
-            }
-        }))
-        .unwrap_or_else(|panic| {
-            let detail = panic
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| panic.downcast_ref::<&str>().copied())
-                .unwrap_or("unknown panic");
-            Err(Error::internal(format!("native conversion failed: {detail}")))
-        });
-        self.output.set_host(None);
-        if last {
-            self.finished = true;
-        }
-        match result {
-            Ok(summary) => Ok(summary),
-            Err(e) => self.fail(e),
-        }
-    }
-
-    fn fail<T>(&mut self, e: Error) -> Result<T, Error> {
-        self.sh.abort.store(true, Ordering::Release);
-        self.sh.spec_stop.store(true, Ordering::Release);
-        self.failure = Some(e.clone());
-        Err(e)
-    }
-
-    fn poll_cancel(&mut self) {
-        if self.last_poll.elapsed() >= Duration::from_millis(50) {
-            self.last_poll = Instant::now();
-            if self.output.cancelled() {
-                self.sh.abort.store(true, Ordering::Release);
-                self.sh.spec_stop.store(true, Ordering::Release);
-            }
-        }
-    }
-
-    /// Sleeps until a task finishes (one finished since `seen` was read) or 50 ms pass.
-    fn wait_some(&mut self, seen: u64) {
-        {
-            let events = lock(&self.sh.events);
-            if *events == seen {
-                let _ = self.sh.changed.wait_timeout(events, Duration::from_millis(50));
-            }
-        }
-        self.poll_cancel();
-    }
-
-    fn events(&self) -> u64 {
-        *lock(&self.sh.events)
+        self.advance()
     }
 
     /// Why the tasks stopped: an internal failure, or cancellation.
@@ -503,7 +420,7 @@ impl JsonSession {
 
     /// The input after any byte-order mark: every offset is into it.
     fn bytes(&self) -> &'static [u8] {
-        &self.data.bytes()[self.skip..]
+        &self.calls.data.bytes()[self.skip..]
     }
 
     fn json_error(&self, e: &JsonError) -> Error {
@@ -531,8 +448,8 @@ impl JsonSession {
     /// for the complete input, since invalid UTF-8 later on would outrank it.
     fn advance(&mut self) -> Result<(), Error> {
         if !self.bom_known {
-            let all = self.data.bytes();
-            if !self.final_input && all.len() < 3 {
+            let all = self.calls.data.bytes();
+            if !self.calls.final_input && all.len() < 3 {
                 return Ok(());
             }
             self.skip = if all.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 };
@@ -543,7 +460,7 @@ impl JsonSession {
         if self.layout == Layout::Unknown {
             self.find_layout(bytes);
         }
-        if self.final_input && !self.end_known && self.layout != Layout::Bad {
+        if self.calls.final_input && !self.end_known && self.layout != Layout::Bad {
             self.finish_layout(bytes);
         }
         self.check_utf8(bytes)?;
@@ -563,7 +480,7 @@ impl JsonSession {
             Ok(_) => self.utf8_valid = bytes.len(),
             Err(e) => {
                 let at = from + e.valid_up_to();
-                if e.error_len().is_none() && !self.final_input {
+                if e.error_len().is_none() && !self.calls.final_input {
                     self.utf8_valid = at; // a character the next bytes may complete
                 } else {
                     return Err(Error::invalid(format!(
@@ -634,10 +551,10 @@ impl JsonSession {
     /// bytes further. A record end is a boundary once it is known to lie before the records' end: when a byte follows
     /// it (lines), or something other than whitespace does (an array, whose end is its closing bracket).
     fn scan(&mut self, bytes: &[u8]) {
-        let limit = if self.final_input { self.end } else { bytes.len() };
+        let limit = if self.calls.final_input { self.end } else { bytes.len() };
         while self.scan_at < limit {
             let w = self.scan_at;
-            if !self.final_input && limit - w < 64 {
+            if !self.calls.final_input && limit - w < 64 {
                 break; // a word is read whole: its last bytes may change its first
             }
             let m = load_word(bytes, w, limit);
@@ -667,7 +584,7 @@ impl JsonSession {
             self.scan_at = w + 64;
         }
         while let Some(&b) = self.candidates.front() {
-            let before_end = if self.final_input {
+            let before_end = if self.calls.final_input {
                 b < self.end
             } else if self.layout == Layout::Lines {
                 b < bytes.len()
@@ -679,7 +596,7 @@ impl JsonSession {
                 self.confirm_scan < bytes.len()
             };
             if !before_end {
-                if self.final_input {
+                if self.calls.final_input {
                     self.candidates.clear(); // every later one lies further on
                 }
                 break;
@@ -687,7 +604,7 @@ impl JsonSession {
             self.bounds.push(b);
             self.candidates.pop_front();
         }
-        if self.final_input {
+        if self.calls.final_input {
             self.bounds_done = true;
         }
     }
@@ -698,7 +615,7 @@ impl JsonSession {
             let i = self.chunks.len();
             self.add_chunk(self.bounds[i], self.bounds[i + 1]);
         }
-        if self.final_input && self.bounds_done && !self.chunks_done && self.chunks.len() + 1 == self.bounds.len() {
+        if self.calls.final_input && self.bounds_done && !self.chunks_done && self.chunks.len() + 1 == self.bounds.len() {
             self.add_chunk(*self.bounds.last().expect("the records' start"), self.end);
             self.chunks_done = true;
         }
@@ -709,7 +626,7 @@ impl JsonSession {
             index: self.chunks.len(),
             start,
             end,
-            span: self.data.sub(self.skip, self.data.len()),
+            span: self.calls.data.sub(self.skip, self.calls.data.len()),
             state: Mutex::new(ChunkState::default()),
         }));
     }
@@ -857,7 +774,7 @@ impl JsonSession {
     fn stop_building(&mut self) -> Result<(), Error> {
         self.sh.spec_stop.store(true, Ordering::Release);
         loop {
-            let seen = self.events();
+            let seen = self.sh.events.seen();
             if self.sh.builds.load(Ordering::Acquire) == 0 {
                 break;
             }
@@ -884,7 +801,7 @@ impl JsonSession {
     /// shape is merged (Inferred) or every chunk is written (Written); or until a chunk fails.
     fn drive(&mut self, until: Until) -> Result<(), Error> {
         loop {
-            let seen = self.events();
+            let seen = self.sh.events.seen();
             // tasks publish their results before they stop counting as outstanding: with none outstanding now,
             // whatever they left is seen below
             let busy = self.sh.outstanding.load(Ordering::Acquire);
@@ -995,19 +912,30 @@ impl JsonSession {
 impl Drop for JsonSession {
     /// Stops the tasks and waits until none is queued or running: they read the input.
     fn drop(&mut self) {
+        self.stop_and_wait();
+    }
+}
+
+impl Driver for JsonSession {
+    fn calls(&mut self) -> &mut Calls {
+        &mut self.calls
+    }
+
+    fn output(&self) -> &Output {
+        &self.output
+    }
+
+    fn events(&self) -> &Events {
+        &self.sh.events
+    }
+
+    fn stop_tasks(&self) {
         self.sh.abort.store(true, Ordering::Release);
         self.sh.spec_stop.store(true, Ordering::Release);
-        self.output.set_host(None);
-        loop {
-            let seen = self.events();
-            if self.sh.outstanding.load(Ordering::Acquire) == 0 {
-                break;
-            }
-            let events = lock(&self.sh.events);
-            if *events == seen {
-                let _ = self.sh.changed.wait_timeout(events, Duration::from_millis(50));
-            }
-        }
+    }
+
+    fn outstanding(&self) -> usize {
+        self.sh.outstanding.load(Ordering::Acquire)
     }
 }
 
@@ -1017,8 +945,8 @@ pub(crate) fn chunk_bounds(bytes: &[u8], start: usize, end: usize, target: usize
     TEST_TARGET.with(|t| t.set(target));
     let mut s = JsonSession::open(Options { level: 1, max_rows: 1, mode: Mode::Infer, schema: None, expected_length: 0 }, 0);
     TEST_TARGET.with(|t| t.set(0));
-    s.data = unsafe { Span::new(bytes.as_ptr(), end) };
-    s.final_input = true;
+    s.calls.data = unsafe { Span::new(bytes.as_ptr(), end) };
+    s.calls.final_input = true;
     s.bom_known = true;
     s.target = target;
     s.layout = Layout::Lines;
@@ -1118,10 +1046,10 @@ mod tests {
         let mut map = serde_json::Map::new();
         for (i, c) in json["columns"].as_array()?.iter().enumerate() {
             let mut ty = c["type"].as_str()?.to_string();
-            if let Some((at, to)) = spoil {
-                if at == i {
-                    ty = to.to_string();
-                }
+            if let Some((at, to)) = spoil
+                && at == i
+            {
+                ty = to.to_string();
             }
             map.insert(c["name"].as_str()?.to_string(), serde_json::Value::String(ty));
         }
@@ -1336,7 +1264,7 @@ mod tests {
         let mut s = JsonSession::open(json_options(&options).unwrap(), 0);
         s.feed(unsafe { Span::new(data.as_ptr(), bad) }, host).unwrap();
         let e = s.feed(unsafe { Span::new(data.as_ptr(), bad + 2) }, host).unwrap_err();
-        assert!(e.message.contains(&format!("not valid UTF-8 at line")) && e.message.contains(&format!("(byte {bad})")), "{}", e.message);
+        assert!(e.message.contains("not valid UTF-8 at line") && e.message.contains(&format!("(byte {bad})")), "{}", e.message);
         drop(s);
         data[bad] = b' ';
         data[1] = b'x'; // a syntax error at the start: certain only once the whole input is valid UTF-8
