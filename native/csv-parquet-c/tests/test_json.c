@@ -158,7 +158,7 @@ static void test_json_messages(void) {
     JSON_OK(deep, "\"rows\":1");
 
     /* declared schemas */
-    cp_column_spec amount[] = {{"id", CP_BIGINT, 0, 0, 0}, {"amount", CP_DECIMAL, 10, 2, 0}};
+    cp_column_spec amount[] = {{"id", CP_BIGINT, 0, 0, 0, NULL}, {"amount", CP_DECIMAL, 10, 2, 0, NULL}};
     expect_json("[{\"amount\":\"12.50\",\"id\":1,\"skip\":{\"x\":[1,{}]}},{\"id\":\"7\"}]", amount, 2, CP_OK,
                 "{\"rows\":2,\"rowGroups\":1,\"columns\":[{\"name\":\"id\",\"type\":\"BIGINT\"},{\"name\":\"amount\",\"type\":"
                 "\"DECIMAL(10,2)\"}]}");
@@ -180,7 +180,7 @@ static void test_json_messages(void) {
     expect_json("{\"id\":{\"a\":1,}}", amount, 2, CP_INVALID_INPUT,
                 "JSON error on line 1 (byte 13): field \"id\": expected a property name");
     expect_json("[]", amount, 2, CP_OK, "{\"rows\":0,\"rowGroups\":0,");
-    cp_column_spec flags[] = {{"b", CP_BOOLEAN, 0, 0, 0}, {"d", CP_DATE, 0, 0, 0}, {"t", CP_VARCHAR, 0, 0, 0}};
+    cp_column_spec flags[] = {{"b", CP_BOOLEAN, 0, 0, 0, NULL}, {"d", CP_DATE, 0, 0, 0, NULL}, {"t", CP_VARCHAR, 0, 0, 0, NULL}};
     expect_json("{\"b\":\"yes\",\"d\":\" 2025-01-31 \",\"t\":{\"k\": [1, 2]}}\n{\"b\":1}", flags, 3, CP_INVALID_INPUT,
                 "JSON error on line 2 (byte 54): field \"b\": value \"1\" is a number");
     expect_json("{\"d\":\"2025-02-30\"}", flags, 3, CP_INVALID_INPUT,
@@ -193,11 +193,35 @@ static void test_json_messages(void) {
     o.delimiter = ';';
     CHECK(convert_json_with("{\"a\":1}", 7, &o, msg, sizeof msg, &s) == CP_BAD_OPTIONS &&
           strcmp(msg, "a delimiter only applies to CSV") == 0);
-    o = json_options(0, amount, 2);
+    o = json_options(0, amount, 2); /* expected types that do not fit: the result is inference's */
     o.schema_mode = CP_SCHEMA_EXPECTED;
-    CHECK(convert_json_with("{\"a\":1}", 7, &o, msg, sizeof msg, &s) == CP_BAD_OPTIONS &&
-          strcmp(msg, "an expected schema only applies to CSV") == 0);
+    CHECK(convert_json_with("{\"a\":1}", 7, &o, msg, sizeof msg, &s) == CP_OK &&
+          strstr(msg, "\"columns\":[{\"name\":\"a\",\"type\":\"BIGINT\"}]") && s.drops == 0);
     cp_buf_free(&s.out);
+    cp_column_spec named[] = {{"amount", 0, 0, 0, 0, "DECIMAL(10,2)"}};
+    o = json_options(0, named, 1); /* a type name in an exact schema: scalar types only */
+    CHECK(convert_json_with("{\"amount\":1.5}", 14, &o, msg, sizeof msg, &s) == CP_OK &&
+          strstr(msg, "\"amount\",\"type\":\"DECIMAL(10,2)\""));
+    cp_buf_free(&s.out);
+    named[0].type = "STRUCT(\"a\" BIGINT)";
+    CHECK(convert_json_with("{\"amount\":1.5}", 14, &o, msg, sizeof msg, &s) == CP_BAD_OPTIONS &&
+          strcmp(msg, "schema column \"amount\": unsupported type") == 0);
+    named[0].type = "DECIMAL(10, 2)";
+    CHECK(convert_json_with("{\"amount\":1.5}", 14, &o, msg, sizeof msg, &s) == CP_BAD_OPTIONS);
+    o.schema_mode = CP_SCHEMA_EXPECTED; /* an expected schema naming no type inference gives is ignored */
+    CHECK(convert_json_with("{\"amount\":1.5}", 14, &o, msg, sizeof msg, &s) == CP_OK &&
+          strstr(msg, "\"amount\",\"type\":\"DECIMAL(18,1)\""));
+    cp_buf_free(&s.out);
+    o = options_of(0, 0, named, 1); /* type names are for JSON */
+    named[0].type = "BIGINT";
+    CHECK(convert_with("amount\n1\n", 9, &o, msg, sizeof msg, &s) == CP_BAD_OPTIONS &&
+          strcmp(msg, "schema column \"amount\": a type name only applies to JSON") == 0);
+    cp_buf_free(&s.out);
+    o = json_options(0, NULL, 0);
+    o.format = 7;
+    cp_session *session = NULL;
+    CHECK(cp_session_open(&o, &session, msg, sizeof msg) == CP_BAD_OPTIONS && session == NULL &&
+          strcmp(msg, "unknown input format") == 0);
 }
 
 /* ---- the block scan against a byte-at-a-time reference of the same rule ---- */
@@ -423,6 +447,284 @@ static void test_json_concurrent(void) {
     }
 }
 
+/* ---- sessions: fed in pieces, a JSON conversion gives exactly the whole input's status, message and bytes ---- */
+static const char *json_unquote(const char *p, char *out, size_t cap) {
+    size_t k = 0;
+    for (p++; *p != '"'; p++) { /* only the escapes cp_json_str writes */
+        char ch = *p;
+        if (ch == '\\') {
+            switch (*++p) {
+            case 'n': ch = '\n'; break;
+            case 'r': ch = '\r'; break;
+            case 't': ch = '\t'; break;
+            case 'b': ch = '\b'; break;
+            case 'f': ch = '\f'; break;
+            case 'u': {
+                unsigned v = 0;
+                sscanf(p + 1, "%4x", &v);
+                p += 4;
+                ch = (char)v;
+                break;
+            }
+            default: ch = *p;
+            }
+        }
+        if (k + 1 < cap) out[k++] = ch;
+    }
+    out[k] = 0;
+    return p + 1;
+}
+
+/* A summary's columns as an expected schema, by type name. */
+static int json_specs(const char *summary, cp_column_spec *specs, char (*names)[256], char (*types)[1024], int max) {
+    const char *p = strstr(summary, "\"columns\":[");
+    int n = 0;
+    if (!p) return 0;
+    for (p += 11; n < max && *p == '{'; n++) {
+        p = json_unquote(p + 8, names[n], 256);  /* {"name": */
+        p = json_unquote(p + 8, types[n], 1024); /* ,"type": */
+        memset(&specs[n], 0, sizeof specs[n]);
+        specs[n].name = names[n];
+        specs[n].type = types[n];
+        if (*++p == ',') p++;
+    }
+    return n;
+}
+
+static void json_whole(const char *json, size_t n, const cp_options *o, outcome *r) {
+    sink s = {{0}, -1};
+    r->rc = convert_json_with(json, n, o, r->msg, sizeof r->msg, &s);
+    r->out = s.out;
+}
+
+static int json_fed(const char *json, size_t n, cp_options o, const size_t *cuts, size_t ncuts, char *msg, size_t cap,
+                    sink *s) {
+    o.format = CP_FORMAT_JSON;
+    return convert_fed(json, n, &o, cuts, ncuts, msg, cap, s);
+}
+
+static int json_drops; /* expected types dropped after something was written */
+
+/* Every schema mode against the whole input: inference; an exact schema; the inferred types expected (kept); and
+   expected types that are wrong, discovered at once or only at the end (inference's result either way). */
+static void json_session_case(const char *json, size_t n, size_t label, int every_cut) {
+    static const cp_column_spec exact[2] = {{"a", CP_VARCHAR, 0, 0, 0, NULL}, {"b", CP_BIGINT, 0, 0, 0, NULL}};
+    char msg[4096];
+    cp_options infer = json_options(1 + (int64_t)(json_random() % 3), NULL, 0);
+    outcome base;
+    json_whole(json, n, &infer, &base);
+    cp_column_spec specs[8];
+    char names[8][256], types[8][1024];
+    int nspecs = base.rc == CP_OK ? json_specs(base.msg, specs, names, types, 8) : 0;
+    for (int mode = 0; mode < 5; mode++) {
+        cp_options o = infer;
+        outcome own, *w = &base;
+        if (mode == 1) {
+            o.schema = exact;
+            o.schema_count = 2;
+            json_whole(json, n, &o, &own);
+            w = &own;
+        } else if (mode >= 2) {
+            if (!nspecs) continue;
+            if (mode == 3) specs[0].type = strcmp(types[0], "VARCHAR") ? "VARCHAR" : "BOOLEAN";
+            if (mode == 4) specs[0].type = strstr(types[0], "BIGINT") ? "DOUBLE" : "VARCHAR";
+            o.schema = specs;
+            o.schema_count = nspecs;
+            o.schema_mode = CP_SCHEMA_EXPECTED;
+        }
+        sink s = {{0}, -1};
+        size_t cuts[64];
+        if (every_cut) {
+            for (size_t cut = 0; cut <= n; cut++) {
+                cuts[0] = cut;
+                int rc = json_fed(json, n, o, cuts, 1, msg, sizeof msg, &s);
+                expect_same("JSON, one feed", label, w, rc, msg, &s);
+                if (mode == 0 && rc == CP_OK) CHECK(s.before_begin == 0);
+                if (mode == 2 && rc == CP_OK) CHECK(s.drops == 0);
+                json_drops += s.drops;
+                cp_buf_free(&s.out);
+            }
+        }
+        size_t step = 1 + n / 300, ncuts = 0, *each = (size_t *)malloc((n / step + 1) * sizeof(size_t));
+        for (size_t k = 0; k < n; k += step) each[ncuts++] = k; /* byte by byte, for small inputs */
+        int rc = json_fed(json, n, o, each, ncuts, msg, sizeof msg, &s);
+        free(each);
+        expect_same("JSON, byte by byte", label, w, rc, msg, &s);
+        if (mode == 2 && rc == CP_OK) CHECK(s.drops == 0);
+        cp_buf_free(&s.out);
+        for (int round = 0; round < 3; round++) {
+            size_t ncut = 1 + json_random() % 20;
+            for (size_t k = 0; k < ncut; k++) cuts[k] = json_random() % (n + 1);
+            qsort(cuts, ncut, sizeof cuts[0], compare_size);
+            rc = json_fed(json, n, o, cuts, ncut, msg, sizeof msg, &s);
+            expect_same("JSON, random pieces", label, w, rc, msg, &s);
+            if (mode == 2 && rc == CP_OK) CHECK(s.drops == 0);
+            if (mode >= 3) CHECK(s.drops <= 1);
+            json_drops += s.drops;
+            cp_buf_free(&s.out);
+        }
+        if (mode == 1) cp_buf_free(&own.out);
+    }
+    cp_buf_free(&base.out);
+}
+
+static void test_json_sessions(void) {
+    static const char *const inputs[] = {
+        "[{\"v\":123456789123456789.123456,\"zip\":\"00501\",\"n\":1},{\"v\":null,\"zip\":\"02134\",\"n\":2.5}]",
+        "{\"id\":1,\"m\":5,\"o\":{\"a\":1.50,\"tags\":[\"x\"]},\"x\":{\"k\":1}}\n{\"id\":2,\"m\":\"five\",\"o\":null,\"x\":7}"
+        "\n\n{\"id\":3}\n",
+        "{\"e\":[],\"o\":{},\"n\":null,\"l\":[[1],[]]}",
+        "{\"s\":{\"a\\\"b\":1,\"c\":[{\"d\":true}]}}\n{\"s\":{\"c\":[]}}",
+        "\xef\xbb\xbf[{\"a\":1} , {\"a\":2}\n,{\"a\":3}]  \n",
+        "[{\"a\":1},]",
+        "[{\"a\":1}",
+        "[{\"a\":1}] {}",
+        "[{\"a\":1}] ]",
+        "{\"a\":1}\n{\"a\":2,}",
+        "{\"a\":1},{\"a\":2}",
+        "[{\"a\":1} {\"a\":2}]",
+        "{\"a\":\"\\\\\\\\\\\"}\"}\n{\"a\":\"\\\\\"}\n{\"a\":\"]}\"}",
+        "{\"a\":\"\xff\"}\n[",
+        "\xef\xbb\xbf{\"a\":1}\n{\"b\":\"\xc3\x28\"}",
+        "{\"a\":1}\n{\"A\":2}",
+        "  \n",
+        "\xef\xbb\xbf",
+        "\xef\xbb",
+        "",
+        "\"x\"",
+        "[]",
+        "[ ]",
+        "{}\n{}",
+        "{\"a\":1}{\"a\":2}{\"a\":3}",
+    };
+    for (size_t i = 0; i < sizeof inputs / sizeof inputs[0]; i++) {
+        for (int t = 0; t < 3; t++) {
+            cp_testing_json_target = t == 2 ? 0 : 1 + (size_t)t * 7;
+            cp_testing_json_block = 64;
+            json_session_case(inputs[i], strlen(inputs[i]), i, 1);
+        }
+    }
+    cp_buf doc = {0};
+    for (int round = 0; round < 300; round++) {
+        random_json(&doc);
+        cp_testing_json_target = 1 + (size_t)(json_random() % 64);
+        cp_testing_json_block = 64 * (1 + (size_t)(json_random() % 3));
+        json_session_case((const char *)doc.data, doc.len, 100 + (size_t)round, doc.len < 400);
+    }
+    cp_testing_json_target = 0;
+    cp_testing_json_block = 0;
+
+    /* megabytes in random pieces with real blocks: written while arriving with exact or right expected types, dropped
+       once when expected types turn out wrong */
+    cp_buf_free(&doc);
+    cp_buf_byte(&doc, '[');
+    for (int r = 0; r < 40000; r++) {
+        char line[192];
+        int k = snprintf(line, sizeof line,
+                         "%s\n {\"id\":%d,\"tags\":[\"t%d\",\"\\\"q\\\\\"],\"o\":{\"v\":%d.%02d,\"w\":[{\"z\":\"%s\"}]},"
+                         "\"when\":\"2025-01-%02d\"}",
+                         r ? "," : "", r, r % 7, r, r % 100, r % 3 ? "a]}" : "b\\\\", r % 28 + 1);
+        cp_buf_put(&doc, line, (size_t)k);
+    }
+    cp_buf_put(&doc, ",{\"id\":40000,\"o\":{\"v\":0.125}}]\n", 31);
+    char msg[4096];
+    cp_testing_json_target = 150000;
+    cp_options infer = json_options(4000, NULL, 0);
+    outcome base;
+    json_whole((const char *)doc.data, doc.len, &infer, &base);
+    CHECK(base.rc == CP_OK && strstr(base.msg, "\"rows\":40001") &&
+          strstr(base.msg, "\"type\":\"STRUCT(\\\"v\\\" DECIMAL(18,3), \\\"w\\\" STRUCT(\\\"z\\\" VARCHAR)[])\""));
+    cp_column_spec specs[8];
+    char names[8][256], types[8][1024];
+    int nspecs = json_specs(base.msg, specs, names, types, 8);
+    CHECK(nspecs == 4);
+    static const cp_column_spec exact[2] = {{"id", CP_BIGINT, 0, 0, 0, NULL}, {"when", CP_DATE, 0, 0, 0, NULL}};
+    for (int mode = 0; mode < 5; mode++) {
+        cp_options o = infer;
+        outcome own, *w = &base;
+        cp_column_spec guess[8];
+        memcpy(guess, specs, sizeof guess);
+        if (mode == 1) {
+            o.schema = exact;
+            o.schema_count = 2;
+            json_whole((const char *)doc.data, doc.len, &o, &own);
+            w = &own;
+            CHECK(own.rc == CP_OK);
+        } else if (mode >= 2) {
+            if (mode == 3) guess[1].type = "BIGINT[]"; /* the first value misfits */
+            if (mode == 4) guess[2].type = "STRUCT(\"v\" DECIMAL(18,2), \"w\" STRUCT(\"z\" VARCHAR)[])"; /* the last */
+            o.schema = guess;
+            o.schema_count = nspecs;
+            o.schema_mode = CP_SCHEMA_EXPECTED;
+        }
+        for (int round = 0; round < 3; round++) {
+            size_t cuts[16];
+            size_t ncuts = 2 + json_random() % 14;
+            for (size_t k = 0; k < ncuts; k++) cuts[k] = json_random() % (doc.len + 1);
+            qsort(cuts, ncuts, sizeof cuts[0], compare_size);
+            sink s = {{0}, -1};
+            int rc = json_fed((const char *)doc.data, doc.len, o, cuts, ncuts, msg, sizeof msg, &s);
+            expect_same("JSON, random pieces of megabytes", 1000 + (size_t)mode, w, rc, msg, &s);
+            if (mode == 0) CHECK(s.before_begin == 0 && s.drops == 0);
+            if (mode == 2) CHECK(s.drops == 0);
+            if (mode == 3 || mode == 4) CHECK(s.drops <= 1);
+            cp_buf_free(&s.out);
+        }
+        /* fed in ten even pieces, the builds start long before the end */
+        size_t cuts[10];
+        for (size_t k = 0; k < 10; k++) cuts[k] = doc.len * k / 10;
+        sink s = {{0}, -1};
+        int rc = json_fed((const char *)doc.data, doc.len, o, cuts, 10, msg, sizeof msg, &s);
+        expect_same("JSON, ten pieces", 1100 + (size_t)mode, w, rc, msg, &s);
+        if (mode == 1) CHECK(s.before_begin > s.out.len / 2); /* begins once every value is known to fit */
+        if (mode == 1 || mode == 2) CHECK(s.drops == 0);
+        if (mode >= 3) CHECK(s.drops <= 1);
+        /* the last chunk is built only once the window has moved past the first ones: they were written */
+        if (mode == 4 && doc.len / 150000 > (size_t)cp_configure(0) + 3) CHECK(s.drops == 1);
+        json_drops += s.drops;
+        cp_buf_free(&s.out);
+        if (mode == 1) cp_buf_free(&own.out);
+    }
+    cp_buf_free(&base.out);
+
+    /* invalid UTF-8 fails the feed that makes it certain; any other error waits for the end */
+    sink s = {{0}, -1};
+    cp_host h = host_of(&s, 0);
+    cp_options o = json_options(0, NULL, 0);
+    o.format = CP_FORMAT_JSON;
+    cp_session *session = NULL;
+    size_t bad = (size_t)3 << 19, checked = ((size_t)2 << 20) + 3; /* UTF-8 is checked in spans of 1 MiB */
+    CHECK(doc.len > checked);
+    uint8_t kept = doc.data[bad];
+    doc.data[bad] = 0xC3;
+    CHECK(cp_session_open(&o, &session, msg, sizeof msg) == CP_OK);
+    CHECK(cp_session_feed(session, doc.data, doc.len / 8, &h, msg, sizeof msg) == CP_OK);
+    CHECK(cp_session_feed(session, doc.data, checked - 1, &h, msg, sizeof msg) == CP_OK);
+    CHECK(cp_session_feed(session, doc.data, checked, &h, msg, sizeof msg) == CP_INVALID_INPUT &&
+          strstr(msg, "the JSON is not valid UTF-8 at line") && strstr(msg, "(byte 1572864)"));
+    CHECK(cp_session_finish(session, doc.data, doc.len, &h, msg, sizeof msg) == CP_INVALID_INPUT);
+    cp_session_close(session);
+    doc.data[bad] = kept;
+    doc.data[1] = 'x'; /* a syntax error at the start: reported only by finish */
+    CHECK(cp_session_open(&o, &session, msg, sizeof msg) == CP_OK);
+    CHECK(cp_session_feed(session, doc.data, doc.len / 2, &h, msg, sizeof msg) == CP_OK);
+    CHECK(cp_session_finish(session, doc.data, doc.len, &h, msg, sizeof msg) == CP_INVALID_INPUT &&
+          strstr(msg, "JSON error on line 1 (byte 1)"));
+    cp_session_close(session);
+    CHECK(cp_session_open(&o, &session, msg, sizeof msg) == CP_OK); /* closed unfinished, with work queued */
+    CHECK(cp_session_feed(session, doc.data + 2, doc.len - 2, &h, msg, sizeof msg) == CP_OK);
+    cp_session_close(session);
+    CHECK(cp_session_open(&o, &session, msg, sizeof msg) == CP_OK);
+    CHECK(cp_session_feed(session, doc.data, 10, &h, msg, sizeof msg) == CP_OK);
+    CHECK(cp_session_feed(session, doc.data, 9, &h, msg, sizeof msg) == CP_BAD_OPTIONS); /* shrank */
+    cp_session_close(session);
+    cp_buf_free(&s.out);
+    cp_buf_free(&s.columns);
+    cp_testing_json_target = 0;
+    cp_buf_free(&doc);
+    CHECK(json_drops > 0); /* some expected types were dropped after writing */
+}
+
 static void test_json(void) {
     test_debug_format();
     test_json_messages();
@@ -430,4 +732,5 @@ static void test_json(void) {
     test_json_chunking();
     test_json_host();
     test_json_concurrent();
+    test_json_sessions();
 }

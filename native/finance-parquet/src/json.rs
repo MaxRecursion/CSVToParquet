@@ -18,36 +18,35 @@ use std::{
     sync::Arc,
 };
 
-use arrow_array::{ArrayRef, ListArray, RecordBatch, StructArray};
+use arrow_array::{ArrayRef, ListArray, StructArray};
 use arrow_buffer::{NullBufferBuilder, OffsetBuffer, ScalarBuffer};
-use arrow_schema::{DataType, Field, Fields, Schema};
+use arrow_schema::{DataType, Field, Fields};
 
 use crate::{
-    Cancel, Error, Summary,
+    Error,
     columns::{Builder, preview},
-    host::Output,
-    pipeline::{self, Stop, WriterConfig},
-    scalar::{Infer, NumberShape, duckdb_name},
+    pipeline::Stop,
+    scalar::{Infer, NumberShape},
 };
 
-struct JsonError {
-    offset: usize,
-    message: String,
+pub(crate) struct JsonError {
+    pub(crate) offset: usize,
+    pub(crate) message: String,
 }
 
-type JResult<T> = Result<T, JsonError>;
+pub(crate) type JResult<T> = Result<T, JsonError>;
 
 fn err<T>(offset: usize, message: impl Into<String>) -> JResult<T> {
     Err(JsonError { offset, message: message.into() })
 }
 
-struct Reader<'a> {
-    data: &'a [u8],
-    pos: usize,
+pub(crate) struct Reader<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) pos: usize,
 }
 
 #[inline]
-fn is_ws(b: u8) -> bool {
+pub(crate) fn is_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r')
 }
 
@@ -252,22 +251,31 @@ const SCALAR: u8 = 4;
 
 /// The inferred shape of every value seen at one position (a column, a struct field or list items).
 #[derive(Default, Clone)]
-struct Node {
+pub(crate) struct Node {
     kinds: u8,
     scalar: Infer,
-    fields: Vec<(String, Node)>,
+    pub(crate) fields: Vec<(String, Node)>,
     index: HashMap<String, usize>,
     item: Option<Box<Node>>,
     stamp: u64,
 }
 
-struct Ctx {
+#[derive(Default)]
+pub(crate) struct Ctx {
     stamp: u64,
     scratch: String,
+    /// A key the types do not have is an error: expected types (a guess) do not fit.
+    strict: bool,
+}
+
+impl Ctx {
+    pub(crate) fn new(strict: bool) -> Self {
+        Self { stamp: 0, scratch: String::new(), strict }
+    }
 }
 
 impl Node {
-    fn observe(&mut self, r: &mut Reader<'_>, ctx: &mut Ctx, depth: usize) -> JResult<()> {
+    pub(crate) fn observe(&mut self, r: &mut Reader<'_>, ctx: &mut Ctx, depth: usize) -> JResult<()> {
         if depth > 512 {
             return err(r.pos, "JSON nesting is deeper than 512 levels");
         }
@@ -362,7 +370,7 @@ impl Node {
         }
     }
 
-    fn merge(&mut self, other: &Node) {
+    pub(crate) fn merge(&mut self, other: &Node) {
         self.kinds |= other.kinds;
         self.scalar.merge(&other.scalar);
         for (name, node) in &other.fields {
@@ -396,7 +404,7 @@ impl Node {
     }
 }
 
-fn struct_fields(fields: &[(String, Node)], path: &str) -> Result<Fields, Error> {
+pub(crate) fn struct_fields(fields: &[(String, Node)], path: &str) -> Result<Fields, Error> {
     let mut lower = HashSet::new();
     fields
         .iter()
@@ -417,10 +425,10 @@ fn struct_fields(fields: &[(String, Node)], path: &str) -> Result<Fields, Error>
 
 /// The deepest Parquet definition level a column may have: DuckDB reads levels as bytes, and fails (invalidating the
 /// whole database) on a file with deeper ones.
-const MAX_LEVEL: usize = 255;
+pub(crate) const MAX_LEVEL: usize = 255;
 
 /// The largest definition level of a nullable column of this type: one per optional level, two per list.
-fn max_definition(data_type: &DataType) -> usize {
+pub(crate) fn max_definition(data_type: &DataType) -> usize {
     match data_type {
         DataType::Struct(fields) => 1 + fields.iter().map(|f| max_definition(f.data_type())).max().unwrap_or(0),
         DataType::List(item) => 2 + max_definition(item.data_type()),
@@ -429,14 +437,14 @@ fn max_definition(data_type: &DataType) -> usize {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum ScalarKind {
+pub(crate) enum ScalarKind {
     Text,
     Bool,
     Number,
     Temporal,
 }
 
-enum JBuilder {
+pub(crate) enum JBuilder {
     Scalar(Builder, ScalarKind),
     Struct {
         fields: Fields,
@@ -454,7 +462,7 @@ enum JBuilder {
 }
 
 impl JBuilder {
-    fn new(data_type: &DataType, capacity: usize) -> Result<Self, Error> {
+    pub(crate) fn new(data_type: &DataType, capacity: usize) -> Result<Self, Error> {
         Ok(match data_type {
             DataType::Struct(fields) => Self::Struct {
                 index: fields.iter().enumerate().map(|(i, f)| (f.name().clone(), i)).collect(),
@@ -499,14 +507,14 @@ impl JBuilder {
         }
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Self::Scalar(..) => 0,
             Self::Struct { nulls, .. } | Self::List { nulls, .. } => nulls.len(),
         }
     }
 
-    fn append(&mut self, r: &mut Reader<'_>, ctx: &mut Ctx, depth: usize) -> JResult<()> {
+    pub(crate) fn append(&mut self, r: &mut Reader<'_>, ctx: &mut Ctx, depth: usize) -> JResult<()> {
         let next = r.peek();
         let at = r.pos;
         if next == Some(b'n') {
@@ -580,6 +588,9 @@ impl JBuilder {
                         let key_at = r.pos;
                         let key = r.string(&mut ctx.scratch)?;
                         let slot = index.get(key).copied();
+                        if slot.is_none() && ctx.strict {
+                            return err(key_at, "a key the expected types do not have");
+                        }
                         r.expect(b':', "':'")?;
                         match slot {
                             Some(i) => {
@@ -645,7 +656,7 @@ impl JBuilder {
         }
     }
 
-    fn finish(&mut self) -> Result<ArrayRef, Error> {
+    pub(crate) fn finish(&mut self) -> Result<ArrayRef, Error> {
         Ok(match self {
             Self::Scalar(b, _) => b.finish(),
             Self::Struct { fields, children, nulls, .. } => {
@@ -660,81 +671,8 @@ impl JBuilder {
     }
 }
 
-/// Where the records are and how they are separated.
-struct Layout {
-    start: usize,
-    end: usize,
-    array: bool,
-}
-
-fn layout(bytes: &[u8]) -> Result<Layout, Error> {
-    let start = bytes.iter().position(|&b| !is_ws(b)).ok_or_else(|| Error::invalid("the upload is empty"))?;
-    match bytes[start] {
-        b'[' => {
-            let end = bytes.iter().rposition(|&b| !is_ws(b)).unwrap();
-            if bytes[end] != b']' || end == start {
-                return Err(Error::invalid("a JSON array upload must end with ']'"));
-            }
-            Ok(Layout { start: start + 1, end, array: true })
-        }
-        b'{' => Ok(Layout { start, end: bytes.len(), array: false }),
-        _ => Err(Error::invalid("expected a JSON array of objects or one object per line")),
-    }
-}
-
-/// Chunk boundaries right after a top-level record's closing brace, roughly `target` bytes apart.
-///
-/// The scan only looks for record ends and never reports an error: where the input stops making sense (a string that
-/// never closes, a closing bracket too many) it stops splitting, and the parser reports the first error, which is
-/// therefore the same whatever the input's size or the number of threads.
-fn chunk_bounds(bytes: &[u8], layout: &Layout, target: usize) -> Vec<usize> {
-    let mut bounds = vec![layout.start];
-    if layout.end - layout.start > target {
-        let mut depth: i64 = 0;
-        let mut i = layout.start;
-        let mut next = layout.start + target;
-        'scan: while i < layout.end {
-            match bytes[i] {
-                b'"' => {
-                    let mut j = i + 1;
-                    loop {
-                        match memchr::memchr2(b'"', b'\\', &bytes[j..layout.end]) {
-                            None => break 'scan,
-                            Some(k) if bytes[j + k] == b'\\' => {
-                                j += k + 2;
-                                if j > layout.end {
-                                    break 'scan;
-                                }
-                            }
-                            Some(k) => {
-                                i = j + k;
-                                break;
-                            }
-                        }
-                    }
-                }
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' => {
-                    depth -= 1;
-                    if depth < 0 {
-                        break;
-                    }
-                    if depth == 0 && i + 1 >= next && i + 1 < layout.end {
-                        bounds.push(i + 1);
-                        next = i + 1 + target;
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-    }
-    bounds.push(layout.end);
-    bounds
-}
-
 /// Visits each record in one chunk. `first` is true for the first chunk of an array upload.
-fn for_each_record(
+pub(crate) fn for_each_record(
     r: &mut Reader<'_>,
     end: usize,
     array: bool,
@@ -768,97 +706,6 @@ fn for_each_record(
             stop.check()?;
         }
     }
-}
-
-pub(crate) fn convert(
-    bytes: &[u8],
-    explicit: Option<Vec<Field>>,
-    output: &Arc<Output>,
-    writer: &WriterConfig,
-    cancel: &Cancel,
-) -> Result<Summary, Error> {
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    let line_of = |offset: usize| 1 + bytes[..offset.min(bytes.len())].iter().filter(|&&b| b == b'\n').count();
-    let fail = |e: JsonError| {
-        Error::invalid(format!("JSON error on line {} (byte {}): {}", line_of(e.offset), e.offset, e.message))
-    };
-    if let Err(e) = simdutf8::basic::from_utf8(bytes) {
-        let _ = e;
-        let valid = simdutf8::compat::from_utf8(bytes).map_or_else(|e| e.valid_up_to(), |_| bytes.len());
-        return Err(Error::invalid(format!("the JSON is not valid UTF-8 at line {} (byte {valid})", line_of(valid))));
-    }
-    let layout = layout(bytes)?;
-    let target = (bytes.len() / (pipeline::threads() * 2).max(1)).clamp(1 << 20, 16 << 20);
-    let bounds = chunk_bounds(bytes, &layout, target);
-    let chunks = bounds.len() - 1;
-    let reader = |i: usize| Reader { data: &bytes[..bounds[i + 1]], pos: bounds[i] };
-
-    let (fields, counts): (Vec<Field>, Option<Vec<usize>>) = match explicit {
-        Some(fields) => (fields, None),
-        None => {
-            let mut root = Node::default();
-            let mut counts = Vec::with_capacity(chunks);
-            let infer = |i: usize, stop: &Stop<'_>| -> Result<(Node, usize), Error> {
-                let mut r = reader(i);
-                let mut node = Node::default();
-                let mut ctx = Ctx { stamp: 0, scratch: String::new() };
-                let rows = for_each_record(&mut r, bounds[i + 1], layout.array, i == 0, stop, |r| node.observe(r, &mut ctx, 0))?
-                    .map_err(fail)?;
-                Ok((node, rows))
-            };
-            pipeline::run_ordered(
-                chunks,
-                &infer,
-                |_, (node, rows)| {
-                    root.merge(&node);
-                    counts.push(rows);
-                    Ok(())
-                },
-                cancel,
-            )?;
-            if root.fields.is_empty() {
-                return Err(Error::invalid(
-                    "the JSON has no fields to infer columns from (an empty array or only empty objects); send X-Parquet-Schema",
-                ));
-            }
-            let fields = struct_fields(&root.fields, "")?;
-            if fields.iter().any(|f| max_definition(f.data_type()) > MAX_LEVEL) {
-                return Err(Error::invalid(format!(
-                    "the JSON nests lists and objects too deeply for Parquet readers (more than {MAX_LEVEL} levels)"
-                )));
-            }
-            (fields.iter().map(|f| f.as_ref().clone()).collect(), Some(counts))
-        }
-    };
-
-    let schema = Arc::new(Schema::new(fields));
-    let record_type = DataType::Struct(schema.fields().clone());
-    let build = |i: usize, stop: &Stop<'_>| -> Result<Vec<Vec<RecordBatch>>, Error> {
-        let capacity = counts.as_ref().map_or(1024, |c| c[i]);
-        let mut builder = JBuilder::new(&record_type, capacity)?;
-        let mut r = reader(i);
-        let mut ctx = Ctx { stamp: 0, scratch: String::new() };
-        for_each_record(&mut r, bounds[i + 1], layout.array, i == 0, stop, |r| builder.append(r, &mut ctx, 0))?
-            .map_err(fail)?;
-        let rows = builder.len();
-        let JBuilder::Struct { children, .. } = &mut builder else { unreachable!() };
-        let arrays = children.iter_mut().map(JBuilder::finish).collect::<Result<Vec<_>, _>>()?;
-        let batch = RecordBatch::try_new_with_options(
-            Arc::clone(&schema),
-            arrays,
-            &arrow_array::RecordBatchOptions::new().with_row_count(Some(rows)),
-        )?;
-        Ok(pipeline::split_groups(vec![batch], writer.max_row_group_rows))
-    };
-    // With inferred types every record already parsed and every value fits, so the output streams from the start.
-    let rows_known = counts.as_ref().map(|c| c.iter().sum::<usize>() as u64);
-    let (rows, row_groups) =
-        pipeline::write_parquet(output, Arc::clone(&schema), writer, chunks, &build, cancel, rows_known)?;
-    Ok(Summary {
-        rows,
-        row_groups,
-        columns: schema.fields().iter().map(|f| (f.name().clone(), duckdb_name(f.data_type()))).collect(),
-    })
 }
 
 #[cfg(test)]

@@ -37,20 +37,23 @@ public sealed class NativeConversionException(int statusCode, string message) : 
     public int StatusCode { get; } = statusCode;
 }
 
-/// <summary>How a CSV session uses a schema.</summary>
+/// <summary>How a session uses a schema.</summary>
 internal enum SchemaMode
 {
     /// <summary>Exactly these columns and types: a value that does not fit is an error.</summary>
     Exact = 0,
 
-    /// <summary>A guess at every header column's inferred type (for example from an earlier upload with the same header):
-    /// the conversion builds with it while the upload arrives and keeps the result only if inference over every value
-    /// agrees. The output is always what inference alone would give.</summary>
+    /// <summary>A guess at every column's inferred type, for example from an earlier upload with the same CSV header or
+    /// the same first JSON record's keys: the conversion builds with it while the upload arrives and keeps the result
+    /// only if inference over every value agrees. The output is always what inference alone would give.</summary>
     Expected = 1
 }
 
-/// <summary>Options of a CSV session; <paramref name="Schema"/> is null to infer every column.</summary>
-internal sealed record CsvSessionOptions(
+/// <summary>Options of a session: CSV or JSON (Base64 CSV is decoded before the library sees it).
+/// <paramref name="Schema"/> is null to infer every column; JSON expected types are passed by name, nested ones
+/// included.</summary>
+internal sealed record SessionOptions(
+    NativeInputFormat Format,
     int Level,
     char Delimiter,
     IReadOnlyList<KeyValuePair<string, string>>? Schema,
@@ -175,8 +178,8 @@ internal sealed unsafe class HostBinding : IDisposable
     private static int OnCancelled(nint context) => Of(context).Token.IsCancellationRequested ? 1 : 0;
 }
 
-/// <summary>A CSV conversion fed while the upload arrives (both libraries' session ABI).</summary>
-internal unsafe interface ICsvSession : IDisposable
+/// <summary>A conversion fed while the upload arrives (both libraries' session ABI).</summary>
+internal unsafe interface INativeSession : IDisposable
 {
     /// <summary>The input received so far. Throws the conversion's failure as soon as it is certain.</summary>
     void Feed(byte* data, ulong length, HostBinding host);
@@ -185,19 +188,13 @@ internal unsafe interface ICsvSession : IDisposable
     NativeConversionResult Finish(byte* data, ulong length, HostBinding host);
 }
 
-/// <summary>A native library: CSV in sessions fed while the upload arrives, JSON once the upload is complete.</summary>
-internal unsafe interface INativeEngine
+/// <summary>A native library: CSV and JSON in sessions fed while the upload arrives.</summary>
+internal interface INativeEngine
 {
     string Name { get; }
 
     /// <exception cref="NativeConversionException">400 for unusable options.</exception>
-    ICsvSession Open(CsvSessionOptions options);
-
-    /// <summary>Converts a whole JSON upload held in memory, writing the Parquet file through <paramref name="host"/>.
-    /// Blocks for the whole conversion; call it on a thread of its own.</summary>
-    /// <exception cref="NativeConversionException">422 when the data cannot be converted, 400 for unusable options.</exception>
-    NativeConversionResult ConvertJson(byte* data, ulong length, int level,
-        IReadOnlyCollection<KeyValuePair<string, string>>? schema, HostBinding host);
+    INativeSession Open(SessionOptions options);
 }
 
 internal static class NativeStatus

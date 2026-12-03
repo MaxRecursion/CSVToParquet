@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever an exported signature, a struct layout or a code below changes. */
-#define CP_ABI_VERSION 4
+#define CP_ABI_VERSION 5
 
 /* Status codes. */
 #define CP_OK 0
@@ -58,12 +58,18 @@ enum cp_kind {
     CP_TIME = 14          /* microseconds */
 };
 
+/* What a session converts (cp_options.format). */
+#define CP_FORMAT_CSV 0
+#define CP_FORMAT_JSON 1 /* records: a JSON array of objects, or objects separated by whitespace (NDJSON) */
+
 /* How cp_options.schema is used. */
 #define CP_SCHEMA_EXACT 0    /* the output holds exactly these columns and types; a value that does not fit is an error */
-#define CP_SCHEMA_EXPECTED 1 /* a guess at the whole header's inferred types (for example from an earlier upload): the
+#define CP_SCHEMA_EXPECTED 1 /* a guess at every column's inferred type (for example from an earlier upload): the
                                 conversion starts building with them at once and keeps the result only if inference over
-                                every value gives the same types; otherwise it converts with the inferred ones. The output
-                                is always what inference alone would give. */
+                                every value gives the same columns and types; otherwise it converts with the inferred
+                                ones. The output is always what inference alone would give. For CSV the guess names the
+                                whole header in order; for JSON every top-level key in order of first appearance, and a
+                                JSON guess naming a type inference never gives is ignored. */
 
 typedef struct cp_column_spec {
     const char *name; /* NUL-terminated UTF-8; must match a CSV header name, or a JSON key, exactly */
@@ -71,6 +77,9 @@ typedef struct cp_column_spec {
     int32_t precision;
     int32_t scale;
     int32_t reserved;
+    const char *type; /* JSON only, or NULL: the type exactly as the summaries name it, such as DECIMAL(18,2) or, in
+                         an expected schema, a nested type like BIGINT[] or STRUCT("a" BIGINT, "tags" VARCHAR[]);
+                         kind, precision and scale are then ignored. An exact schema takes scalar types only. */
 } cp_column_spec;
 
 typedef struct cp_options {
@@ -80,9 +89,11 @@ typedef struct cp_options {
     int32_t threads;            /* most of this conversion's tasks running at once; 0 = the whole shared pool */
     int64_t max_row_group_rows; /* 0 = 122880 */
     int32_t schema_count;       /* 0 = infer every column from the data */
-    int32_t schema_mode;        /* CP_SCHEMA_EXACT or (CSV only) CP_SCHEMA_EXPECTED */
+    int32_t schema_mode;        /* CP_SCHEMA_EXACT or CP_SCHEMA_EXPECTED */
     const cp_column_spec *schema;
     int64_t expected_length;    /* bytes the input will have, if known (0 = unknown); only sizes the work units */
+    int32_t format;             /* cp_session_open: CP_FORMAT_CSV or CP_FORMAT_JSON */
+    int32_t reserved;
 } cp_options;
 
 /* Receives the Parquet file in order. Return 0 to continue; anything else stops the conversion with CP_INTERNAL.
@@ -129,22 +140,26 @@ CP_EXPORT int32_t CP_CALL cp_convert_csv(const uint8_t *data, uint64_t length, c
 
 /*
  * Converts `length` bytes of UTF-8 JSON records to ZSTD Parquet, written through `host->write`, and returns like
- * cp_convert_csv. The input is a JSON array of objects, or objects separated by whitespace (such as newline-delimited
- * JSON). Nested objects become STRUCT and arrays LIST columns; a key whose values have different kinds becomes VARCHAR
- * holding each value's JSON text; JSON strings only ever become dates and timestamps. With a schema (CP_SCHEMA_EXACT,
- * scalar types only) the output holds exactly those keys, matched exactly; other keys are checked but skipped.
+ * cp_convert_csv: a JSON session fed once. The input is a JSON array of objects, or objects separated by whitespace
+ * (such as newline-delimited JSON). Nested objects become STRUCT and arrays LIST columns; a key whose values have
+ * different kinds becomes VARCHAR holding each value's JSON text; JSON strings only ever become dates and timestamps.
+ * With an exact schema the output holds exactly those keys, matched exactly; other keys are checked but skipped.
  * Types, values and messages are the Rust engine's (native/finance-parquet).
  */
 CP_EXPORT int32_t CP_CALL cp_convert_json(const uint8_t *data, uint64_t length, const cp_options *options,
                                           const cp_host *host, char *message, size_t message_capacity);
 
 /*
- * The CSV conversion, fed while the input arrives. Each call passes the input received so far: `data` points at its
+ * A conversion fed while the input arrives: CSV, or JSON with cp_options.format = CP_FORMAT_JSON. Each call passes the
+ * input received so far: `data` points at its
  * first byte and `length` bytes are readable. The address may change between calls (a host that grows a mapping), but
  * every byte passed must stay readable at every address it was passed at, and unchanged, until cp_session_close.
  *
  * cp_session_feed does what it can with the bytes so far (chunking, UTF-8 checks, type inference, and with a schema
- * the conversion itself, writing finished row groups) and returns; it may wait for workers to bound memory.
+ * the conversion itself, writing finished row groups) and returns; it may wait for workers to bound memory. A failure
+ * is returned as soon as it is certain: for CSV a bad header, or invalid UTF-8 with everything before it checked; for
+ * JSON invalid UTF-8 with everything before it checked (any other JSON error could still be outranked by invalid UTF-8
+ * later on, and is reported by cp_session_finish).
  * cp_session_finish takes the complete input and returns like cp_convert_csv. A session is used by one thread at a
  * time and must be closed whatever happened.
  */

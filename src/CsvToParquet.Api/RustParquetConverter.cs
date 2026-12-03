@@ -11,17 +11,16 @@ namespace CsvToParquet.Api;
 /// lossless whole-file type inference, parsing and encoding row groups in parallel on its own process-wide thread pool.
 /// </summary>
 /// <remarks>
-/// CSV conversions are sessions fed while the upload arrives; JSON is converted once the upload is complete. The library
-/// does no file I/O: the spooled upload is memory-mapped and the Parquet bytes come back through callbacks.
+/// Conversions are sessions fed while the upload arrives. The library does no file I/O: the spooled upload is
+/// memory-mapped and the Parquet bytes come back through callbacks.
 /// The library is loaded once at start-up. A library built for another ABI version (for example a stale DLL left in the
 /// IIS site folder) fails the start-up with a message naming the file, instead of crashing on the first request.
 /// The library is never unloaded: a conversion that outlives the host's shutdown timeout must not call into freed code.
 /// </remarks>
 internal sealed unsafe class RustParquetConverter : INativeEngine
 {
-    public const int ExpectedAbiVersion = 3;
+    public const int ExpectedAbiVersion = 4;
 
-    private readonly delegate* unmanaged[Cdecl]<byte*, ulong, int, byte*, NativeHost*, byte*, nuint, int> _convert;
     private readonly delegate* unmanaged[Cdecl]<byte*, nint*, byte*, nuint, int> _open;
     private readonly delegate* unmanaged[Cdecl]<nint, byte*, ulong, NativeHost*, byte*, nuint, int> _feed;
     private readonly delegate* unmanaged[Cdecl]<nint, byte*, ulong, NativeHost*, byte*, nuint, int> _finish;
@@ -57,8 +56,6 @@ internal sealed unsafe class RustParquetConverter : INativeEngine
                 $"The native Parquet library '{LibraryPath}' implements ABI version {version}, but this build needs {ExpectedAbiVersion}. Redeploy it from this build.");
         }
 
-        _convert = (delegate* unmanaged[Cdecl]<byte*, ulong, int, byte*, NativeHost*, byte*, nuint, int>)
-            NativeLibrary.GetExport(library, "fp_convert_v3");
         _open = (delegate* unmanaged[Cdecl]<byte*, nint*, byte*, nuint, int>)NativeLibrary.GetExport(library, "fp_session_open");
         _feed = (delegate* unmanaged[Cdecl]<nint, byte*, ulong, NativeHost*, byte*, nuint, int>)
             NativeLibrary.GetExport(library, "fp_session_feed");
@@ -70,13 +67,15 @@ internal sealed unsafe class RustParquetConverter : INativeEngine
         logger.LogInformation("Native Parquet converter ready: {Path}, {Threads} worker threads", LibraryPath, Threads);
     }
 
-    /// <summary>Opens a CSV session.</summary>
+    /// <summary>Opens a session.</summary>
     /// <exception cref="NativeConversionException">400 for unusable options.</exception>
-    public ICsvSession Open(CsvSessionOptions settings)
+    public INativeSession Open(SessionOptions settings)
     {
         var message = new byte[NativeStatus.MessageCapacity];
-        var options = NativeStatus.Utf8(OptionsJson(settings.Level, settings.Delimiter == ',' ? null : settings.Delimiter.ToString(),
-            settings.Schema, settings.Mode, settings.ExpectedLength));
+        var isJson = settings.Format == NativeInputFormat.Json;
+        var options = NativeStatus.Utf8(OptionsJson(settings.Level,
+            isJson || settings.Delimiter == ',' ? null : settings.Delimiter.ToString(), settings.Schema, settings.Mode,
+            settings.ExpectedLength, isJson ? "json" : null));
         nint session;
         int status;
         fixed (byte* json = options)
@@ -86,24 +85,7 @@ internal sealed unsafe class RustParquetConverter : INativeEngine
         return new Session(this, session, message);
     }
 
-    /// <summary>Converts a whole JSON upload held in memory, writing the Parquet file through <paramref name="host"/>.</summary>
-    /// <remarks>Blocks for the whole conversion; call it on a thread of its own.</remarks>
-    public NativeConversionResult ConvertJson(byte* data, ulong length, int level,
-        IReadOnlyCollection<KeyValuePair<string, string>>? schema, HostBinding host)
-    {
-        var message = new byte[NativeStatus.MessageCapacity];
-        var options = NativeStatus.Utf8(OptionsJson(level, null, schema, SchemaMode.Exact, 0));
-        var native = host.Host;
-        int status;
-        fixed (byte* json = options)
-        fixed (byte* text = message)
-            status = _convert(data, length, (int)NativeInputFormat.Json, json, &native, text, (nuint)message.Length);
-        var detail = NativeStatus.Text(message);
-        NativeStatus.ThrowIfFailed(status, detail, host, "Native Parquet");
-        return NativeConversionResult.Parse(detail);
-    }
-
-    private sealed class Session(RustParquetConverter library, nint handle, byte[] message) : ICsvSession
+    private sealed class Session(RustParquetConverter library, nint handle, byte[] message) : INativeSession
     {
         private nint _handle = handle;
 
@@ -139,12 +121,13 @@ internal sealed unsafe class RustParquetConverter : INativeEngine
 
     /// <summary>The library's options object, for example <c>{"zstdLevel":3,"schema":{"id":"BIGINT"}}</c>.</summary>
     internal static string OptionsJson(int level, string? delimiter, IReadOnlyCollection<KeyValuePair<string, string>>? schema,
-        SchemaMode mode, long expectedLength)
+        SchemaMode mode, long expectedLength, string? format = null)
     {
         var buffer = new ArrayBufferWriter<byte>(256);
         using (var writer = new Utf8JsonWriter(buffer))
         {
             writer.WriteStartObject();
+            if (format is not null) writer.WriteString("format", format);
             writer.WriteNumber("zstdLevel", level);
             if (delimiter is not null) writer.WriteString("delimiter", delimiter);
             if (schema is not null)

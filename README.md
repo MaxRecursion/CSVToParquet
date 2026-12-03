@@ -74,13 +74,11 @@ Taking `POST /api/convert/csv-to-zstd-parquet` as the example:
 
 1. **Admission.** A limiter caps how many requests run at once (`MaxConcurrentRequests`) and queues the rest; past the queue, a request gets 503. Before reading the body, the route rejects a wrong content type (415), an upload over the size limit (413), too little free disk space (507) or an invalid `X-Parquet-Schema` header (400).
 2. **Spooling.** The body is written to a temp file in `WorkDirectory`, and decompressed (gzip, deflate, Brotli) or Base64-decoded on the way. The file is memory-mapped, so the engine reads it directly instead of copying it into .NET memory.
-3. **Converting while it arrives.** For CSV, an engine *session* reads the file as it grows:
+3. **Converting while it arrives.** For CSV and JSON alike, an engine *session* reads the file as it grows:
    - it cuts the data into chunks at record boundaries;
    - it checks that the text is valid UTF-8;
    - it works out each column's type;
-   - when the types are already known, it also builds the Parquet row groups. Types are known when the client sends them in `X-Parquet-Schema`, or when an earlier upload had the same header.
-
-   JSON is converted once the upload is complete.
+   - when the types are already known, it also builds the Parquet row groups. Types are known when the client sends them in `X-Parquet-Schema`, or when an earlier upload had the same CSV header, or a first JSON record with the same keys.
 4. **Finishing.** After the last byte, the request takes a conversion slot (`MaxConcurrentConversions`), so many uploads can arrive at once without overloading the CPU. The engine finishes the rest on its pool of worker threads.
 5. **Sending the result.** The engine hands the Parquet bytes to the API through a callback. Once nothing in the data can make the conversion fail, the API starts streaming the file to the client while later parts are still being written. With `keep=true` the file is kept under `/api/results/{id}` instead, and DuckDB-WASM reads only the parts it needs, with HTTP range requests.
 6. **Cleaning up.** Temp files are deleted when the response ends, and a client that disconnects cancels its conversion.
@@ -205,7 +203,7 @@ The last two rows are the point: converting no longer holds thread-pool threads,
 | 400 | Empty body, a malformed or truncated request, a body that is not valid gzip, deflate or Brotli data, or unusable options (`level`, `delimiter`, `X-Parquet-Schema`, `X-Uncompressed-Length`) |
 | 413 | Upload larger than `MaxUploadBytes` (under IIS, uploads over ~4 GB are rejected by IIS itself with 404.13) |
 | 415 | A `Content-Type` the route does not accept, a charset other than UTF-8, or a `Content-Encoding` other than `gzip`, `deflate` or `br` (the DuckDB routes take uncompressed bodies only) |
-| 422 | The upload cannot be converted: malformed CSV or JSON, invalid UTF-8, a row with the wrong number of fields, or a value that does not fit a declared type. `detail` names the line, column and value. On the ZSTD CSV routes, a bad header, or invalid UTF-8 with every row before it checked, is answered before the upload ends |
+| 422 | The upload cannot be converted: malformed CSV or JSON, invalid UTF-8, a row with the wrong number of fields, or a value that does not fit a declared type. `detail` names the line, column and value. On the ZSTD routes, invalid UTF-8 with everything before it checked, or a bad CSV header, is answered before the upload ends |
 | 500 | Server-side DuckDB failure (out of memory, I/O error) |
 | 503 | Over `MaxConcurrentRequests` + `MaxQueuedRequests`, or no conversion slot came free within `ConversionQueueTimeoutSeconds`. Carries `Retry-After` |
 | 507 | Free space on the WorkDirectory drive is less than 2 × the upload: `Content-Length`, or `X-Uncompressed-Length` for a compressed body |
@@ -387,7 +385,7 @@ The response is `converted.parquet` (`application/vnd.apache.parquet`) with thes
 
 - `X-Parquet-Rows`: the row count;
 - `X-Parquet-Schema`: the written columns and DuckDB types as JSON, for example `{"id":"BIGINT","amount":"DECIMAL(18,2)"}`. Send the same value back as the request's `X-Parquet-Schema` to pin the types of later conversions;
-- `X-Parquet-Schema-Cache` (CSV): `hit` when the types remembered for the header were right, `stale` when they were not, `miss` when there were none ([details](#remembered-schemas));
+- `X-Parquet-Schema-Cache`: `hit` when the types remembered for the CSV header, or for the first JSON record's keys, were right, `stale` when they were not, `miss` when there were none ([details](#remembered-schemas));
 - `Server-Timing`: `upload` (receiving the body, while the conversion keeps pace), `queue` (from the last byte until a conversion slot) and `convert` (from the slot until the first Parquet byte).
 
 ```powershell
@@ -422,10 +420,10 @@ For a 500 MB CSV the `201` arrives 1.3 s after the upload starts (on loopback), 
 
 ### Remembered schemas
 
-The service remembers the column types it last wrote for each CSV header (`Conversion:SchemaCacheEntries`, keyed by the header's exact bytes and the delimiter, in memory). When a later upload starts with the same header and has no `X-Parquet-Schema`, the native library is given those types as an *expected* schema. It encodes row groups with them while the upload arrives, and still observes every value for type inference. At the end there are two outcomes:
+The service remembers the column types it last wrote for each CSV header and each JSON record shape (`Conversion:SchemaCacheEntries`, in memory). A CSV is keyed by its header's exact bytes and the delimiter; JSON by the top-level keys of its first record, in order, so an array and NDJSON of the same records share an entry. When a later upload starts the same way and has no `X-Parquet-Schema`, the native library is given those types, nested ones included, as an *expected* schema. It encodes row groups with them while the upload arrives, and still observes every value for type inference. At the end there are two outcomes:
 
 - If inference over the whole file gives the same types, the work done during the upload is kept, and the response follows the last byte almost at once (`X-Parquet-Schema-Cache: hit`).
-- If not (say a late `12.5` in a column that was all integers before), what was built is dropped and the file is converted again with the inferred types (`stale`).
+- If not (say a late `12.5` in a column that was all integers before, or a JSON key the first records did not have), what was built is dropped and the file is converted again with the inferred types (`stale`).
 
 **The output is always exactly what inference alone would produce**, byte for byte, and the tests check this on both engines. A wrong guess only costs the CPU time spent during the upload.
 
@@ -477,8 +475,9 @@ Measured on the 4-core, 16 GB Linux container used for this work, with synthetic
 | 500 MB CSV, header seen before | **1.24 s** | 1.41 s | — |
 | 500 MB CSV as Base64 (675 MB, 76-character lines) | **1.51 s** (was 1.64) | 1.71 s (was 1.70) | — |
 | Four 100 MB uploads at once | **0.91 s** (was 1.08) | 0.99 s (was 1.09) | — |
-| 210 MB JSON array (785k records, the 100 MB CSV's data) | 0.84 s | **0.52 s** | — |
-| 208 MB NDJSON (the same records) | 0.80 s | **0.56 s** | — |
+| 210 MB JSON array (785k records, the 100 MB CSV's data) | 0.56 s (was 0.82) | **0.43 s** (was 0.50) | — |
+| 208 MB NDJSON (the same records) | 0.53 s (was 0.72) | **0.40 s** (was 0.43) | — |
+| 210 MB JSON array, first record's keys seen before | 0.54 s | **0.36 s** | — |
 
 **On a 1 Gbit/s link** (curl limited to 125 MB/s, so the upload alone takes 4.0 s for 500 MB, or 1.6 s gzipped):
 
@@ -490,17 +489,23 @@ Measured on the 4-core, 16 GB Linux container used for this work, with synthetic
 | Gzipped (202 MB), types inferred | 3.29 s | 3.42 s |
 | Gzipped, header seen before | **2.64 s** | **2.67 s** |
 
-- **What streaming buys.** With the types known in advance (remembered or sent), the Parquet is complete 0.02-0.2 s after the last byte arrives, against 1.25 s before. With inferred types, the inference pass overlaps the upload and the rows are built afterwards, which saves 0.3-0.45 s. At 50 MB/s, 500 MB takes 11.2 s with inferred types against 11.3-11.4 s before, against 10.0 s for the upload alone.
+| 210 MB JSON array (the upload alone takes about 1.65 s) | Rust route | C route |
+|---|---:|---:|
+| Converted after the upload (the previous release) | 2.23 s | 1.94 s |
+| Converted while it arrives, types inferred | 1.99 s | 1.85 s |
+| First record's keys seen before | **1.66 s** | **1.65 s** |
+
+- **What streaming buys.** With the types known in advance (remembered or sent), the Parquet is complete 0.02-0.2 s after the last byte of a CSV arrives, against 1.25 s before, and JSON is converted by the time its last byte arrives. With inferred types, the inference pass overlaps the upload and the rows are built afterwards, which saves 0.3-0.45 s for the 500 MB CSV and 0.1-0.25 s for the 210 MB JSON. At 50 MB/s, 500 MB of CSV takes 11.2 s with inferred types against 11.3-11.4 s before, against 10.0 s for the upload alone. The JSON rows on loopback are the best of seven runs, against the previous release measured the same way just before; their medians are 0.03-0.07 s higher.
 - **Compression** halves the end-to-end time on a 1 Gbit/s link together with a remembered schema. On loopback the gzipped upload is slower (3.0-3.6 s), because decompressing at about 200 MB/s on one core then dominates.
 - **Output and accuracy.** The data written is the same as before this change: 124.7 MB from C, byte for byte, and 125.9 MB from Rust, whose footer only names the new library version. Its values are the same however the body arrives: whole, in pieces, compressed, or with a remembered schema; so are its bytes when the length is known in advance (`Content-Length` or `X-Uncompressed-Length`), because the work units are sized from it. It is the only output where every amount is an exact `DECIMAL`. All 3,899,745 rows of the 500 MB conversion were compared against the source CSV with DuckDB: every value, the row order and the amount total (to the cent) matched.
 - **Memory.** One 500 MB conversion in a fresh process peaked at 121 MB (Rust, was 262 MB) and 127 MB (C) of anonymous memory, against 18 MB idle. The memory-mapped upload shows up as reclaimable file cache, not heap.
 - **Base64** costs no more than raw CSV on a fast link: the body is decoded while it is received, at about 2.2 GB/s with line breaks (the BCL decoder skips whitespace itself). On a real network, send raw CSV when you can, because Base64 is a third larger.
-- **Library alone.** With all of the 500 MB CSV in memory, Rust converts it in 0.89-0.96 s (1.18-1.22 s before this change) and C in 1.06-1.10 s. The original library took 8.9 s. For JSON the C library is the faster one: a 196 MB NDJSON file of 1 million records converts in 0.27 s in C and 0.58 s in Rust. Both write the same values in the same row groups, and the C file is about 12% smaller.
+- **Library alone.** With all of the 500 MB CSV in memory, Rust converts it in 0.89-0.96 s (1.18-1.22 s before this change) and C in 1.06-1.10 s. The original library took 8.9 s. For JSON the C library is the faster one: a 196 MB NDJSON file of 1 million records converts in 0.28 s in C and 0.49 s in Rust (0.58 s before this change). Both write the same values in the same row groups, and the C file is about 12% smaller. The C library writes the same bytes as its previous release, for CSV and JSON alike, fed whole or in pieces.
 - The DuckDB column was measured in the previous session.
 
 ### C engine
 
-`/api/convert/c/csv-to-zstd-parquet`, `/api/convert/c/base64-csv-to-zstd-parquet` and `/api/convert/c/json-to-zstd-parquet` take the same requests, options and headers as the Rust routes, including compressed bodies, `keep=true`, declared schemas and (for CSV) remembered schemas. They are served by `csvparquet` ([native/csv-parquet-c](native/csv-parquet-c/README.md)), a C11 library whose only dependency is zstd. It writes the Parquet file itself, nested `STRUCT` and `LIST` columns included; .NET feeds it the memory-mapped upload (CSV as it arrives, JSON once it is complete) and receives the bytes through a callback.
+`/api/convert/c/csv-to-zstd-parquet`, `/api/convert/c/base64-csv-to-zstd-parquet` and `/api/convert/c/json-to-zstd-parquet` take the same requests, options and headers as the Rust routes, including compressed bodies, `keep=true`, declared schemas and remembered schemas. They are served by `csvparquet` ([native/csv-parquet-c](native/csv-parquet-c/README.md)), a C11 library whose only dependency is zstd. It writes the Parquet file itself, nested `STRUCT` and `LIST` columns included; .NET feeds it the memory-mapped upload as it arrives and receives the bytes through a callback.
 
 **Same output as Rust.** Both engines produce the same types and values, and report the same errors in the same words.
 
@@ -509,8 +514,9 @@ Measured on the 4-core, 16 GB Linux container used for this work, with synthetic
   - 3,000 randomized documents, valid and broken: nested objects and lists, mixed kinds, escapes, non-ASCII keys, declared schemas;
   - 1,500 more with the C engine forced into chunks of 1-333 bytes;
   - multi-megabyte inputs with defects at random places;
-  - the 210 MB financial JSON.
-- **Checked by fuzzing:** libFuzzer under AddressSanitizer and UndefinedBehaviorSanitizer, which also feeds every CSV input to a session in pieces and with right and wrong expected schemas and requires byte-identical output, and converts every JSON input in tiny chunks too (5.1 million JSON inputs without a failure).
+  - the 210 MB financial JSON;
+  - both libraries' sessions fed in random pieces: 1,350 random documents and six multi-megabyte ones, each with no schema, the inferred types expected and wrong expected types.
+- **Checked by fuzzing:** libFuzzer under AddressSanitizer and UndefinedBehaviorSanitizer, which also feeds every input, CSV or JSON, to a session in pieces and with right and wrong expected schemas and requires byte-identical output, and converts every JSON input in tiny chunks too (6.7 million JSON inputs without a failure).
 - **Exact float parsing:** checked bit for bit against Python on about 1.27 million literals.
 - **Readable in the browser:** DuckDB-WASM 1.4.3 in headless Chromium reads the output, nested JSON columns included. It reads the C and Rust files identically, down to a checksum over every field of the 210 MB financial JSON.
 
@@ -520,13 +526,13 @@ Porting the JSON converter surfaced four defects, now fixed:
 - **C, CSV messages: non-printable characters and long names.** Messages showed non-printable characters raw where Rust escapes them (`\u{a0}`), and cut long column names at 60 characters where Rust quotes them whole.
 - **C, CSV messages: decimals.** Decimal errors left out Rust's ` (DECIMAL(p,s))` suffix.
 
-**Speed and memory.** End to end, the C and Rust CSV routes are within about 10% of each other ([Performance](#performance)); both spend their time the same way, on ZSTD compression, converting values and parsing. For JSON the C route is about a third faster (0.52 s against 0.84 s for 210 MB), and its conversion uses less memory: 63 MB beyond the input for a 196 MB file, against 90 MB.
+**Speed and memory.** End to end, the C and Rust CSV routes are within about 10% of each other ([Performance](#performance)); both spend their time the same way, on ZSTD compression, converting values and parsing. For JSON the C route is about a quarter faster on a fast link (0.43 s against 0.56 s for 210 MB on loopback), and its conversion uses less memory: 63 MB beyond the input for a 196 MB file, against 90 MB. On a 1 Gbit/s link both finish with the upload.
 
 ### How the native converters use every core
 
 Both libraries run every conversion on one **process-wide worker pool** each. The pool has one worker per logical processor, or `NativeThreads`, and on Windows its workers are spread over every processor group, so servers with more than 64 logical processors use all of them. A conversion is a **session** fed the upload as it arrives, split into small tasks:
 
-1. **Counting and cutting.** Quotes and line feeds are counted per block of 64 KiB to 1 MiB (sized from the expected length: at least eight blocks per worker), and chunks are cut at the first record boundary after each block. The cuts depend only on the bytes, so the file is the same however the upload arrives.
+1. **Counting and cutting.** For CSV, quotes and line feeds are counted per block of 64 KiB to 1 MiB (sized from the expected length: at least eight blocks per worker), and chunks are cut at the first record boundary after each block. For JSON, a structural scan finds top-level record ends 1-16 MiB apart, and a cut is made once it is certain to lie before the last record. The cuts depend only on the bytes, so the file is the same however the upload arrives.
 2. **UTF-8 validation and type inference.** One task per chunk, as soon as the chunk has arrived.
 3. **Build, per row group of up to 122,880 rows.** One task per chunk parses and converts it; then one task per column encodes and compresses that column chunk, ahead of any later parsing. With the types known in advance this happens while the upload arrives (the response is held back until the last value has been checked); otherwise right after it. The calling thread writes finished row groups in order.
 

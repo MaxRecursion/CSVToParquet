@@ -215,6 +215,27 @@ See [native/csv-parquet-c/README.md](native/csv-parquet-c/README.md) and the fol
   - 30 Rust tests and 203 .NET tests;
   - 210 MB JSON over HTTP in 0.52 s (C) against 0.84 s (Rust).
 
+### Phase 16: JSON while it uploads
+- [x] 16.1 C, ABI 5: JSON sessions (`cp_options.format`), with:
+  - UTF-8 spans and block summaries as the bytes arrive, each block summarised for both escape states, which also removes a quadratic look-back on runs of backslashes;
+  - a resumable boundary search that cuts only once a cut is certain;
+  - per-chunk inference merged in order;
+  - exact and expected builds while the input arrives;
+  - expected JSON types by name (`cp_column_spec.type`, nested types included);
+  - `cp_convert_json` as a session fed once.
+- [x] 16.2 Rust 0.4.0, ABI 4: the same JSON sessions (`"format":"json"`), with:
+  - a serial SSE2 structural scan and incremental UTF-8;
+  - a strict summary-type parser for expected types;
+  - `fp_convert_v3` JSON as a session fed once;
+  - a fix for a stall-detection race shared with the CSV session.
+- [x] 16.3 API: one session loop for CSV and JSON, fed every MiB. JSON types are remembered under the first record's top-level keys, and `X-Parquet-Schema-Cache` applies to JSON. The byte-order mark is now stripped from cache keys as intended.
+- [x] 16.4 Verified:
+  - 1,149,901 C checks under ASan/UBSan and TSan, and 1.62 million fuzzed JSON inputs fed to sessions;
+  - 1,350 random and six multi-megabyte documents, fed in pieces to both libraries' sessions, agreeing on every value;
+  - 35 Rust tests and 210 .NET tests;
+  - byte-identical C output to the previous release;
+  - 210 MB of JSON converted by the time its last byte arrives on a 1 Gbit/s link when its first record's keys were seen before.
+
 ## 6. Large-file safeguards
 
 - [x] S1: Body size limit lifted per request via `IHttpMaxRequestBodySizeFeature`, before the body is read (Phase 4). Implemented by task 4.2.

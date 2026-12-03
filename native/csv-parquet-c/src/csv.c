@@ -619,6 +619,7 @@ enum { MODE_INFER = 0, MODE_EXACT, MODE_EXPECTED };
 enum { BUILD_NONE = 0, BUILD_FEED, BUILD_AFTER }; /* inference only; building while the input arrives; after inference */
 
 struct cp_session {
+    cp_session_head head; /* first: CP_FORMAT_CSV */
     /* options */
     uint8_t delim;
     uint8_t cls[256];
@@ -2042,10 +2043,6 @@ int cp_validate_options(const cp_options *o, int json, cp_error *err) {
         cp_fail(err, CP_BAD_OPTIONS, "a delimiter only applies to CSV");
         return -1;
     }
-    if (json && o->schema_mode != CP_SCHEMA_EXACT) {
-        cp_fail(err, CP_BAD_OPTIONS, "an expected schema only applies to CSV");
-        return -1;
-    }
     if (o->zstd_level < 1 || o->zstd_level > 22) {
         cp_fail(err, CP_BAD_OPTIONS, "ZSTD level must be between 1 and 22");
         return -1;
@@ -2066,11 +2063,16 @@ int cp_validate_options(const cp_options *o, int json, cp_error *err) {
             cp_fail(err, CP_BAD_OPTIONS, "schema column names cannot be empty");
             return -1;
         }
-        if (s->kind < CP_VARCHAR || s->kind > CP_TIME) {
+        if (s->type) { /* a type name, parsed by the JSON converter */
+            if (!json) {
+                fail_column(err, "schema column ", s->name, ": a type name only applies to JSON");
+                return -1;
+            }
+        } else if (s->kind < CP_VARCHAR || s->kind > CP_TIME) {
             fail_column(err, "schema column ", s->name, ": unsupported type");
             return -1;
-        }
-        if (s->kind == CP_DECIMAL && (s->precision < 1 || s->precision > 38 || s->scale < 0 || s->scale > s->precision)) {
+        } else if (s->kind == CP_DECIMAL &&
+                   (s->precision < 1 || s->precision > 38 || s->scale < 0 || s->scale > s->precision)) {
             cp_fail(err, CP_BAD_OPTIONS, "DECIMAL needs precision 1-38 and scale 0-precision");
             return -1;
         }
@@ -2092,6 +2094,7 @@ static int open_session(const cp_options *o, uint64_t hint, conv **out, cp_error
         CP_OOM(err);
         return CP_INTERNAL;
     }
+    c->head.format = CP_FORMAT_CSV;
     c->delim = (uint8_t)o->delimiter;
     c->cls[c->delim] = 1;
     c->cls['\n'] = 1;
@@ -2252,7 +2255,14 @@ CP_EXPORT int32_t CP_CALL cp_session_open(const cp_options *options, cp_session 
         cp_set_message(message, message_capacity, "missing session", 15);
         return CP_BAD_OPTIONS;
     }
-    int rc = open_session(options, 0, session, &err);
+    int rc;
+    if (options != NULL && options->struct_size >= (int32_t)sizeof(cp_options) && options->format != CP_FORMAT_CSV) {
+        *session = NULL;
+        if (options->format == CP_FORMAT_JSON) rc = cp_json_open(options, 0, session, &err);
+        else cp_fail(&err, rc = CP_BAD_OPTIONS, "unknown input format");
+    } else {
+        rc = open_session(options, 0, session, &err);
+    }
     if (rc != CP_OK) cp_set_message(message, message_capacity, cp_error_text(&err), strlen(cp_error_text(&err)));
     else cp_set_message(message, message_capacity, "", 0);
     cp_error_free(&err);
@@ -2261,6 +2271,7 @@ CP_EXPORT int32_t CP_CALL cp_session_open(const cp_options *options, cp_session 
 
 CP_EXPORT int32_t CP_CALL cp_session_feed(cp_session *c, const uint8_t *data, uint64_t length, const cp_host *host,
                                           char *message, size_t message_capacity) {
+    if (c != NULL && c->head.format == CP_FORMAT_JSON) return cp_json_feed(c, data, length, host, message, message_capacity);
     if (c == NULL || c->status != CP_OK || c->finished) return unusable(c, message, message_capacity);
     cp_error err = CP_ERROR_INIT;
     int rc = take_input(c, data, length, host, &err);
@@ -2274,6 +2285,8 @@ CP_EXPORT int32_t CP_CALL cp_session_feed(cp_session *c, const uint8_t *data, ui
 
 CP_EXPORT int32_t CP_CALL cp_session_finish(cp_session *c, const uint8_t *data, uint64_t length, const cp_host *host,
                                             char *message, size_t message_capacity) {
+    if (c != NULL && c->head.format == CP_FORMAT_JSON)
+        return cp_json_finish(c, data, length, host, message, message_capacity);
     if (c == NULL || c->status != CP_OK || c->finished) return unusable(c, message, message_capacity);
     cp_error err = CP_ERROR_INIT;
     cp_buf summary = {0};
@@ -2300,7 +2313,8 @@ CP_EXPORT int32_t CP_CALL cp_session_finish(cp_session *c, const uint8_t *data, 
 }
 
 CP_EXPORT void CP_CALL cp_session_close(cp_session *c) {
-    if (c) free_session(c);
+    if (c && c->head.format == CP_FORMAT_JSON) cp_json_close(c);
+    else if (c) free_session(c);
 }
 
 CP_EXPORT int32_t CP_CALL cp_convert_csv(const uint8_t *data, uint64_t length, const cp_options *options,
