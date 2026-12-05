@@ -55,6 +55,46 @@ public sealed class ConvertApiTests(TestApp app) : IClassFixture<TestApp>
     }
 
     [Fact]
+    public async Task SchemaProjectsByNameAndPreservesTheLegacyCsvDialect()
+    {
+        using var client = app.CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/convert")
+        {
+            Content = CsvContent("ignored;note;amount\n1;\"\";123456789123456789.123456\n2;;0.000001\n"u8.ToArray())
+        };
+        request.Headers.Add("X-Parquet-Schema", """{"amount":"DECIMAL(28,6)","note":"VARCHAR"}""");
+        using var response = await client.SendAsync(request);
+        await TestApp.InspectParquetAsync(response, path =>
+        {
+            var schema = TestApp.ParquetColumnTypes(path);
+            Assert.Equal(["amount", "note"], schema.Keys.ToArray());
+            Assert.Equal(["DECIMAL(28,6)", "VARCHAR"], schema.Values.ToArray());
+            using var db = new DuckDBConnection("Data Source=:memory:");
+            db.Open();
+            using var query = db.CreateCommand();
+            query.CommandText = $"""
+                SELECT count(*) FILTER (WHERE amount = 123456789123456789.123456 AND note = ''),
+                       count(*) FILTER (WHERE amount = 0.000001 AND note IS NULL)
+                FROM read_parquet('{path.Replace("'", "''")}')
+                """;
+            using var rows = query.ExecuteReader();
+            Assert.True(rows.Read());
+            Assert.Equal((1L, 1L), (rows.GetInt64(0), rows.GetInt64(1)));
+        });
+    }
+
+    [Fact]
+    public async Task MalformedSchemaIsRejectedBeforeConversion()
+    {
+        using var client = app.CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/convert") { Content = CsvContent("x\n1\n"u8.ToArray()) };
+        request.Headers.Add("X-Parquet-Schema", """{"x":"INTEGER","X":"VARCHAR"}""");
+        using var response = await client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Empty(await app.WaitForEmptyWorkDirectoryAsync());
+    }
+
+    [Fact]
     public async Task T2_EmptyBody_Returns400()
     {
         using var client = app.CreateClient();
@@ -105,7 +145,11 @@ public sealed class ConvertApiTests(TestApp app) : IClassFixture<TestApp>
         using var document = JsonDocument.Parse(await openApi.Content.ReadAsStringAsync());
         var root = document.RootElement;
         Assert.True(root.GetProperty("paths").TryGetProperty("/api/convert", out var path));
-        var schema = path.GetProperty("post").GetProperty("requestBody").GetProperty("content").GetProperty("text/csv").GetProperty("schema");
+        var post = path.GetProperty("post");
+        Assert.Contains(post.GetProperty("parameters").EnumerateArray(),
+            parameter => parameter.GetProperty("name").GetString() == "X-Parquet-Schema"
+                && parameter.GetProperty("in").GetString() == "header");
+        var schema = post.GetProperty("requestBody").GetProperty("content").GetProperty("text/csv").GetProperty("schema");
         if (schema.TryGetProperty("$ref", out var reference))
         {
             // "#/components/schemas/Stream"

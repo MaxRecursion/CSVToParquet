@@ -28,7 +28,6 @@ SCHEMA = json.loads(Path(__file__).with_name("finance-schema.json").read_text())
 MEDIA_TYPES = {"json": "application/json", "csv": "text/csv", "base64csv": "text/plain"}
 # Alternate engines within each pair. Rotation balances the first, middle and last
 # positions and puts each engine first for some of the full benchmark rounds.
-CASES = [(engine, fmt) for fmt in MEDIA_TYPES for engine in ("rust", "duckdb")]
 
 
 def datasets(connection, prefix, size):
@@ -131,7 +130,7 @@ def verify(payload, rows):
     return parquet.num_row_groups
 
 
-def run_size(connection, prefix, size, repetitions, level, save_fixtures):
+def run_size(connection, prefix, size, repetitions, level, save_fixtures, cases):
     bodies, expected = datasets(connection, prefix, size)
     if save_fixtures:
         save_fixtures.mkdir(parents=True, exist_ok=True)
@@ -140,7 +139,7 @@ def run_size(connection, prefix, size, repetitions, level, save_fixtures):
             (save_fixtures / f"finance.{suffix}").write_bytes(body)
     groups = {}
     first_outputs = {}
-    for engine, fmt in CASES:
+    for engine, fmt in cases:
         output, first = convert(connection, prefix, engine, fmt, bodies[fmt], level)
         first_outputs[engine, fmt] = output
         groups[engine, fmt] = {
@@ -156,9 +155,9 @@ def run_size(connection, prefix, size, repetitions, level, save_fixtures):
     del first_outputs, expected
 
     for index in range(repetitions):
-        offset = index % len(CASES)
-        order = CASES[offset:] + CASES[:offset]
-        if (index // len(CASES)) % 2:
+        offset = index % len(cases)
+        order = cases[offset:] + cases[:offset]
+        if (index // len(cases)) % 2:
             order.reverse()
         for engine, fmt in order:
             payload, sample = convert(connection, prefix, engine, fmt, bodies[fmt], level)
@@ -178,6 +177,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:5100")
     parser.add_argument("--sizes", type=int, nargs="+", default=[10000, 40000, 100000])
+    parser.add_argument("--engines", nargs="+", choices=("rust", "c", "duckdb"), default=["rust", "duckdb"])
     parser.add_argument("--repetitions", type=int, default=24)
     parser.add_argument("--save-fixtures", type=Path, help="Save the three inputs when running one size")
     parser.add_argument("--level", type=int, choices=range(1, 23), default=3)
@@ -187,6 +187,7 @@ def main():
         parser.error("repetitions must be positive")
     if args.save_fixtures and len(args.sizes) != 1:
         parser.error("--save-fixtures requires one size")
+    cases = [(engine, fmt) for fmt in MEDIA_TYPES for engine in dict.fromkeys(args.engines)]
     address = urlsplit(args.url)
     if address.scheme not in ("http", "https") or not address.hostname:
         parser.error("url must be an HTTP or HTTPS origin")
@@ -202,7 +203,7 @@ def main():
     try:
         for size in args.sizes:
             print(f"Running and verifying {size:,} rows", flush=True)
-            result["groups"].extend(run_size(connection, address.path.rstrip("/"), size, args.repetitions, args.level, args.save_fixtures))
+            result["groups"].extend(run_size(connection, address.path.rstrip("/"), size, args.repetitions, args.level, args.save_fixtures, cases))
             args.output.parent.mkdir(parents=True, exist_ok=True)
             scratch = args.output.with_suffix(args.output.suffix + ".tmp")
             scratch.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

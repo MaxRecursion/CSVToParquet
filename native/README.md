@@ -11,12 +11,12 @@ The API project ships the Release binaries under `prebuilt/` as content. Ordinar
 
 | .NET RID | File under `prebuilt/<rid>/` | SHA-256 |
 |---|---|---|
-| win-x64 | finance_parquet.dll | `ab2724061d792ef5286f8d8c69964b54df32e9e707ae5a9ebdd0fa3d278c2246` |
-| win-x64 | csvparquet.dll | `8159e6d58df1e220164009f6e6cd3900b3a7541831449c4615cbeb871912903d` |
-| win-arm64 | finance_parquet.dll | `b2cb918cb44ac99b279879762c733e2df3910ef17159e7cb0717c9211a075968` |
-| win-arm64 | csvparquet.dll | `9b3eb24a052b720f9204cbcd917c6054146850a1f5cea11843a8e4b0fdf8dc55` |
-| linux-x64 (glibc 2.28+) | libfinance_parquet.so | `3e7eede6a968865a4993f6735af25399dad01d7719cc87e0ede750b012fd785f` |
-| linux-x64 (glibc 2.28+) | libcsvparquet.so | `7ef4c5d3d004c141998ff1743c6105f0437e50875dec05351a639b39e9b623c5` |
+| win-x64 | finance_parquet.dll | `9cfd2810f753f603fd840885a991a59d78cda6b97204f701b28c5b62dae637f1` |
+| win-x64 | csvparquet.dll | `f6b1b2eac61cefb8eb335d1f0f51cc57251738cff4e43bbb1d2a6839510a38a9` |
+| win-arm64 | finance_parquet.dll | `443fcd8eb9208b268c5d5543a3345f55eb657cbeeac2cee8118f0de1a3cbc9ac` |
+| win-arm64 | csvparquet.dll | `90a1149b5811b8e60075f180c5fe29e31bef3e1b744ca163317836ded64f5f7f` |
+| linux-x64 (glibc 2.28+) | libfinance_parquet.so | `e47232696f4316ec6f31bc2201548998fd71688e58d9bdf085a2672c568cbf94` |
+| linux-x64 (glibc 2.28+) | libcsvparquet.so | `b18777f5024820c008695896e23571161b460b11ffc4e1e40369ce976f3b9538` |
 
 To check a deployed copy on Windows, run `Get-FileHash .\runtimes\win-x64\native\*.dll` in the site folder and compare it with the table.
 
@@ -69,45 +69,41 @@ On Windows both pools place their workers in every processor group, so servers w
 
 ## How the Rust binaries were built
 
-All three were built from `finance-parquet/` at version 0.4.0 with the locked dependencies in `Cargo.lock` (Apache Arrow/Parquet 60.2.0), Rust 1.97.0, `CARGO_PROFILE_RELEASE_STRIP=symbols` and the crate's release profile (fat LTO, one codegen unit), on Ubuntu 24.04 x64:
+The bundled binaries were built from the locked Arrow/Parquet 60.2.0 dependency set with Rust 1.100.0. The Windows builds use LLVM-MinGW 20261117 (UCRT), and the Linux build uses Zig 0.17.1 targeting glibc 2.28. Use `CARGO_PROFILE_RELEASE_STRIP=symbols` and the crate's Release profile.
 
 ```sh
 cd native/finance-parquet
-cargo test --release            # 35 unit tests
-# win-x64: MinGW-w64 GCC (apt install mingw-w64)
-CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc \
-  AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar cargo build --release --target x86_64-pc-windows-gnu
-# win-arm64 and linux-x64: Zig via cargo-zigbuild (pip install ziglang cargo-zigbuild)
-cargo zigbuild --release --target aarch64-pc-windows-gnullvm
-cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.28
+cargo test --locked --release
+CC_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang \
+  AR_x86_64_pc_windows_gnullvm=llvm-ar \
+  CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=x86_64-w64-mingw32-clang \
+  cargo build --locked --release --target x86_64-pc-windows-gnullvm
+CC_aarch64_pc_windows_gnullvm=aarch64-w64-mingw32-clang \
+  AR_aarch64_pc_windows_gnullvm=llvm-ar \
+  CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER=aarch64-w64-mingw32-clang \
+  cargo build --locked --release --target aarch64-pc-windows-gnullvm
+cargo zigbuild --locked --release --target x86_64-unknown-linux-gnu.2.28
 ```
 
-Copy `target/<target>/release/<file>` to the matching `prebuilt/<rid>/` folder and update the digests above.
-
-- **win-x64** exports exactly the seven functions above and imports only Windows system DLLs (`kernel32`, `ntdll`, `msvcrt`, `userenv`, `ws2_32`, `bcryptprimitives`, and the `api-ms-win-core-synch-l1-2-0` API set of Windows 8 and later), so it needs nothing beyond the ASP.NET Core Hosting Bundle on the IIS server.
-- **win-arm64** is linked by Zig, which exports the library's internal symbols as well as the seven functions. That is harmless; it imports the Universal CRT and Windows system DLLs.
-- **linux-x64** needs glibc 2.28 or later.
+Copy the DLLs and shared object from `target/<target>/release/` to the matching `prebuilt/<rid>/` folder and update the digests above. Both Windows DLLs export all seven Rust ABI functions and import only Windows system libraries, including the Universal CRT.
 
 ## How the C binaries were built
 
 ```sh
 cd native/csv-parquet-c
-./build.sh test       # 1,149,000+ checks under AddressSanitizer and UndefinedBehaviorSanitizer
-./build.sh prebuilt   # MinGW-w64 GCC 13 for win-x64, Zig 0.17.1 for win-arm64 and linux-x64
+./build.sh test
+READOBJ=llvm-readobj NM=llvm-nm CC_WIN_X64=x86_64-w64-mingw32-clang \
+  CC_WIN_ARM64=aarch64-w64-mingw32-clang ZIG=zig ./build.sh prebuilt
 ```
 
-`build.sh` stops on any compiler warning in the library's own sources and checks that each binary exports exactly `cp_abi_version`, `cp_configure`, `cp_convert_csv`, `cp_convert_json` and the four `cp_session_*` functions.
-
-- **win-x64** imports only `kernel32` and `msvcrt`. It uses MinGW's own C99 `printf`, because `msvcrt.dll` cannot format `%zu`.
-- **win-arm64** imports `kernel32` and the Universal CRT.
-- **linux-x64** needs glibc 2.28 or later.
+The Windows builds use LLVM-MinGW 20261117 (UCRT). The Linux build uses Zig 0.17.1 targeting glibc 2.28. The script checks that each binary exports exactly the eight C ABI functions.
 
 ## Windows binaries and macOS
 
-- **Windows binaries were cross-compiled, not run.** They were inspected (PE type, exports, imports) but could not be executed in the build container. Run `dotnet test -c Release` once on the Windows server, or on a Windows machine, after changing them.
+- **Windows binaries were cross-compiled.** Both .NET publishes contain the matching DLLs. Their PE architecture, imports and exports were inspected. IIS execution remains unverified. Run `dotnet test -c Release` once on the Windows server, or on a Windows machine, after changing them.
 - **macOS is not bundled.** Linking the Rust library for macOS needs Apple's SDK, which the build container lacks. On a Mac, build both libraries yourself:
   - Rust: run `cargo build --release` in `finance-parquet/`.
-  - C: run `./build.sh native` in `csv-parquet-c/`, which writes `build/libcsvparquet.dylib`. The macOS build is untested.
+  - C: run `./build.sh native` in `csv-parquet-c/`, which writes `build/libcsvparquet.dylib`. The macOS ARM64 builds are used by the Release integration suite.
 
   Then copy them to `prebuilt/osx-arm64/`, or set `Conversion:NativeLibraryPath` and `Conversion:CLibraryPath`.
 

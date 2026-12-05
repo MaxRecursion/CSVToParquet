@@ -7,6 +7,7 @@
  * binary values. Keeping 768 significant digits is enough for an exact decision: no midpoint between two doubles has
  * more significant digits than that, so any dropped digits can only break an exact tie (the `truncated` flag).
  */
+#include <float.h>
 #include <math.h>
 
 #include "cp.h"
@@ -145,6 +146,18 @@ typedef struct value {
     int truncated;
 } value;
 
+static int init_value(value *v, const char *digits, int n, int64_t exp, int truncated) {
+    v->e10 = exp;
+    v->truncated = truncated;
+    if (bn_from_digits(&v->d, digits, n)) return -1;
+    if (exp >= 0) {
+        v->scaled = v->d;
+        return bn_mul_pow5(&v->scaled, (uint32_t)exp);
+    }
+    bn_set_u64(&v->pow5, 1);
+    return bn_mul_pow5(&v->pow5, (uint32_t)-exp);
+}
+
 /* Compares the decimal value with h_mant * 2^h_exp. Returns -1, 0, 1, or -2 on bignum overflow. */
 static int compare(const value *v, uint64_t h_mant, int64_t h_exp) {
     bn left, right;
@@ -270,17 +283,7 @@ int cp_decimal_to_binary(const char *digits, int ndigits, int64_t exp10, int tru
 
     value *v = (value *)malloc(sizeof(value));
     if (v == NULL) return -2;
-    v->e10 = exp10;
-    v->truncated = truncated;
-    int bad = bn_from_digits(&v->d, digits, ndigits);
-    if (!bad && exp10 >= 0) {
-        v->scaled = v->d;
-        bad = bn_mul_pow5(&v->scaled, (uint32_t)exp10);
-    } else if (!bad) {
-        bn_set_u64(&v->pow5, 1);
-        bad = bn_mul_pow5(&v->pow5, (uint32_t)(-exp10));
-    }
-    if (bad) {
+    if (init_value(v, digits, ndigits, exp10, truncated)) {
         free(v);
         return -2;
     }
@@ -324,4 +327,62 @@ int cp_decimal_to_binary(const char *digits, int ndigits, int64_t exp10, int tru
     free(v);
     if (result == 0) *out = ldexp((double)mant, (int)k);
     return result;
+}
+
+/* Compare an unsigned decimal literal and a positive finite IEEE value without rounding either. */
+static int compare_binary(const char *digits, int n, int64_t exp, double d) {
+    int e2;
+    uint64_t mantissa = (uint64_t)ldexp(frexp(d, &e2), 53);
+    value v;
+    if (init_value(&v, digits, n, exp, 0)) return -2;
+    return compare(&v, mantissa, e2 - 53);
+}
+
+/* Decimal candidates use at most 18 digits, including a midpoint's extra digit. */
+static int digits_of(uint64_t coefficient, char buf[20]) {
+    int n = 0;
+    do {
+        buf[n++] = (char)('0' + coefficient % 10);
+        coefficient /= 10;
+    } while (coefficient);
+    for (int i = 0; i < n / 2; i++) {
+        char tmp = buf[i];
+        buf[i] = buf[n - 1 - i];
+        buf[n - 1 - i] = tmp;
+    }
+    return n;
+}
+
+static int rounds_to(uint64_t coefficient, int64_t exp, int bits, double d) {
+    char buf[20];
+    int n = digits_of(coefficient, buf);
+    double parsed;
+    return cp_decimal_to_binary(buf, n, exp, 0, bits, &parsed) == 0 && parsed == d;
+}
+
+/* Accept an exact binary value or its shortest decimal spelling (closest, ties to even).
+   Integer comparisons here are independent of the host's locale and printf implementation. */
+int cp_binary_preserves_decimal(const char *digits, int n, int64_t exp, int truncated, int bits, double d) {
+    if (truncated) return 0;
+    if (n == 0 || d == 0) return n == 0 && d == 0;
+    if (n <= (bits == 53 ? 15 : 6) && d >= (bits == 53 ? DBL_MIN : FLT_MIN)) return 1;
+    int cmp = compare_binary(digits, n, exp, d);
+    if (cmp == 0) return 1;
+    if (cmp == -2 || n > (bits == 53 ? 17 : 9)) return 0;
+    uint64_t m = 0;
+    for (int i = 0; i < n; i++) m = 10 * m + (unsigned)(digits[i] - '0');
+    /* Any shorter spelling is also representable on the next coarser decimal grid. */
+    if (n > 1 && (rounds_to(m / 10, exp + 1, bits, d) || rounds_to(m / 10 + 1, exp + 1, bits, d))) return 0;
+    /* Only the neighbor toward the binary value can be closer. Immediately below a power of
+       ten the one-digit grid is finer (the preceding candidate below 1eN is 9e(N-1)). */
+    if (cmp > 0 && m == 1) {
+        m = 10;
+        exp--;
+    }
+    uint64_t neighbor = cmp > 0 ? m - 1 : m + 1;
+    if (!rounds_to(neighbor, exp, bits, d)) return 1;
+    char midpoint[20];
+    int len = digits_of(5 * (m + neighbor), midpoint);
+    int side = compare_binary(midpoint, len, exp - 1, d);
+    return side != -2 && (side == 0 ? (m & 1) == 0 : side == -cmp);
 }

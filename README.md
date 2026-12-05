@@ -14,7 +14,7 @@ The same routes also run on a **C engine**: `/api/convert/c/csv-to-zstd-parquet`
 
 New to the project? [Architecture](#architecture) explains how the pieces fit together.
 
-The original routes `POST /api/convert` (CSV) and `POST /api/convert/json-to-parquet` remain and use [DuckDB](https://duckdb.org): one `COPY` per request on a shared warm DuckDB instance, with a configurable codec. DuckDB types decimals and integers beyond 64 bits as `DOUBLE`, so prefer the ZSTD routes when exact numbers matter.
+The original routes `POST /api/convert` (CSV) and `POST /api/convert/json-to-parquet` remain and use [DuckDB](https://duckdb.org): one `COPY` per request on a shared warm DuckDB instance, with a configurable codec. Both accept `X-Parquet-Schema` for explicit types such as `DECIMAL(28,6)`. DuckDB inference can choose `DOUBLE` for financial values. Use a declared schema to align supported types across engines, or use the native ZSTD routes for lossless inference.
 
 The DuckDB routes spool the upload to a temp file, convert it on a dedicated thread (never a thread-pool thread), and stream the Parquet back from disk with `Content-Length`. The ZSTD routes convert on a dedicated thread while the upload is spooled, and stream the Parquet from the moment it can no longer fail because of the data, while later row groups are still being written. Both delete their files when the response ends. Requests are served in parallel: `MaxConcurrentRequests` caps how many are admitted and `MaxConcurrentConversions` caps how many convert at once; the rest queue. A client that disconnects has its conversion cancelled.
 
@@ -113,7 +113,7 @@ The Rust engine is the default. The C engine produces the same output without a 
 
 ## Run locally
 
-Requires the .NET 10 SDK (`global.json` pins 10.0.302 and rolls forward within 10.0).
+Requires the .NET 10 SDK (see `global.json` for SDK selection).
 
 ```bash
 dotnet run --project src/CsvToParquet.Api
@@ -378,7 +378,7 @@ Query options: `level` (ZSTD 1-22, default 3); for CSV, `delimiter` (one charact
 Request headers:
 
 - `Content-Encoding: gzip`, `deflate` or `br`: the body is decompressed while it is received. In a browser, `file.stream().pipeThrough(new CompressionStream('gzip'))` produces it. The upload limit applies to the decompressed size as well, so a decompression bomb gets a 413. Compression pays off on links slower than about 1.5 Gbit/s: beyond that, decompressing (about 200 MB/s for gzip) takes longer than the bytes it saves;
-- `X-Uncompressed-Length`: the size before compression, when the client knows it (`file.size`). It sizes the conversion's work units and the disk-space check;
+- `X-Uncompressed-Length`: the size of the complete HTTP body before compression, including Base64 text or multipart framing when used. It sizes work units and the disk-space check. An incorrect length or incomplete compressed stream returns HTTP 400 before the response is sent or stored;
 - `X-Parquet-Schema`: see [Exact types](#exact-types).
 
 The response is `converted.parquet` (`application/vnd.apache.parquet`) with these headers:
@@ -436,20 +436,33 @@ Every column's type is decided from **every value in the file**, not a sample, a
 | `true` / `false` (any case) | BOOLEAN |
 | Integers without leading zeros or `+`, within 64 bits | BIGINT |
 | Plain decimals such as `1200.05`, or integers beyond 64 bits | DECIMAL(18,s) when 18 digits suffice, else DECIMAL(38,s); `s` is the most decimal places seen, so every value is exact |
-| Scientific notation (`1e5`) mixed only with values a double holds exactly | DOUBLE |
+| Scientific notation (`1e5`) mixed only with values that round trip through a normal double or zero | DOUBLE |
 | ISO dates `YYYY-MM-DD` that exist on the calendar | DATE |
 | ISO timestamps `YYYY-MM-DD[T ]HH:MM[:SS[.f]]` (and dates mixed in) | TIMESTAMP, or TIMESTAMP_NS when any value has more than 6 fractional digits |
 | ISO timestamps with `Z` or an offset | TIMESTAMPTZ, stored as the UTC instant |
 | `HH:MM:SS[.ffffff]` | TIME |
 | Anything else, including `00501`, `+44 20`, ` 42`, `0x1F`, `NaN`, `01/02/2025`, `2025-02-30`, numbers with more than 38 digits, and columns mixing kinds | VARCHAR |
 
-- **JSON**: numbers follow the same rules (their original text is kept, so `123456789123456789.123456` is exact); JSON strings are never turned into numbers or booleans, only into dates and timestamps; objects become `STRUCT` and arrays `LIST` columns; a field that mixes kinds (a number here, a string or object there) becomes `VARCHAR` holding each value's exact JSON text. CSV, JSON and NDJSON carrying the same data produce identical Parquet types and values.
+- **JSON**: numbers follow the same rules (their original text is kept, so `123456789123456789.123456` is exact); JSON strings are never turned into numbers or booleans, only into dates and timestamps; objects become `STRUCT` and arrays `LIST` columns; a field that mixes kinds becomes `VARCHAR` with each value's original JSON token, such as `1` and `"1"`. Query it with `json_type(column)` in DuckDB when the source token type matters. A column containing only ordinary JSON strings still yields decoded string values.
 - **NULLs**: an unquoted empty CSV field is NULL; a quoted empty field (`""`) is an empty string in a VARCHAR column. JSON `null` and missing keys are NULL.
 - **Rejected rather than guessed** (422 with line, column and value): malformed quoting, a row with the wrong number of fields, invalid UTF-8, duplicate keys in one JSON object, and column names that differ only in case (DuckDB treats column names case-insensitively).
 - **JSON nesting** is limited to what DuckDB reads: a schema more than 255 Parquet definition levels deep (127 nested lists, or 255 nested objects) is a 422. DuckDB cannot read deeper files and invalidates the whole database when it tries, and the Rust engine used to crash the process on them. The parser itself stops at 512 levels.
 - **Row order** is preserved. Row groups hold at most 122,880 rows, like DuckDB's.
 
-Send `X-Parquet-Schema` to choose the columns, their order and their types instead, using DuckDB names (`VARCHAR`, `BOOLEAN`, `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p,s)`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMP_NS`, `TIMESTAMPTZ`). The output then holds exactly those columns, which must exist in the CSV header or JSON objects. **Values are never rounded or truncated**: `1.235` for `DECIMAL(10,2)`, or nanoseconds for `TIMESTAMP`, is a 422 naming the value; widen the type instead. An empty JSON array needs a schema.
+Send `X-Parquet-Schema` to choose the columns, their order and their types instead, using DuckDB names (`VARCHAR`, `BOOLEAN`, `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p,s)`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMP_NS`, `TIMESTAMPTZ`). The output then holds exactly those columns, which must exist in the CSV header or JSON objects. A native route returns 422 when the declared type would lose precision. Examples include `1.235` for `DECIMAL(10,2)`, `16777217` for `FLOAT`, and a nanosecond value for microsecond `TIMESTAMP`. A declared `FLOAT` or `DOUBLE` accepts an exact binary value or its shortest round-trip decimal spelling, such as `0.1`. Use `DECIMAL` for financial values that must support exact arithmetic. An empty JSON array needs a schema.
+
+### Verify conversions against your source
+
+Send the same ordered `X-Parquet-Schema` with each representation of a typed dataset. Encode text account IDs as JSON strings, preserve decimal tokens in JSON, and quote empty strings in CSV. The DuckDB CSV paths distinguish quoted empty text from unquoted nulls. The legacy DuckDB endpoints retain DuckDB's inference and casting rules.
+
+Use the .NET 10 SDK to compare output files with a trusted DuckDB table or reference Parquet. The verifier checks column names, order and logical types before comparing counts and running `EXCEPT ALL` in both directions. Duplicate rows count. Exit codes are 0 for equality, 1 for a mismatch and 2 for an input or execution error.
+
+```sh
+dotnet run --file tools/VerifyParquet.cs -- books.duckdb main.ledger from-json.parquet from-csv.parquet
+dotnet run --file tools/VerifyParquet.cs -- --reference-parquet trusted.parquet from-base64.parquet
+```
+
+The Release integration suite includes the same checks against a 40,000-row typed DuckDB reference with exact decimals, large integers, dates, timestamp offsets, Unicode, duplicates, empty strings and nulls.
 
 ### Using the Parquet in Blazor WebAssembly with DuckDB-WASM
 
@@ -462,6 +475,8 @@ Register the downloaded bytes with DuckDB-WASM (`db.registerFileBuffer('data.par
 - Keep JSON lists shallow for the browser. DuckDB-WASM 1.4.3 reads 16 nested lists in 44 ms but 24 in 8.5 s, and the time keeps doubling with each level; native DuckDB reads 127 at once. Structs and the usual one or two levels of lists cost nothing extra.
 
 ### Performance
+
+The latest 10k, 40k and 100k warm HTTP runs compare all three engines with a declared schema. [Results, chart and raw samples](benchmarks/rust-comparison/README.md#current-rust-c-and-duckdb-comparison)
 
 Measured on the 4-core, 16 GB Linux container used for this work, with synthetic financial CSVs of 12 columns (ids, dates, microsecond timestamps, accounts, regions, currencies, 2- and 6-place amounts, free text with quoted commas, ZIP codes with leading zeros, booleans). Times are end to end over HTTP (upload, conversion, download), best of two or three, at ZSTD level 3.
 

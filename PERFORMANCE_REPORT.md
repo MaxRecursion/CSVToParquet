@@ -1,6 +1,6 @@
 # Financial analytics performance report
 
-> The Rust upload numbers in item 8 below describe the previous converter (library 0.1). See the [README](README.md#performance) and [REVIEW.md](REVIEW.md) for version 0.2.
+> The Blazor timings describe the published dashboard benchmark. A later experiment measures the Rust, C and DuckDB upload routes separately. [Current upload comparison and raw samples](benchmarks/rust-comparison/README.md#current-rust-c-and-duckdb-comparison)
 
 The benchmark compares four ways to render the same financial dashboard. The representative dataset is **40,000 rows and 7,977,181 decoded JSON bytes** (7.98 MB or 7.61 MiB). All 40,000 rows matched across identity JSON, compressed JSON, and both direct and JSON-derived Parquet encodings.
 

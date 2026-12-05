@@ -27,7 +27,7 @@ public static class ConvertEndpoint
             .WithSummary("Convert a CSV file to Parquet")
             .WithDescription("""
                 The request body is the raw CSV file with `Content-Type: text/csv`, not multipart/form-data.
-                The response body is the Parquet file (zstd-compressed, column types detected automatically).
+                The response body is the Parquet file (zstd-compressed, column types inferred or supplied in X-Parquet-Schema).
 
                 Requests are served in parallel. `Conversion:MaxConcurrentRequests` caps how many are admitted at
                 once and `Conversion:MaxConcurrentConversions` caps how many convert at once; the rest queue.
@@ -40,6 +40,11 @@ public static class ConvertEndpoint
 
                 Swagger UI is only suitable for small test files, because the browser holds the whole response in memory.
                 """)
+            .AddOpenApiOperationTransformer((operation, _, _) =>
+            {
+                ParquetSchema.DescribeRequestHeader(operation);
+                return Task.CompletedTask;
+            })
             .Accepts<Stream>("text/csv")
             .Produces<Stream>(StatusCodes.Status200OK, ParquetContentType)
             .ProducesProblem(StatusCodes.Status400BadRequest)
@@ -60,6 +65,8 @@ public static class ConvertEndpoint
         [FromServices] IOptions<ConversionOptions> options,
         [FromServices] ILoggerFactory loggerFactory)
     {
+        if (!ParquetSchema.TryRead(http.Request, out var schema)) return ParquetSchema.InvalidHeader();
+
         // 1. Kestrel and IIS both default to ~30 MB; lift the limit for this request before touching the body.
         var limit = http.Features.Get<IHttpMaxRequestBodySizeFeature>();
         if (limit is { IsReadOnly: false }) limit.MaxRequestBodySize = options.Value.MaxUploadBytes;
@@ -118,7 +125,7 @@ public static class ConvertEndpoint
             ConversionTimings? timings;
             try
             {
-                timings = await converter.ConvertAsync(csvPath, parquetPath, http.RequestAborted);
+                timings = await converter.ConvertAsync(csvPath, parquetPath, http.RequestAborted, schema);
             }
             catch (DuckDBException ex)
             {

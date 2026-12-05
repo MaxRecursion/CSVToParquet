@@ -503,6 +503,32 @@ static int json_fed(const char *json, size_t n, cp_options o, const size_t *cuts
     return convert_fed(json, n, &o, cuts, ncuts, msg, cap, s);
 }
 
+/* Both inputs describe exactly the same VARCHAR payloads. Only the mixed input needs raw JSON tokens.
+   A VARCHAR-only schema guess must be discarded even if every physical Parquet type matches. */
+static void test_mixed_json_tokens(void) {
+    const char *mixed = "{\"v\":\"1\",\"nested\":{\"list\":[true,\"true\",null]}}\n{\"v\":1,\"nested\":{\"list\":[{\"x\": 1},\"\\u0031\"]}}";
+    const char *expected_strings = "{\"v\":\"\\\"1\\\"\",\"nested\":{\"list\":[\"true\",\"\\\"true\\\"\",null]}}\n{\"v\":\"1\",\"nested\":{\"list\":[\"{\\\"x\\\": 1}\",\"\\\"\\\\u0031\\\"\"]}}";
+    cp_options opts = json_options(1, NULL, 0);
+    outcome expected;
+    json_whole(expected_strings, strlen(expected_strings), &opts, &expected);
+    CHECK(expected.rc == CP_OK);
+    cp_column_spec guess[] = {{"v", CP_VARCHAR, 0, 0, 0, NULL}, {"nested", 0, 0, 0, 0, "STRUCT(\"list\" VARCHAR[])"}};
+    for (int cached = 0; cached < 2; cached++) {
+        if (cached) {
+            opts.schema = guess;
+            opts.schema_count = 2;
+            opts.schema_mode = CP_SCHEMA_EXPECTED;
+        }
+        char msg[4096];
+        sink s = {{0}, -1};
+        int rc = convert_json_with(mixed, strlen(mixed), &opts, msg, sizeof msg, &s);
+        expect_same("mixed JSON lexemes", (size_t)cached, &expected, rc, msg, &s);
+        cp_buf_free(&s.out);
+        cp_buf_free(&s.columns);
+    }
+    cp_buf_free(&expected.out);
+}
+
 static int json_drops; /* expected types dropped after something was written */
 
 /* Every schema mode against the whole input: inference; an exact schema; the inferred types expected (kept); and
@@ -540,7 +566,7 @@ static void json_session_case(const char *json, size_t n, size_t label, int ever
                 int rc = json_fed(json, n, o, cuts, 1, msg, sizeof msg, &s);
                 expect_same("JSON, one feed", label, w, rc, msg, &s);
                 if (mode == 0 && rc == CP_OK) CHECK(s.before_begin == 0);
-                if (mode == 2 && rc == CP_OK) CHECK(s.drops == 0);
+                if (mode == 2 && rc == CP_OK) CHECK(s.drops <= 1);
                 json_drops += s.drops;
                 cp_buf_free(&s.out);
             }
@@ -550,7 +576,7 @@ static void json_session_case(const char *json, size_t n, size_t label, int ever
         int rc = json_fed(json, n, o, each, ncuts, msg, sizeof msg, &s);
         free(each);
         expect_same("JSON, byte by byte", label, w, rc, msg, &s);
-        if (mode == 2 && rc == CP_OK) CHECK(s.drops == 0);
+        if (mode == 2 && rc == CP_OK) CHECK(s.drops <= 1);
         cp_buf_free(&s.out);
         for (int round = 0; round < 3; round++) {
             size_t ncut = 1 + json_random() % 20;
@@ -558,7 +584,7 @@ static void json_session_case(const char *json, size_t n, size_t label, int ever
             qsort(cuts, ncut, sizeof cuts[0], compare_size);
             rc = json_fed(json, n, o, cuts, ncut, msg, sizeof msg, &s);
             expect_same("JSON, random pieces", label, w, rc, msg, &s);
-            if (mode == 2 && rc == CP_OK) CHECK(s.drops == 0);
+            if (mode == 2 && rc == CP_OK) CHECK(s.drops <= 1);
             if (mode >= 3) CHECK(s.drops <= 1);
             json_drops += s.drops;
             cp_buf_free(&s.out);
@@ -728,6 +754,7 @@ static void test_json_sessions(void) {
 static void test_json(void) {
     test_debug_format();
     test_json_messages();
+    test_mixed_json_tokens();
     test_json_scan();
     test_json_chunking();
     test_json_host();

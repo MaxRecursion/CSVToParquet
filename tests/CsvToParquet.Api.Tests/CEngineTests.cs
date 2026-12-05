@@ -318,7 +318,7 @@ public sealed class CEngineTests(TestApp app) : IClassFixture<TestApp>
                   (SELECT * FROM read_parquet('{c}', file_row_number = true) EXCEPT ALL SELECT * FROM read_parquet('{rust}', file_row_number = true)))
                 """));
             Assert.Equal("{\"k\": [1, 2]}", Scalar("SELECT mixed FROM read_parquet('{c}') WHERE id = 2"));
-            Assert.Equal("five", Scalar("SELECT mixed FROM read_parquet('{c}') WHERE id = 1"));
+            Assert.Equal("\"five\"", Scalar("SELECT mixed FROM read_parquet('{c}') WHERE id = 1"));
             Assert.Equal("café \"q\" 日本語 😀", Scalar("SELECT note FROM read_parquet('{c}') WHERE id = 1"));
             Assert.Equal("s4", Scalar("SELECT \"order\".lines[1].sku FROM read_parquet('{c}') WHERE id = 4"));
             Assert.Equal("0", Scalar("SELECT len(\"order\".tags) FROM read_parquet('{c}') WHERE id = 3"));

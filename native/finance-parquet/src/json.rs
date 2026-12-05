@@ -82,16 +82,15 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn number(&mut self) -> JResult<&'a [u8]> {
+    fn number(&mut self) -> JResult<(&'a [u8], NumberShape<'a>)> {
         let start = self.pos;
         while self.pos < self.data.len() && matches!(self.data[self.pos], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
             self.pos += 1;
         }
         let raw = &self.data[start..self.pos];
-        if NumberShape::parse(raw).is_none() {
-            return err(start, format!("invalid JSON number {}", preview(raw)));
-        }
-        Ok(raw)
+        NumberShape::parse(raw)
+            .map(|shape| (raw, shape))
+            .ok_or_else(|| JsonError { offset: start, message: format!("invalid JSON number {}", preview(raw)) })
     }
 
     /// Reads a string at `pos` (which holds the opening quote). The input was validated as UTF-8.
@@ -247,7 +246,12 @@ impl<'a> Reader<'a> {
 
 const OBJECT: u8 = 1;
 const ARRAY: u8 = 2;
-const SCALAR: u8 = 4;
+const STRING: u8 = 4;
+const NUMBER: u8 = 8;
+const BOOLEAN: u8 = 16;
+// A cached VARCHAR guess has no marker. Field equality consequently discards speculative output
+// if a later record reveals a mixed field, including one nested inside a struct or list.
+const RAW_JSON: &str = "csvtoparquet:raw-json";
 
 /// The inferred shape of every value seen at one position (a column, a struct field or list items).
 #[derive(Default, Clone)]
@@ -342,28 +346,22 @@ impl Node {
                 }
             }
             Some(b'"') => {
-                self.kinds |= SCALAR;
+                self.kinds |= STRING;
                 let s = r.string(&mut ctx.scratch)?;
                 self.scalar.observe_json_string(s.as_bytes());
                 Ok(())
             }
-            Some(b't') => {
-                r.literal(b"true")?;
-                self.kinds |= SCALAR;
-                self.scalar.observe_json_bool();
-                Ok(())
-            }
-            Some(b'f') => {
-                r.literal(b"false")?;
-                self.kinds |= SCALAR;
+            Some(b't' | b'f') => {
+                r.literal(if r.data[r.pos] == b't' { b"true" } else { b"false" })?;
+                self.kinds |= BOOLEAN;
                 self.scalar.observe_json_bool();
                 Ok(())
             }
             Some(b'n') => r.literal(b"null"),
             Some(_) => {
-                let raw = r.number()?;
-                self.kinds |= SCALAR;
-                self.scalar.observe_json_number(raw);
+                let (raw, shape) = r.number()?;
+                self.kinds |= NUMBER;
+                self.scalar.observe_json_number(raw, &shape);
                 Ok(())
             }
             None => err(r.pos, "expected a value"),
@@ -387,19 +385,27 @@ impl Node {
         }
     }
 
-    fn data_type(&self, path: &str) -> Result<DataType, Error> {
-        Ok(match self.kinds {
+    fn field(&self, name: &str, path: &str) -> Result<Field, Error> {
+        let kind = match self.kinds {
             0 => DataType::Utf8,
             OBJECT if !self.fields.is_empty() => DataType::Struct(struct_fields(&self.fields, path)?),
             ARRAY => {
                 let item = match &self.item {
-                    Some(item) => item.data_type(&format!("{path}[]"))?,
-                    None => DataType::Utf8,
+                    Some(item) => item.field("item", &format!("{path}[]"))?,
+                    None => Field::new("item", DataType::Utf8, true),
                 };
-                DataType::List(Arc::new(Field::new("item", item, true)))
+                DataType::List(Arc::new(item))
             }
-            SCALAR => self.scalar.finish(),
+            STRING | NUMBER | BOOLEAN => self.scalar.finish(),
             _ => DataType::Utf8,
+        };
+        let field = Field::new(name, kind, true);
+        // Text builders already preserve the token bytes of numbers, booleans and containers.
+        // Only a string mixed with another kind needs a different encoding.
+        Ok(if self.kinds & STRING != 0 && self.kinds != STRING {
+            field.with_metadata(HashMap::from([(RAW_JSON.to_owned(), "true".to_owned())]))
+        } else {
+            field
         })
     }
 }
@@ -418,7 +424,7 @@ pub(crate) fn struct_fields(fields: &[(String, Node)], path: &str) -> Result<Fie
                     "JSON keys {full:?} and another differ only in case; DuckDB column names are case-insensitive"
                 )));
             }
-            Ok(Field::new(name, node.data_type(&full)?, true))
+            node.field(name, &full)
         })
         .collect()
 }
@@ -439,6 +445,7 @@ pub(crate) fn max_definition(data_type: &DataType) -> usize {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum ScalarKind {
     Text,
+    RawJson,
     Bool,
     Number,
     Temporal,
@@ -462,11 +469,18 @@ pub(crate) enum JBuilder {
 }
 
 impl JBuilder {
+    fn for_field(field: &Field, capacity: usize) -> Result<Self, Error> {
+        if field.metadata().contains_key(RAW_JSON) {
+            return Ok(Self::Scalar(Builder::new(field.data_type(), capacity)?, ScalarKind::RawJson));
+        }
+        Self::new(field.data_type(), capacity)
+    }
+
     pub(crate) fn new(data_type: &DataType, capacity: usize) -> Result<Self, Error> {
         Ok(match data_type {
             DataType::Struct(fields) => Self::Struct {
                 index: fields.iter().enumerate().map(|(i, f)| (f.name().clone(), i)).collect(),
-                children: fields.iter().map(|f| JBuilder::new(f.data_type(), capacity)).collect::<Result<_, _>>()?,
+                children: fields.iter().map(|f| Self::for_field(f, capacity)).collect::<Result<_, _>>()?,
                 stamps: vec![0; fields.len()],
                 nulls: NullBufferBuilder::new(capacity),
                 fields: fields.clone(),
@@ -475,7 +489,7 @@ impl JBuilder {
                 let mut offsets = Vec::with_capacity(capacity + 1);
                 offsets.push(0);
                 Self::List {
-                    item: Box::new(JBuilder::new(field.data_type(), capacity)?),
+                    item: Box::new(Self::for_field(field, capacity)?),
                     field: Arc::clone(field),
                     offsets,
                     nulls: NullBufferBuilder::new(capacity),
@@ -523,6 +537,12 @@ impl JBuilder {
             return Ok(());
         }
         match self {
+            Self::Scalar(b, ScalarKind::RawJson) => {
+                let raw = r.skip_value(&mut ctx.scratch, depth)?;
+                // The structural scan has already validated UTF-8 for this chunk.
+                b.append_str(unsafe { std::str::from_utf8_unchecked(raw) });
+                Ok(())
+            }
             Self::Scalar(b, kind) => {
                 let kind = *kind;
                 let result = match next {
@@ -557,7 +577,7 @@ impl JBuilder {
                         }
                     }
                     Some(_) => {
-                        let raw = r.number()?;
+                        let (raw, _) = r.number()?;
                         match kind {
                             ScalarKind::Text => {
                                 b.append_str(unsafe { std::str::from_utf8_unchecked(raw) });
@@ -750,13 +770,30 @@ mod tests {
         assert_eq!(types, ["BIGINT", "VARCHAR", "STRUCT(\"a\" DECIMAL(18,2), \"tags\" VARCHAR[])", "VARCHAR"]);
         let t = s.table();
         let m = t.column(1).as_string::<i32>();
-        assert_eq!((m.value(0), m.value(1)), ("5", "five"));
+        assert_eq!((m.value(0), m.value(1)), ("5", r#""five""#));
         assert!(m.is_null(2));
         let x = t.column(3).as_string::<i32>();
         assert_eq!((x.value(0), x.value(1)), ("{\"k\":1}", "7"));
         let o = t.column(2).as_struct();
         assert!(o.is_null(1) && o.is_null(2) && !o.is_null(0));
         assert_eq!(o.column(0).as_any().downcast_ref::<Decimal128Array>().unwrap().value(0), 150);
+    }
+
+    #[test]
+    fn mixed_fields_keep_token_kinds_with_or_without_a_cached_schema() {
+        let s = Scratch::new();
+        let data = br#"[{"v":1,"items":[false,"false",null],"s":"\u0031"},{"v":"\u0031","s":"plain"}]"#;
+        for options in ["{}", r#"{"schema":{"v":"VARCHAR","items":"VARCHAR[]","s":"VARCHAR"},"schemaMode":"expected"}"#] {
+            s.convert(data, Format::Json, options).unwrap();
+            let table = s.table();
+            let v = table.column(0).as_string::<i32>();
+            assert_eq!((v.value(0), v.value(1)), ("1", r#""\u0031""#));
+            let values = table.column(1).as_list::<i32>().value(0);
+            let items = values.as_string::<i32>();
+            assert_eq!((items.value(0), items.value(1)), ("false", r#""false""#));
+            assert!(items.is_null(2));
+            assert_eq!(table.column(2).as_string::<i32>().value(0), "1");
+        }
     }
 
     #[test]

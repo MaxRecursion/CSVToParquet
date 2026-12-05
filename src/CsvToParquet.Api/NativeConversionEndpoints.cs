@@ -30,11 +30,9 @@ namespace CsvToParquet.Api;
 internal static class NativeConversionEndpoints
 {
     private const string ParquetMediaType = "application/vnd.apache.parquet";
-    private const string SchemaHeader = "X-Parquet-Schema";
     private const string RowsHeader = "X-Parquet-Rows";
     private const string SchemaCacheHeader = "X-Parquet-Schema-Cache";
     private const string UncompressedLengthHeader = "X-Uncompressed-Length";
-    private const int MaxSchemaHeaderLength = 8 * 1024;
     private const int SpoolBufferSize = 1024 * 1024;
 
     /// <summary>Bytes a session is fed at a time while the upload arrives.</summary>
@@ -42,7 +40,7 @@ internal static class NativeConversionEndpoints
 
     /// <summary>Response headers a browser client (the Blazor app) may read when CORS is enabled.</summary>
     public static readonly string[] ExposedHeaders =
-        [SchemaHeader, RowsHeader, SchemaCacheHeader, "Server-Timing", "Content-Disposition", "Location"];
+        [ParquetSchema.Header, RowsHeader, SchemaCacheHeader, "Server-Timing", "Content-Disposition", "Location"];
 
     private const string TypesDescription = """
         Column types are inferred from every value in the file, and a column is only typed when every value converts without loss:
@@ -146,22 +144,15 @@ internal static class NativeConversionEndpoints
 
     private static void DescribeUpload(OpenApiOperation operation, NativeInputFormat format)
     {
-        operation.Parameters ??= [];
-        operation.Parameters.Add(new OpenApiParameter
-        {
-            Name = SchemaHeader,
-            In = ParameterLocation.Header,
-            Description = """Optional JSON object mapping column names to DuckDB types, for example {"id":"BIGINT","amount":"DECIMAL(18,2)"}. The output holds exactly these columns in this order.""",
-            Schema = new OpenApiSchema { Type = JsonSchemaType.String }
-        });
-        operation.Parameters.Add(new OpenApiParameter
+        var parameters = ParquetSchema.DescribeRequestHeader(operation);
+        parameters.Add(new OpenApiParameter
         {
             Name = UncompressedLengthHeader,
             In = ParameterLocation.Header,
-            Description = "Optional: the size of the body before Content-Encoding compression, if known. It sizes the conversion's work units and the disk-space check.",
+            Description = "Size of the complete body before Content-Encoding compression, if known. A mismatch returns HTTP 400.",
             Schema = new OpenApiSchema { Type = JsonSchemaType.Integer, Format = "int64" }
         });
-        foreach (var parameter in operation.Parameters.OfType<OpenApiParameter>())
+        foreach (var parameter in parameters.OfType<OpenApiParameter>())
         {
             parameter.Description = parameter.Name switch
             {
@@ -266,26 +257,20 @@ internal static class NativeConversionEndpoints
             return Problem(507, "Insufficient storage",
                 $"The server needs about {2 * length} bytes of free disk space to convert this upload but has {free}.");
 
-        Dictionary<string, string>? schema = null;
-        if (http.Request.Headers.TryGetValue(SchemaHeader, out var header))
+        if (!ParquetSchema.TryRead(http.Request, out var schema)) return ParquetSchema.InvalidHeader();
+        if (schema is not null && engine != "duckdb")
         {
-            try { schema = JsonConvertEndpoint.ParseSchema(header.ToString()); }
-            catch (JsonException) { return Problem(400, "Invalid X-Parquet-Schema", "Send a JSON object mapping column names to DuckDB type names."); }
-
-            // Both native libraries use these type rules, so a bad type is a 400 before the upload is read.
-            if (engine != "duckdb")
-            {
-                try { _ = CParquetConverter.ParseSchema(schema); }
-                catch (NativeConversionException ex) { return Problem(400, "Invalid conversion options", ex.Message); }
-            }
+            // Reject unsupported native types before receiving the upload.
+            try { _ = CParquetConverter.ParseSchema(schema); }
+            catch (NativeConversionException ex) { return Problem(400, "Invalid conversion options", ex.Message); }
         }
 
         try
         {
             if (engine == "duckdb")
-                return await DuckDbAsync(http, options, duck, results, format, multipart, contentType, schema, level, keep, limit, logger);
+                return await DuckDbAsync(http, options, duck, results, format, schema, level, keep, limit, logger);
 
-            using var body = OpenBody(http, encoding, limit);
+            using var body = OpenBody(http, encoding, limit, uncompressed);
             var expected = uncompressed is long known ? format == NativeInputFormat.Base64Csv ? known / 4 * 3 : known : 0;
             var job = new NativeJob(format, level, delimiter?[0] ?? ',', schema, expected);
             return await NativeAsync(http, options, duck, engine == "c" ? c : rust, cache, results, job, body,
@@ -346,9 +331,9 @@ internal static class NativeConversionEndpoints
     }
 
     /// <summary>The body, decompressed, with the upload limit applied before and after decompression.</summary>
-    private static Stream OpenBody(HttpContext http, string encoding, long limit)
+    private static Stream OpenBody(HttpContext http, string encoding, long limit, long? expectedLength)
     {
-        var raw = new JsonConvertEndpoint.SizeLimitedInput(http.Request.BodyReader.AsStream(leaveOpen: true), limit);
+        var raw = new UploadInput(http.Request.BodyReader.AsStream(leaveOpen: true), limit);
         if (encoding == "identity") return raw;
         // The decompressors read their source a few kilobytes at a time; a large buffer makes that 20% faster.
         var compressed = new BufferedStream(raw, SpoolBufferSize);
@@ -358,41 +343,7 @@ internal static class NativeConversionEndpoints
             "deflate" => new ZLibStream(compressed, CompressionMode.Decompress),
             _ => new BrotliStream(compressed, CompressionMode.Decompress)
         };
-        return new DecodedInput(new JsonConvertEndpoint.SizeLimitedInput(decoded, limit), encoding);
-    }
-
-    /// <summary>Reports corrupt compressed data as a 400 rather than a conversion error.</summary>
-    private sealed class DecodedInput(Stream source, string encoding) : Stream
-    {
-        public override bool CanRead => true;
-        public override bool CanSeek => false;
-        public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
-        {
-            try { return await source.ReadAsync(buffer, ct); }
-            catch (InvalidDataException ex)
-            {
-                throw new BadHttpRequestException($"The request body is not valid {encoding} data: {ex.Message}", 400, ex);
-            }
-        }
-
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) =>
-            ReadAsync(buffer.AsMemory(offset, count), ct).AsTask();
-
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override void Flush() => throw new NotSupportedException();
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing) source.Dispose();
-            base.Dispose(disposing);
-        }
+        return new UploadInput(decoded, limit, encoding, expectedLength);
     }
 
     /// <summary>What a native conversion needs to know about the request.</summary>
@@ -551,7 +502,7 @@ internal static class NativeConversionEndpoints
         {
             // The default encoder escapes non-ASCII and control characters, so the value is a valid header.
             var written = JsonSerializer.Serialize(columns.ToDictionary(column => column.Name, column => column.Type));
-            if (written.Length <= MaxSchemaHeaderLength) headers[SchemaHeader] = written;
+            if (written.Length <= ParquetSchema.MaxHeaderLength) headers[ParquetSchema.Header] = written;
         }
 
         if (output.CacheStatus is { } status) headers[SchemaCacheHeader] = status;
@@ -634,7 +585,7 @@ internal static class NativeConversionEndpoints
 
     /// <summary>The DuckDB comparison routes: spool, convert from the file, send or keep the file.</summary>
     private static async Task<IResult> DuckDbAsync(HttpContext http, ConversionOptions options, ParquetConverter duck,
-        ResultStore results, NativeInputFormat format, bool multipart, MediaTypeHeaderValue contentType,
+        ResultStore results, NativeInputFormat format,
         Dictionary<string, string>? schema, int level, bool keep, long limit, ILogger logger)
     {
         var ct = http.RequestAborted;
@@ -657,18 +608,17 @@ internal static class NativeConversionEndpoints
             }
 
             long received;
-            using (var body = new JsonConvertEndpoint.SizeLimitedInput(http.Request.BodyReader.AsStream(leaveOpen: true), limit - skipped))
+            using (var body = new UploadInput(http.Request.BodyReader.AsStream(leaveOpen: true), limit - skipped))
             await using (var spool = new FileStream(input, new FileStreamOptions
             {
                 Mode = FileMode.CreateNew,
                 Access = FileAccess.Write,
                 Options = FileOptions.Asynchronous,
                 BufferSize = 0,
-                PreallocationSize = !multipart && format != NativeInputFormat.Base64Csv ? http.Request.ContentLength ?? 0 : 0
+                PreallocationSize = format != NativeInputFormat.Base64Csv ? http.Request.ContentLength ?? 0 : 0
             }))
             {
                 if (prepareJson) json = await JsonConvertEndpoint.WriteUploadAsync(body, spool, json, ct);
-                else if (multipart) await WriteCsvFormAsync(contentType, body, spool, ct);
                 else if (format == NativeInputFormat.Base64Csv) await Base64Csv.DecodeAsync(body, spool, ct);
                 else await body.CopyToAsync(spool, SpoolBufferSize, ct);
                 received = spool.Length;
@@ -676,7 +626,8 @@ internal static class NativeConversionEndpoints
 
             if (received == 0) return Problem(400, "Empty request body", "Send the file as the request body.");
             var uploadMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-            var time = await duck.ExportZstdAsync(SelectInput(input, format, json, schema), output, level, ct);
+            var select = prepareJson ? json.Select(input) : DuckDbCsv.Select(input, schema, sampleRows: -1, commaDelimited: true);
+            var time = await duck.ExportZstdAsync(select, output, level, ct);
             if (time is not { } elapsed)
                 throw new ServerBusyException();
 
@@ -751,40 +702,6 @@ internal static class NativeConversionEndpoints
         {
             throw new BadHttpRequestException("Malformed multipart upload.", StatusCodes.Status400BadRequest, ex);
         }
-    }
-
-    private static string SelectInput(string path, NativeInputFormat format, JsonReadOptions json,
-        Dictionary<string, string>? schema)
-    {
-        static string Literal(string text) => "'" + text.Replace("'", "''") + "'";
-        static string Identifier(string text) => "\"" + text.Replace("\"", "\"\"") + "\"";
-        if (format == NativeInputFormat.Json)
-            return $"SELECT * FROM read_json({Literal(path)}, {json.BuildReaderOptions()})";
-        if (schema != null && HeaderMatches(path, schema.Keys))
-        {
-            var layout = string.Join(", ", schema.Select(pair => $"{Literal(pair.Key)}: {Literal(pair.Value)}"));
-            return $"SELECT * FROM read_csv({Literal(path)}, header=true, delim=',', auto_detect=false, columns={{{layout}}}, hive_partitioning=false)";
-        }
-        var types = schema == null ? "" : ", types={" +
-            string.Join(", ", schema.Select(pair => $"{Literal(pair.Key)}: {Literal(pair.Value)}")) + "}";
-        var columns = schema == null ? "*" : string.Join(", ", schema.Keys.Select(Identifier));
-        return $"SELECT {columns} FROM read_csv({Literal(path)}, header=true, delim=',', sample_size=-1, hive_partitioning=false{types})";
-    }
-
-    // Only skip dialect/type inference for the simple, exact full-header case. Complex quoted headers, reordered columns
-    // and projections still use DuckDB's named reader.
-    private static bool HeaderMatches(string path, IEnumerable<string> names)
-    {
-        var header = string.Join(",", names);
-        if (names.Any(name => name.IndexOfAny([',', '"', '\r', '\n']) >= 0)) return false;
-        var expected = Encoding.UTF8.GetBytes(header);
-        using var file = File.OpenRead(path);
-        var bytes = new byte[expected.Length];
-        if (file.Length < bytes.Length) return false;
-        file.ReadExactly(bytes);
-        if (!bytes.AsSpan().SequenceEqual(expected)) return false;
-        var next = file.ReadByte();
-        return next is -1 or '\n' || (next == '\r' && file.ReadByte() == '\n');
     }
 }
 

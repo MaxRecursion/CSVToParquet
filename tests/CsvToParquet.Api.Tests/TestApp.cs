@@ -75,9 +75,14 @@ public sealed class TestApp : WebApplicationFactory<Program>
     public override async ValueTask DisposeAsync()
     {
         await base.DisposeAsync();
-        if (Directory.Exists(WorkDirectory))
+        try
         {
             Directory.Delete(WorkDirectory, recursive: true);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            // DuckDB can remove its spill directory while the test host is being torn down.
+            if (Directory.Exists(WorkDirectory)) Directory.Delete(WorkDirectory, recursive: true);
         }
     }
 

@@ -4,4 +4,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
+
+  <!-- Check compressor end markers and trailers during upload, including when hosted by TestServer. -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'CsvToParquet.Api' Or '$(MSBuildProjectName)' == 'CsvToParquet.Api.Tests'">
+    <RuntimeHostConfigurationOption Include="System.IO.Compression.UseStrictValidation" Value="true" />
+  </ItemGroup>
 </Project>

@@ -56,7 +56,7 @@ static inline unsigned popcount64(uint64_t x) {
 
 #define MAX_DEPTH 512
 #define MAX_LEVEL 255 /* levels are bytes; DuckDB reads them as bytes too */
-enum { K_OBJECT = 1, K_ARRAY = 2, K_SCALAR = 4 };
+enum { K_OBJECT = 1, K_ARRAY = 2, K_STRING = 4, K_BOOL = 8, K_NUMBER = 16 };
 
 #ifdef CP_TESTING
 size_t cp_testing_json_target; /* non-zero: chunk size in bytes, for tests only */
@@ -646,18 +646,18 @@ static int observe(jnode *node, reader *r, ictx *x, int depth) {
         }
     }
     case '"':
-        node->kinds |= K_SCALAR;
+        node->kinds |= K_STRING;
         if (read_string(r, &s, &n, &decoded)) return -1;
         cp_infer_json_string(&node->scalar, s, n);
         return 0;
     case 't':
         if (literal(r, "true", 4)) return -1;
-        node->kinds |= K_SCALAR;
+        node->kinds |= K_BOOL;
         cp_infer_json_bool(&node->scalar);
         return 0;
     case 'f':
         if (literal(r, "false", 5)) return -1;
-        node->kinds |= K_SCALAR;
+        node->kinds |= K_BOOL;
         cp_infer_json_bool(&node->scalar);
         return 0;
     case 'n': return literal(r, "null", 4);
@@ -665,7 +665,7 @@ static int observe(jnode *node, reader *r, ictx *x, int depth) {
     default: {
         size_t start = r->pos;
         if (number(r)) return -1;
-        node->kinds |= K_SCALAR;
+        node->kinds |= K_NUMBER;
         cp_infer_json_number(&node->scalar, r->data + start, r->pos - start);
         return 0;
     }
@@ -693,7 +693,7 @@ static int node_merge(jnode *into, const jnode *from) {
  * Types: the columns' tree, inferred or declared, with each node's levels and leaf columns.
  * ------------------------------------------------------------------------------------------------------------- */
 enum { JT_SCALAR = 0, JT_STRUCT, JT_LIST };
-enum { SK_TEXT = 0, SK_BOOL, SK_NUMBER, SK_TEMPORAL }; /* what a scalar column accepts besides null */
+enum { SK_TEXT = 0, SK_BOOL, SK_NUMBER, SK_TEMPORAL, SK_RAW_JSON };
 
 typedef struct jtype jtype;
 
@@ -916,8 +916,10 @@ static jtype *type_of(tctx *x, const jnode *n) {
         t->item = item;
         return t;
     }
-    t = type_scalar(n->kinds == K_SCALAR ? cp_infer_finish(&n->scalar) : varchar);
+    int mixed = (n->kinds & (n->kinds - 1)) != 0;
+    t = type_scalar(mixed ? varchar : cp_infer_finish(&n->scalar));
     if (!t) CP_OOM(x->err);
+    else if (mixed && (n->kinds & K_STRING)) t->skind = SK_RAW_JSON;
     return t;
 }
 
@@ -1129,7 +1131,7 @@ static jtype *parse_type(const char *text, cp_arena *names, int *oom) {
 static int type_equal(const jtype *a, const jtype *b) {
     if (a->kind != b->kind) return 0;
     if (a->kind == JT_SCALAR)
-        return a->scalar.kind == b->scalar.kind && a->scalar.precision == b->scalar.precision &&
+        return a->skind == b->skind && a->scalar.kind == b->scalar.kind && a->scalar.precision == b->scalar.precision &&
                a->scalar.scale == b->scalar.scale;
     if (a->kind == JT_LIST) return type_equal(a->item, b->item);
     if (a->nfields != b->nfields) return 0;
@@ -1475,6 +1477,12 @@ static int append_value(bctx *b, const jtype *t, reader *r, int rep, int depth);
 
 static int append_scalar(bctx *b, const jtype *t, reader *r, int rep, int depth, int next, size_t at) {
     cp_column *col = &b->cols[t->leaf];
+    if (t->skind == SK_RAW_JSON) {
+        size_t start;
+        if (skip_value(r, depth, &start)) return -1;
+        if (text_value(b, col, r->data + start, r->pos - start, 0)) return jerr_oom(r->err);
+        return push_level(col, rep, t->def) ? jerr_oom(r->err) : 0;
+    }
     const char *why = NULL, *suffix = NULL;
     int rc;
     switch (next) {

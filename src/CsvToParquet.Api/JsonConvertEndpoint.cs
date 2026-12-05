@@ -15,7 +15,6 @@ namespace CsvToParquet.Api;
 public static class JsonConvertEndpoint
 {
     private const string ParquetContentType = "application/vnd.apache.parquet";
-    private const string SchemaHeader = "X-Parquet-Schema";
 
     public static IEndpointRouteBuilder MapJsonConvertEndpoint(this IEndpointRouteBuilder app)
     {
@@ -27,6 +26,11 @@ public static class JsonConvertEndpoint
                 first token. Use X-Parquet-Schema for a JSON object mapping column names to DuckDB type names,
                 such as {"amount":"DECIMAL(18,2)","posted":"DATE"}. Use a schema to convert an empty array.
                 """)
+            .AddOpenApiOperationTransformer((operation, _, _) =>
+            {
+                ParquetSchema.DescribeRequestHeader(operation);
+                return Task.CompletedTask;
+            })
             .Accepts<Stream>("application/json", "application/x-ndjson", "application/ndjson")
             .Produces<Stream>(StatusCodes.Status200OK, ParquetContentType)
             .ProducesProblem(StatusCodes.Status400BadRequest)
@@ -90,18 +94,7 @@ public static class JsonConvertEndpoint
             return Problem(400, "Invalid JSON options", "Choose auto, array or ndjson and use valid date and timestamp patterns.");
         }
 
-        IReadOnlyDictionary<string, string>? schema = null;
-        if (http.Request.Headers.TryGetValue(SchemaHeader, out var schemaHeader))
-        {
-            try
-            {
-                schema = ParseSchema(schemaHeader.ToString());
-            }
-            catch (JsonException)
-            {
-                return Problem(400, "Invalid Parquet schema", $"{SchemaHeader} must map column names to DuckDB type strings.");
-            }
-        }
+        if (!ParquetSchema.TryRead(http.Request, out var schema)) return ParquetSchema.InvalidHeader();
 
         var logger = loggerFactory.CreateLogger(typeof(JsonConvertEndpoint).FullName!);
         var id = Guid.NewGuid().ToString("N");
@@ -124,7 +117,7 @@ public static class JsonConvertEndpoint
 
             var readOptions = new JsonReadOptions(detected.Value, schema, dateFormat, timestampFormat);
             await using (var file = new FileStream(jsonPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 0, true))
-            using (var input = new SizeLimitedInput(http.Request.BodyReader.AsStream(leaveOpen: true), maxBytes - whitespace))
+            using (var input = new UploadInput(http.Request.BodyReader.AsStream(leaveOpen: true), maxBytes - whitespace))
             {
                 readOptions = await WriteUploadAsync(input, file, readOptions, ct);
             }
@@ -203,34 +196,6 @@ public static class JsonConvertEndpoint
     private static bool ValidPattern(string? pattern) =>
         pattern is null || (pattern.Length is > 0 and <= 128 && !pattern.Contains('\0'));
 
-    internal static Dictionary<string, string> ParseSchema(string header)
-    {
-        if (header.Length is 0 or > 8192)
-        {
-            throw new JsonException();
-        }
-
-        using var document = JsonDocument.Parse(header);
-        if (document.RootElement.ValueKind != JsonValueKind.Object)
-        {
-            throw new JsonException();
-        }
-
-        var schema = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var column in document.RootElement.EnumerateObject())
-        {
-            if (column.Name.Length is 0 or > 256 || column.Name.Contains('\0') ||
-                column.Value.ValueKind != JsonValueKind.String || schema.Count >= 256 ||
-                column.Value.GetString() is not { Length: > 0 and <= 4096 } type ||
-                type.Contains('\0') || !schema.TryAdd(column.Name, type))
-            {
-                throw new JsonException();
-            }
-        }
-
-        return schema.Count == 0 ? throw new JsonException() : schema;
-    }
-
     internal static async ValueTask<(JsonInputFormat? Format, long Whitespace)> DetectFormatAsync(
         PipeReader reader, long maxBytes, CancellationToken ct)
     {
@@ -286,38 +251,6 @@ public static class JsonConvertEndpoint
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             logger.LogWarning(ex, "Could not delete conversion work file {Path}", path);
-        }
-    }
-
-    // Also enforce the limit for hosts or test transports without a body-size feature.
-    internal sealed class SizeLimitedInput(Stream source, long remaining) : Stream
-    {
-        public override bool CanRead => true;
-        public override bool CanSeek => false;
-        public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
-        {
-            var count = await source.ReadAsync(buffer, ct);
-            remaining -= count;
-            return remaining < 0 ? throw new BadHttpRequestException("Upload too large.", 413) : count;
-        }
-
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) =>
-            ReadAsync(buffer.AsMemory(offset, count), ct).AsTask();
-
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override void Flush() => throw new NotSupportedException();
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing) source.Dispose();
-            base.Dispose(disposing);
         }
     }
 }

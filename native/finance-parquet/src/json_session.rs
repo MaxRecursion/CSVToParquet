@@ -1189,9 +1189,11 @@ mod tests {
 
     #[test]
     fn feeding_in_pieces_gives_the_whole_result() {
+        // Its VARCHAR summary cannot express that m and x need each value's raw JSON token.
+        const MIXED: &[u8] = b"{\"id\":1,\"m\":5,\"o\":{\"a\":1.50,\"tags\":[\"x\"]},\"x\":{\"k\":1}}\n{\"id\":2,\"m\":\"five\",\"o\":null,\"x\":7}\n\n{\"id\":3}\n";
         let inputs: &[&[u8]] = &[
             br#"[{"v":123456789123456789.123456,"zip":"00501","n":1},{"v":null,"zip":"02134","n":2.5}]"#,
-            b"{\"id\":1,\"m\":5,\"o\":{\"a\":1.50,\"tags\":[\"x\"]},\"x\":{\"k\":1}}\n{\"id\":2,\"m\":\"five\",\"o\":null,\"x\":7}\n\n{\"id\":3}\n",
+            MIXED,
             br#"{"e":[],"o":{},"n":null,"l":[[1],[]]}"#,
             b"{\"s\":{\"a\\\"b\":1,\"c\":[{\"d\":true}]}}\n{\"s\":{\"c\":[]}}",
             b"\xef\xbb\xbf[{\"a\":1} , {\"a\":2}\n,{\"a\":3}]  \n",
@@ -1239,7 +1241,7 @@ mod tests {
                         if own.is_none() && !options.contains("schema") && got.0.starts_with("ok") {
                             assert_eq!(got.1.before_begin, 0, "{what}: inference writes after begin");
                         }
-                        if options.contains("expected") && *options == expected_schema(&base.0, 2, None).unwrap() {
+                        if data != MIXED && options.contains("expected") && *options == expected_schema(&base.0, 2, None).unwrap() {
                             assert_eq!(got.1.drops, 0, "{what}: right expected types are kept");
                         }
                     }

@@ -47,19 +47,15 @@ static inline int append_typed(cp_column *col, const uint8_t *v, size_t n, const
     case CP_INTEGER:
     case CP_BIGINT: {
         int64_t lo = INT64_MIN, hi = INT64_MAX;
-        const char *name = "BIGINT";
         if (col->type.kind == CP_TINYINT) {
             lo = INT8_MIN;
             hi = INT8_MAX;
-            name = "TINYINT";
         } else if (col->type.kind == CP_SMALLINT) {
             lo = INT16_MIN;
             hi = INT16_MAX;
-            name = "SMALLINT";
         } else if (col->type.kind == CP_INTEGER) {
             lo = INT32_MIN;
             hi = INT32_MAX;
-            name = "INTEGER";
         }
         int64_t x;
         if (cp_parse_integer(v, n, lo, hi, &x, why)) {
@@ -67,7 +63,6 @@ static inline int append_typed(cp_column *col, const uint8_t *v, size_t n, const
                       : col->type.kind == CP_INTEGER ? " for INTEGER"
                       : col->type.kind == CP_SMALLINT ? " for SMALLINT"
                                                       : " for TINYINT";
-            (void)name;
             return -1;
         }
         void *slot = append_slot(col);

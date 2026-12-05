@@ -101,14 +101,16 @@ public sealed class ParquetConverter : IDisposable
     /// rows. With the sample, a column of integers whose first decimal appears later is typed BIGINT and that value is
     /// silently rounded (12.5 becomes 13), and a late "007" loses its leading zeros. Reading the whole file to detect types
     /// costs an extra pass, which correct output is worth. DuckDB 1.5 still types decimals and integers beyond 64 bits as
-    /// DOUBLE (it rejects HUGEINT and per-column DECIMAL candidates), so exact numbers need the native ZSTD routes.
+    /// DOUBLE (it rejects HUGEINT and per-column DECIMAL candidates), so supply an explicit schema for exact financial amounts.
     /// </remarks>
-    public Task<ConversionTimings?> ConvertAsync(string csvPath, string parquetPath, CancellationToken ct) =>
-        ExportAsync(_ => $"SELECT * FROM read_csv('{Escape(csvPath)}', sample_size = {_options.DuckDbCsvSampleRows})", parquetPath, _copyOptions, ct);
+    public Task<ConversionTimings?> ConvertAsync(string csvPath, string parquetPath, CancellationToken ct,
+        IReadOnlyDictionary<string, string>? schema = null) =>
+        ExportAsync(_ => DuckDbCsv.Select(csvPath, schema, _options.DuckDbCsvSampleRows, commaDelimited: false),
+            parquetPath, _copyOptions, ct);
 
     public Task<ConversionTimings?> ConvertJsonAsync(string jsonPath, string parquetPath, string compression,
         JsonReadOptions options, CancellationToken ct) =>
-        ExportQueryAsync($"SELECT * FROM read_json('{Escape(jsonPath)}', {options.BuildReaderOptions()})", parquetPath, compression, ct);
+        ExportQueryAsync(_ => options.Select(jsonPath), parquetPath, compression, ct);
 
     /// <summary>Exports an application-owned SELECT. Never pass request SQL to this method.</summary>
     public Task<ConversionTimings?> ExportQueryAsync(string trustedSelect, string parquetPath, string compression, CancellationToken ct) =>

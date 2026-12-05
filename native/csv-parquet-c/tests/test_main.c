@@ -57,6 +57,10 @@ static void test_inference(void) {
     CHECK(IS(INFER("1.23456789012345678901e5"), CP_VARCHAR, 0, 0));
     CHECK(IS(INFER("1e-400"), CP_VARCHAR, 0, 0));
     CHECK(IS(INFER("1e-310"), CP_VARCHAR, 0, 0));
+    char tiny[334] = "0.";
+    memset(tiny + 2, '0', 330);
+    tiny[332] = '1';
+    CHECK(IS(INFER(tiny), CP_VARCHAR, 0, 0));
     CHECK(IS(INFER("1e309"), CP_VARCHAR, 0, 0));
     CHECK(IS(INFER("0e0", "1e5"), CP_DOUBLE, 0, 0));
     CHECK(IS(INFER("2025-01-31", "2024-02-29"), CP_DATE, 0, 0));
@@ -143,22 +147,24 @@ static int dbl(const char *s, uint64_t expected_bits) {
 static void test_doubles(void) {
     CHECK(dbl("0.1", 0x3fb999999999999aull));
     CHECK(dbl("1e23", 0x44b52d02c7e14af6ull)); /* 9.999999999999999e22 */
-    CHECK(dbl("2.2250738585072011e-308", 0x000fffffffffffffull));
+    CHECK(dbl("2.225073858507201e-308", 0x000fffffffffffffull));
     CHECK(dbl("2.2250738585072014e-308", 0x0010000000000000ull));
-    CHECK(dbl("4.9e-324", 0x0000000000000001ull));
-    CHECK(dbl("2.4703282292062327e-324", 0x0000000000000000ull));
-    CHECK(dbl("2.4703282292062328e-324", 0x0000000000000001ull));
+    CHECK(dbl("5e-324", 0x0000000000000001ull));
     CHECK(dbl("1.7976931348623157e308", 0x7fefffffffffffffull));
-    CHECK(dbl("9007199254740993", 0x4340000000000000ull)); /* 2^53 + 1 rounds to even */
-    CHECK(dbl("9007199254740995", 0x4340000000000002ull));
-    CHECK(dbl("123456789012345678901234567890e-10", 0x43e56a95319d63e1ull));
+    CHECK(dbl("9007199254740992", 0x4340000000000000ull)); /* 2^53 exactly */
+    CHECK(dbl("0.1000000000000000055511151231257827021181583404541015625", 0x3fb999999999999aull));
     CHECK(dbl("-0", 0x8000000000000000ull));
     CHECK(dbl("  1.5  ", 0x3ff8000000000000ull));
     CHECK(dbl("+.5", 0x3fe0000000000000ull));
     CHECK(dbl("5.", 0x4014000000000000ull));
-    CHECK(dbl("1e-400", 0));
     double d;
     const char *why;
+    const char *lossy[] = {"1e-400", "4.9e-324", "9007199254740993", "0.10000000000000001", "9007199254740995",
+                           "123456789012345678901234567890e-10"};
+    for (size_t i = 0; i < sizeof lossy / sizeof *lossy; i++) {
+        CHECK(cp_parse_double((const uint8_t *)lossy[i], strlen(lossy[i]), &d, &why) != 0);
+        CHECK(strcmp(why, "cannot be represented without loss as DOUBLE") == 0);
+    }
     CHECK(cp_parse_double((const uint8_t *)"1.7976931348623159e308", 22, &d, &why) != 0);
     CHECK(cp_parse_double((const uint8_t *)"1e400", 5, &d, &why) != 0);
     CHECK(cp_parse_double((const uint8_t *)"inf", 3, &d, &why) == 0 && isinf(d) && d > 0);
@@ -171,9 +177,12 @@ static void test_doubles(void) {
     CHECK(cp_parse_float((const uint8_t *)"0.1", 3, &f, &why) == 0 && f == 0.1f);
     CHECK(cp_parse_float((const uint8_t *)"3.4028235e38", 12, &f, &why) == 0 && f == 3.4028235e38f);
     CHECK(cp_parse_float((const uint8_t *)"3.5e38", 6, &f, &why) != 0);
+    CHECK(cp_parse_float((const uint8_t *)"16777217", 8, &f, &why) != 0);
+    CHECK(strcmp(why, "cannot be represented without loss as FLOAT") == 0);
+    CHECK(cp_parse_float((const uint8_t *)"16777216", 8, &f, &why) == 0 && f == 16777216.0f);
     /* 1 + 2^-24 = 1.000000059604644775390625 is the midpoint between 1 and the next float */
-    CHECK(cp_parse_float((const uint8_t *)"1.00000005960464477539062499", 28, &f, &why) == 0 && f == 1.0f);
-    CHECK(cp_parse_float((const uint8_t *)"1.00000005960464477539062501", 28, &f, &why) == 0 && f == 1.00000011920928955078125f);
+    CHECK(cp_parse_float((const uint8_t *)"1.00000005960464477539062499", 28, &f, &why) != 0);
+    CHECK(cp_parse_float((const uint8_t *)"1.00000005960464477539062501", 28, &f, &why) != 0);
 }
 
 static void test_temporal(void) {

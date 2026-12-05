@@ -12,12 +12,12 @@ arrow-array = "=60.2.0"
 arrow-buffer = "=60.2.0"
 arrow-schema = "=60.2.0"
 memchr = "2"
-memmap2 = "0.9"
 parquet = { version = "=60.2.0", default-features = false, features = ["arrow", "zstd"] }
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 simdutf8 = "0.1"
+zmij = "1" # shortest round-trip decimal spelling for a FLOAT or DOUBLE
 
 [profile.release]
 codegen-units = 1

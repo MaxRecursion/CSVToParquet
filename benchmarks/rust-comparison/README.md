@@ -1,6 +1,31 @@
-# Rust vs DuckDB.NET for ZSTD Parquet uploads
+# ZSTD Parquet upload conversion benchmarks
 
-> **Superseded.** These measurements describe the previous, single-threaded Rust converter (library 0.1). Version 0.2 converts a 500 MB CSV in 1.9 s end to end; see the [README](../../README.md#performance) and [REVIEW.md](../../REVIEW.md).
+## Current Rust, C and DuckDB comparison
+
+The fidelity revision was measured over loopback HTTP on an Apple M4 with 10 logical cores, 16 GiB RAM, macOS 27.2.1 and .NET SDK 10.0.404. Each engine and format ran 24 warm requests at each size, one at a time, at ZSTD level 3 with the same declared schema. Timing covers upload through the last response byte. PyArrow 21.0.0 independently verified the first output of all 27 cases for values, row count, logical types and codec before timing.
+
+![Warm upload conversion latency for Rust, C and DuckDB at 10,000, 40,000 and 100,000 rows](fidelity-response-time.png)
+
+| Input at 40,000 rows | Rust P50 / P95 | C P50 / P95 | DuckDB P50 / P95 |
+|---|---:|---:|---:|
+| Raw JSON | 13.1 / 14.5 ms | 10.9 / 29.2 ms | 106.7 / 123.7 ms |
+| Raw CSV | 7.1 / 14.3 ms | 6.7 / 14.1 ms | 29.3 / 34.3 ms |
+| Base64 CSV | 8.3 / 14.6 ms | 7.8 / 22.7 ms | 30.6 / 36.0 ms |
+
+C had the lowest median for all three inputs at 40,000 rows. Rust had lower P95 for JSON and Base64 CSV and nearly matched C for raw CSV. At 100,000 rows Rust led the CSV medians and C led the JSON median. This run used the warm host and a known schema. It did not measure IIS, parallel request throughput, cold browser startup, or the cost of schema-free inference. The earlier comparison below uses a different revision.
+
+[Raw samples](fidelity-results.json)
+
+To reproduce after starting the opt-in host described below, run from the repository root with PyArrow and Matplotlib installed.
+
+```sh
+python benchmarks/rust-comparison/compare.py --engines rust c duckdb --sizes 10000 40000 100000 --repetitions 24 --output /tmp/conversion-samples.json
+python benchmarks/rust-comparison/plot.py /tmp/conversion-samples.json --output /tmp/conversion-response-time.png
+```
+
+## Earlier Rust and DuckDB.NET comparison
+
+> These measurements used the earlier single-threaded Rust converter (library 0.1). The [repository README](../../README.md#performance) describes the subsequent streaming implementation.
 
 For the 40,000-row financial workload, the Rust endpoint returned ZSTD Parquet in **50.2 ms from JSON**, **18.9 ms from CSV**, and **23.7 ms from Base64 CSV** at P50. DuckDB.NET took 108.9, 29.9 and 31.7 ms respectively. Rust also produced a **22.0% smaller file**. These measurements cover the HTTP upload, conversion and complete download on loopback.
 

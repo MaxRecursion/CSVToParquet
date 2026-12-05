@@ -13,7 +13,9 @@ public sealed record JsonReadOptions(
     string? DateFormat = null,
     string? TimestampFormat = null)
 {
-    internal string BuildReaderOptions()
+    internal string Select(string path) => $"SELECT * FROM read_json({Literal(path)}, {BuildReaderOptions()})";
+
+    private string BuildReaderOptions()
     {
         var format = Format switch
         {

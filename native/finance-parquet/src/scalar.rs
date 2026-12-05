@@ -84,13 +84,13 @@ impl Infer {
     }
 
     /// A JSON number token (already valid JSON). Never a boolean or temporal value.
-    pub(crate) fn observe_json_number(&mut self, s: &[u8]) {
+    pub(crate) fn observe_json_number(&mut self, s: &[u8], shape: &NumberShape<'_>) {
         self.seen = true;
         if self.bits & NUMERIC == 0 {
             self.bits = 0;
             return;
         }
-        let bits = NumberShape::parse(s).map_or(0, |n| self.number_bits(&n, s));
+        let bits = self.number_bits(shape, s);
         self.bits &= bits;
     }
 
@@ -126,10 +126,7 @@ impl Infer {
             // Scientific notation is float notation: DOUBLE, when the double shows exactly the digits sent. That holds
             // for up to 15 significant digits in the normal range; zero, subnormal or overflowing results do not.
             let digits = n.stripped_digits();
-            return match std::str::from_utf8(s).ok().and_then(|t| t.parse::<f64>().ok()) {
-                Some(v) if digits <= 15 && (v.is_normal() || (v == 0.0 && digits == 0)) => F64,
-                _ => 0,
-            };
+            return if digits <= 15 && (digits == 0 || normal_double(s)) { F64 } else { 0 };
         }
         let mut bits = 0;
         if frac == 0 && fits_i64(n) {
@@ -140,8 +137,10 @@ impl Infer {
             self.int_digits = self.int_digits.max(int_digits as u8);
             self.scale = self.scale.max(frac as u8);
         }
-        // Up to 15 significant digits survive text -> double -> shortest text unchanged.
-        if n.significant_digits() <= 15 {
+        // The 15-digit round-trip guarantee applies in the normal range. A nonzero plain
+        // literal with at most 307 fractional digits and <= 15 significant digits is in range.
+        let digits = n.significant_digits();
+        if digits <= 15 && (digits == 0 || frac <= 307 || normal_double(s)) {
             bits |= F64;
         }
         bits
@@ -435,13 +434,68 @@ fn is_infinity_literal(t: &str) -> bool {
     t.eq_ignore_ascii_case("inf") || t.eq_ignore_ascii_case("infinity")
 }
 
-/// Rust's float syntax (including inf and NaN), correctly rounded. A finite literal that overflows is an error rather
-/// than infinity.
+fn normal_double(s: &[u8]) -> bool {
+    std::str::from_utf8(s).ok().and_then(|t| t.parse::<f64>().ok()).is_some_and(f64::is_normal)
+}
+
+/// A valid finite decimal literal normalized for exact comparison: ignore the sign (the parsed
+/// float already has it), insignificant zeros and spelling differences such as 1.00e2 vs 100.
+struct DecimalMagnitude<'a> {
+    mantissa: &'a [u8],
+    digits: usize,
+    order: i64, // power of ten of the first nonzero digit
+}
+
+impl<'a> DecimalMagnitude<'a> {
+    fn new(literal: &'a str) -> Self {
+        let unsigned = literal.trim_start_matches(['-', '+']);
+        let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+        let bytes = mantissa.as_bytes();
+        let nonzero = |&c: &u8| matches!(c, b'1'..=b'9');
+        let Some(first) = bytes.iter().position(nonzero) else {
+            return Self { mantissa: &[], digits: 0, order: 0 };
+        };
+        let last = bytes.iter().rposition(nonzero).unwrap();
+        let point = bytes.iter().position(|&c| c == b'.').unwrap_or(bytes.len());
+        let significant = &bytes[first..=last];
+        let exponent = exponent.parse::<i64>().unwrap_or_else(|_| if exponent.starts_with('-') { i64::MIN } else { i64::MAX });
+        Self {
+            mantissa: significant,
+            digits: significant.len() - usize::from(first < point && point < last),
+            order: exponent.saturating_add(point as i64 - first as i64 - i64::from(first < point)),
+        }
+    }
+
+    fn matches(&self, spelling: &str) -> bool {
+        let other = DecimalMagnitude::new(spelling);
+        self.order == other.order && self.digits == other.digits
+            && self.mantissa.iter().filter(|&&d| d != b'.').eq(other.mantissa.iter().filter(|&&d| d != b'.'))
+    }
+}
+
+/// Keep familiar decimal input such as 0.1 when the float prints back to that decimal.
+/// An exact expansion of the binary value is also valid, even when it has a shorter spelling.
+fn float_preserves<F: zmij::Float + std::fmt::Display + Copy>(s: &str, v: F, normal: bool, safe_digits: usize, places: usize) -> bool {
+    let input = DecimalMagnitude::new(s);
+    if normal && input.digits <= safe_digits {
+        return true;
+    }
+    if input.matches(zmij::Buffer::new().format_finite(v)) {
+        return true;
+    }
+    // The smallest FLOAT is 2^-149, the smallest DOUBLE 2^-1074. Fixed-point formatting
+    // with this many decimal places is the exact binary value, even at the subnormal boundary.
+    input.matches(&format!("{v:.places$}"))
+}
+
 pub(crate) fn parse_f64(s: &[u8]) -> Result<f64, &'static str> {
     let t = std::str::from_utf8(trim(s)).map_err(|_| "is not a number")?;
     let v = t.parse::<f64>().map_err(|_| "is not a number")?;
     if v.is_infinite() && !is_infinity_literal(t) {
         return Err("is out of range for DOUBLE");
+    }
+    if v.is_finite() && !float_preserves(t, v, v.is_normal(), 15, 1074) {
+        return Err("cannot be represented without loss as DOUBLE");
     }
     Ok(v)
 }
@@ -451,6 +505,9 @@ pub(crate) fn parse_f32(s: &[u8]) -> Result<f32, &'static str> {
     let v = t.parse::<f32>().map_err(|_| "is not a number")?;
     if v.is_infinite() && !is_infinity_literal(t) {
         return Err("is out of range for FLOAT");
+    }
+    if v.is_finite() && !float_preserves(t, v, v.is_normal(), 6, 149) {
+        return Err("cannot be represented without loss as FLOAT");
     }
     Ok(v)
 }
@@ -683,11 +740,29 @@ mod tests {
         assert_eq!(infer(&["1.5e300", "1.50000000000000000e3"]), DataType::Float64);
         assert_eq!(infer(&["1.23456789012345678901e5"]), DataType::Utf8);
         assert_eq!(infer(&["1e-400"]), DataType::Utf8);
+        assert_eq!(infer(&[&format!("0.{}1", "0".repeat(330))]), DataType::Utf8);
+        assert_eq!(infer(&[&format!("0.{}1", "0".repeat(309))]), DataType::Utf8);
         assert_eq!(infer(&["1e-310"]), DataType::Utf8);
         assert_eq!(infer(&["1e309"]), DataType::Utf8);
         assert_eq!(infer(&["0e0", "1e5"]), DataType::Float64);
         // Decimal stats from different rows can overflow 38 digits together.
         assert_eq!(infer(&["123456789012345678901234567890", "0.123456789"]), DataType::Utf8);
+    }
+
+    #[test]
+    fn declared_floats_preserve_the_decimal_or_its_exact_binary_value() {
+        for s in ["0", "-0.00E+12", "0.1", ".125", "16777216", "3.4028235e38", "1e-45", "0.100000001490116119384765625"] {
+            assert!(parse_f32(s.as_bytes()).is_ok(), "{s}");
+        }
+        for s in ["16777217", "1e-50", "0.100000001", "-16777217", "999999999999999999999999999999999999999.0"] {
+            assert!(parse_f32(s.as_bytes()).is_err(), "{s}");
+        }
+        for s in ["+0.000", "9007199254740992", "0.1", "3.141592653589793", "5e-324", "0.1000000000000000055511151231257827021181583404541015625"] {
+            assert!(parse_f64(s.as_bytes()).is_ok(), "{s}");
+        }
+        for s in ["9007199254740993", "1e-400", "0.10000000000000001", "0.000000000000000010000000000000001"] {
+            assert!(parse_f64(s.as_bytes()).is_err(), "{s}");
+        }
     }
 
     #[test]

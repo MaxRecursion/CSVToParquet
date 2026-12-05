@@ -31,7 +31,7 @@ check_exports() { # library -> fails unless it exports exactly $EXPORTS
   case "$1" in
     *.dll) exports=$(${READOBJ:-llvm-readobj-18} --coff-exports "$1" | awk '$1=="Name:"{print $2}') ;;
     *.dylib) exports=$(nm -gU "$1" | awk '$2=="T"{sub(/^_/, "", $3); print $3}') ;;
-    *) exports=$(nm -D --defined-only "$1" | awk '$2=="T"{print $3}') ;;
+    *) exports=$(${NM:-nm} -D --defined-only "$1" | awk '$2=="T"{print $3}') ;;
   esac
   if [ "$(echo "$exports" | sort | tr '\n' ' ')" != "$EXPORTS " ]; then
     echo "$1 exports [$exports], expected exactly: $EXPORTS" >&2; exit 1
@@ -40,10 +40,10 @@ check_exports() { # library -> fails unless it exports exactly $EXPORTS
 
 link() { # out compiler... -- link flags...: links the objects in a fresh directory, then checks the exports
   local out="$1"; shift
-  local cc=() flags=()
+  local cc=()
   while [ "$1" != "--" ]; do cc+=("$1"); shift; done; shift
   local dir; dir=$(mktemp -d)
-  objects "$dir" "${cc[*]}" "${COMPILE_FLAGS[@]}"
+  objects "$dir" "${cc[*]}" ${COMPILE_FLAGS[@]+"${COMPILE_FLAGS[@]}"}
   mkdir -p "$(dirname "$out")"
   ${cc[*]} -shared -o "$dir/$(basename "$out")" "$dir"/*.o "$@"
   cp "$dir/$(basename "$out")" "$out"
@@ -55,7 +55,7 @@ link() { # out compiler... -- link flags...: links the objects in a fresh direct
 case "${1:-native}" in
   native)
     COMPILE_FLAGS=(-fPIC)
-    if [ "$(uname)" = Darwin ]; then # untested: Apple's linker rejects undefined symbols by default
+    if [ "$(uname)" = Darwin ]; then
       link "${2:-build/libcsvparquet.dylib}" ${CC:-clang} -- -lpthread -lm
     else
       link "${2:-build/libcsvparquet.so}" ${CC:-gcc} -- -lpthread -lm -Wl,--no-undefined
@@ -81,10 +81,10 @@ case "${1:-native}" in
   win-x64)
     # MinGW's own C99 printf: the system msvcrt.dll does not understand %zu.
     COMPILE_FLAGS=(-D__USE_MINGW_ANSI_STDIO=1)
-    link "${2:-build/win-x64/csvparquet.dll}" x86_64-w64-mingw32-gcc -- -static-libgcc -Wl,--exclude-all-symbols -s ;;
+    link "${2:-build/win-x64/csvparquet.dll}" "${CC_WIN_X64:-x86_64-w64-mingw32-gcc}" -- -static-libgcc -Wl,--exclude-all-symbols -s ;;
   win-arm64)
     # Zig links the Universal CRT, whose printf is C99.
-    COMPILE_FLAGS=(); link "${2:-build/win-arm64/csvparquet.dll}" $ZIG cc -target aarch64-windows-gnu -- -s ;;
+    COMPILE_FLAGS=(); link "${2:-build/win-arm64/csvparquet.dll}" ${CC_WIN_ARM64:-"$ZIG cc -target aarch64-windows-gnu"} -- -s ;;
   linux-x64)
     COMPILE_FLAGS=(-fPIC)
     link "${2:-build/linux-x64/libcsvparquet.so}" $ZIG cc -target x86_64-linux-gnu.2.28 -- -lpthread -lm -s -Wl,--no-undefined ;;

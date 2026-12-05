@@ -116,25 +116,14 @@ static size_t significant_digits(const shape *sh) {
     return sh->in + sh->fn;
 }
 
-/* Significant digits with leading and trailing zeros removed (the digits a shortest representation shows). */
-static size_t stripped_digits(const shape *sh) {
-    size_t total = sh->in + sh->fn, first = total, last = 0;
-    for (size_t k = 0; k < total; k++) {
-        uint8_t c = k < sh->in ? sh->ip[k] : sh->fp[k - sh->in];
-        if (c != '0') {
-            if (first == total) first = k;
-            last = k;
-        }
-    }
-    return first == total ? 0 : last - first + 1;
-}
-
 static int fits_i64(const shape *sh) {
     if (sh->in <= 18) return 1;
     if (sh->in > 19) return 0;
     const char *limit = sh->negative ? "9223372036854775808" : "9223372036854775807";
     return memcmp(sh->ip, limit, 19) <= 0;
 }
+
+static int infer_double(const uint8_t *s, size_t n);
 
 /* ---------------------------------------------------------------------------------------------------------------
  * Inference
@@ -149,8 +138,7 @@ static unsigned number_bits(cp_infer *st, const shape *sh, const uint8_t *s, siz
     size_t frac = sh->fn;
     if (sh->exp) {
         /* Scientific notation is float notation: DOUBLE when the double shows exactly the digits sent. */
-        double d;
-        return stripped_digits(sh) <= 15 && cp_shape_double(s, n, &d) == 0 ? B_F64 : 0;
+        return infer_double(s, n) ? B_F64 : 0;
     }
     unsigned bits = 0;
     if (frac == 0 && fits_i64(sh)) bits |= B_INT;
@@ -160,7 +148,7 @@ static unsigned number_bits(cp_infer *st, const shape *sh, const uint8_t *s, siz
         if (frac > st->scale) st->scale = (uint8_t)frac;
     }
     /* Up to 15 significant digits survive text -> double -> shortest text unchanged. */
-    if (significant_digits(sh) <= 15) bits |= B_F64;
+    if (significant_digits(sh) <= 15 && (frac <= 307 || infer_double(s, n))) bits |= B_F64;
     return bits;
 }
 
@@ -668,21 +656,14 @@ static int decimal_parts(const uint8_t *s, size_t n, int allow_lax, char *digits
     return 0;
 }
 
-int cp_shape_double(const uint8_t *s, size_t n, double *out) {
+static int infer_double(const uint8_t *s, size_t n) {
     char digits[MAX_DIGITS];
     int nd, trunc, negative;
     int64_t e10;
-    if (decimal_parts(s, n, 0, digits, &nd, &e10, &trunc, &negative) != 0) return -1;
+    if (decimal_parts(s, n, 0, digits, &nd, &e10, &trunc, &negative) != 0) return 0;
     double d;
-    if (cp_decimal_to_binary(digits, nd, e10, trunc, 53, &d) != 0) return -1; /* overflow */
-    if (nd == 0) {
-        *out = negative ? -0.0 : 0.0;
-        return 0;
-    }
-    /* normal doubles only: zero or a subnormal from nonzero digits would not read back as sent */
-    if (!(d >= 2.2250738585072014e-308)) return -1;
-    *out = negative ? -d : d;
-    return 0;
+    return nd == 0 || (!trunc && nd <= 15 && cp_decimal_to_binary(digits, nd, e10, 0, 53, &d) == 0 &&
+                       d >= 2.2250738585072014e-308);
 }
 
 static int special_float(const uint8_t *s, size_t n, double *out) {
@@ -716,6 +697,10 @@ static int parse_binary(const uint8_t *s, size_t n, int bits, double *out, const
     double d;
     if (cp_decimal_to_binary(digits, nd, e10, trunc, bits, &d) != 0) {
         *why = bits == 53 ? "is out of range for DOUBLE" : "is out of range for FLOAT";
+        return -1;
+    }
+    if (!cp_binary_preserves_decimal(digits, nd, e10, trunc, bits, d)) {
+        *why = bits == 53 ? "cannot be represented without loss as DOUBLE" : "cannot be represented without loss as FLOAT";
         return -1;
     }
     *out = negative ? -d : d;

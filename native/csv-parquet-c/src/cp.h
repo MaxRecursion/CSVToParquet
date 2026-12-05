@@ -175,8 +175,8 @@ int cp_timestamp_nanos(const cp_timestamp *t, int64_t *out);
 int cp_decimal_to_binary(const char *digits, int ndigits, int64_t exp10, int truncated, int mantissa_bits,
                          double *out);
 
-/* Strict JSON-grammar parse used by inference: finite, exact-round-trip doubles only. */
-int cp_shape_double(const uint8_t *s, size_t n, double *out);
+/* Whether the input decimal equals the finite binary result or its shortest round-trip decimal. */
+int cp_binary_preserves_decimal(const char *digits, int n, int64_t exp, int truncated, int bits, double d);
 
 /* UTF-8: the length of the longest valid prefix (n when the whole input is valid). */
 size_t cp_utf8_valid_prefix(const uint8_t *s, size_t n);

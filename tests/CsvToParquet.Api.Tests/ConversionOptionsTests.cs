@@ -100,7 +100,8 @@ public sealed class ConversionOptionsTests
     [Fact]
     public async Task AnotherLibraryInPlaceOfTheCLibrary_FailsStartup()
     {
-        var rust = NativeLibraryLocator.Candidates(null, "finance_parquet").First(File.Exists);
+        var configured = Environment.GetEnvironmentVariable("Conversion__NativeLibraryPath");
+        var rust = NativeLibraryLocator.Candidates(configured, "finance_parquet").First(File.Exists);
         await using var app = new TestApp { Settings = { ["CLibraryPath"] = rust } };
         var ex = Assert.ThrowsAny<Exception>(() => app.CreateClient());
         Assert.Contains("is not the C Parquet library", ex.ToString(), StringComparison.Ordinal);

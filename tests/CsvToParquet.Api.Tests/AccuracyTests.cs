@@ -33,6 +33,7 @@ public sealed class AccuracyTests(TestApp app) : IClassFixture<TestApp>
         { "huge", ["12345678901234567890", "1"], "DECIMAL(38,0)" },
         { "integers", ["9223372036854775807", "-9223372036854775808", "0"], "BIGINT" },
         { "scientific", ["1e5", "2.5E-3"], "DOUBLE" },
+        { "tiny", ["0." + new string('0', 330) + "1"], "VARCHAR" },
         { "dates", ["2025-01-31", "2024-02-29"], "DATE" },
         { "bad_date", ["2025-01-31", "2025-02-30"], "VARCHAR" },
         { "us_date", ["01/31/2025", "12/01/2025"], "VARCHAR" },
@@ -55,7 +56,7 @@ public sealed class AccuracyTests(TestApp app) : IClassFixture<TestApp>
             await TestApp.InspectParquetAsync(response, path =>
             {
                 Assert.Equal(expectedType, TestApp.ParquetColumnTypes(path)[column]);
-                var text = ReadText(path, column, expectedType);
+                var text = ReadText(path, column);
                 for (var i = 0; i < values.Length; i++) AssertSameValue(values[i], text[i], expectedType);
             });
             Assert.Equal(values.Length.ToString(), response.Headers.GetValues("X-Parquet-Rows").Single());
@@ -124,6 +125,36 @@ public sealed class AccuracyTests(TestApp app) : IClassFixture<TestApp>
             await TestApp.InspectParquetAsync(response, path => fromJson = TestApp.ParquetColumnTypes(path));
         Assert.Equal(fromCsv, fromJson);
         Assert.Equal(fromCsv, fromC);
+    }
+
+    [Theory]
+    [InlineData(CsvRoute, "v\n16777217\n", "text/csv")]
+    [InlineData(CCsvRoute, "v\n16777217\n", "text/csv")]
+    [InlineData(JsonRoute, """[{"v":16777217}]""", "application/json")]
+    [InlineData("/api/convert/c/json-to-zstd-parquet", """[{"v":16777217}]""", "application/json")]
+    public async Task DeclaredFloatRejectsAnIntegerThatWouldRound(string route, string body, string media)
+    {
+        using var response = await PostAsync(route, body, media, schema: """{"v":"FLOAT"}""");
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        Assert.Contains("16777217", await Problem(response));
+    }
+
+    [Theory]
+    [InlineData(JsonRoute)]
+    [InlineData("/api/convert/c/json-to-zstd-parquet")]
+    public async Task MixedJsonTokensKeepTheirOriginalKindsAfterAStringSchemaIsCached(string route)
+    {
+        using var warm = await PostAsync(route, """[{"v":"one"}]""", "application/json");
+        warm.EnsureSuccessStatusCode();
+        using var result = await PostAsync(route, """[{"v":1},{"v":"1"},{"v":true},{"v":null}]""", "application/json");
+        await TestApp.InspectParquetAsync(result, path =>
+        {
+            Assert.Equal(["1", "\"1\"", "true", null], ReadText(path, "v"));
+            Assert.Equal("UBIGINT,VARCHAR,BOOLEAN", Query(path, """
+                SELECT string_agg(json_type(v), ',' ORDER BY file_row_number)
+                FROM read_parquet('{0}', file_row_number=true)
+                """));
+        });
     }
 
     [Theory]
@@ -273,7 +304,7 @@ public sealed class AccuracyTests(TestApp app) : IClassFixture<TestApp>
     }
 
     /// <summary>The column's values in file order, as DuckDB renders them.</summary>
-    private static List<string?> ReadText(string path, string column, string type)
+    private static List<string?> ReadText(string path, string column)
     {
         using var connection = new DuckDBConnection("Data Source=:memory:");
         connection.Open();
