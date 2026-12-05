@@ -308,7 +308,15 @@ Instructions executed for a whole conversion of a 19 MB JSON array of financial 
 
 Remembered types now cost 12% (C) and 7% (Rust) more instructions than an exact schema. That difference is inference itself, which still observes every value.
 
-The bundled binaries are built with clang (LLVM-MinGW and Zig). Built with clang 18, the C library executes fewer instructions than `main` in every mode: 0.6% fewer with types inferred, 0.9% fewer with an exact schema, and 21% fewer with right expected types (1,170 M to 930 M). With GCC, inference costs 0.6% more: GCC no longer inlines `observe` into the inference loop, now that the fused walk calls it too.
+The bundled binaries are built with clang (LLVM-MinGW and Zig). The rebuilt bundled Linux libraries execute fewer instructions than `main`'s in every mode, on the same 19 MB array:
+
+| Mode | C `main` | C now | Rust `main` | Rust now |
+|---|---:|---:|---:|---:|
+| Types inferred | 1,196 M | 1,183 M (-1.1%) | 1,846 M | 1,842 M (-0.2%) |
+| Exact schema | 851 M | 839 M (-1.5%) | 1,223 M | 1,220 M (-0.2%) |
+| Types expected (right) | 1,196 M | **956 M (-20%)** | 1,855 M | **1,305 M (-30%)** |
+
+With GCC, C inference costs 0.6% more: GCC no longer inlines `observe` into the inference loop, now that the fused walk calls it too.
 
 Wall and CPU time for a whole conversion of the 210 MB array with right expected types (best of seven runs, in three rounds alternating with `main`):
 
@@ -332,7 +340,11 @@ The other modes are unchanged within this VM's noise. Eight alternating pairs on
 - **CSV fuzzer:** 219,000 inputs in 5 minutes on three workers, without a failure, for the shared session plumbing.
 - **.NET:** 248 tests pass with these libraries, set through `Conversion__NativeLibraryPath` and `Conversion__CLibraryPath`, and with the bundled binaries.
 
-**Bundled binaries.** `native/prebuilt/` still holds the binaries built from `main` with Rust 1.100.0, LLVM-MinGW 20261117 and Zig 0.17.1. They write the same bytes as this code, but still parse remembered JSON types twice. This container cannot download LLVM-MinGW, so rebuild them with the commands in `native/README.md`, and update the digests there, before deploying.
+**Bundled binaries.** All six binaries in `native/prebuilt/` were rebuilt from this code with the commands in `native/README.md`: Rust 1.100.0, LLVM-MinGW 20261117 (UCRT) for Windows, and Zig 0.17.1 targeting glibc 2.28 for Linux.
+
+- **Same toolchains as before.** Rebuilt from `main` here, the C libraries match `main`'s bundled ones byte for byte, apart from the link time stamp in each DLL's header. `main`'s Rust binaries were built on another machine, so they cannot be matched byte for byte. They name the same compiler commit as the new ones (rustc 1.100.0, 0ef1bc386) and import the same Windows functions.
+- **Same bytes.** With the rebuilt Linux libraries, the 140 conversions above again match `main`, and the .NET tests pass.
+- **Windows DLLs.** The machine types are x64 and ARM64. The Rust DLLs export the seven Rust ABI functions, and the C DLLs exactly the eight C ones. Each DLL imports the same Windows functions as `main`'s: only system libraries and the Universal CRT.
 
 ## Not verified here, and follow-ups
 

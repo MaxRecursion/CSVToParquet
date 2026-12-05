@@ -11,12 +11,12 @@ The API project ships the Release binaries under `prebuilt/` as content. Ordinar
 
 | .NET RID | File under `prebuilt/<rid>/` | SHA-256 |
 |---|---|---|
-| win-x64 | finance_parquet.dll | `9cfd2810f753f603fd840885a991a59d78cda6b97204f701b28c5b62dae637f1` |
-| win-x64 | csvparquet.dll | `f6b1b2eac61cefb8eb335d1f0f51cc57251738cff4e43bbb1d2a6839510a38a9` |
-| win-arm64 | finance_parquet.dll | `443fcd8eb9208b268c5d5543a3345f55eb657cbeeac2cee8118f0de1a3cbc9ac` |
-| win-arm64 | csvparquet.dll | `90a1149b5811b8e60075f180c5fe29e31bef3e1b744ca163317836ded64f5f7f` |
-| linux-x64 (glibc 2.28+) | libfinance_parquet.so | `e47232696f4316ec6f31bc2201548998fd71688e58d9bdf085a2672c568cbf94` |
-| linux-x64 (glibc 2.28+) | libcsvparquet.so | `b18777f5024820c008695896e23571161b460b11ffc4e1e40369ce976f3b9538` |
+| win-x64 | finance_parquet.dll | `1b7b55769a2b96229fe7bbb554ea7ee8eeda6a08afbc97a53c717970f011a63b` |
+| win-x64 | csvparquet.dll | `1d2e9da19d4a92854535e397704ba8b084463aedfcef96124a8d8cec9c41d796` |
+| win-arm64 | finance_parquet.dll | `f4370edc243e66707f63d6caaba1f483a3055e546e8d73dd1a4e98fd282dab61` |
+| win-arm64 | csvparquet.dll | `6cd9d42253aa2ff7205d637c1f746992cfabdf792306f329d1d2020fe8b992c1` |
+| linux-x64 (glibc 2.28+) | libfinance_parquet.so | `202af3f84d54571a356c15834091671a3eae6eececde107ca55416183b39d535` |
+| linux-x64 (glibc 2.28+) | libcsvparquet.so | `403806a901a9619a2282ca386304141da1c7c00f4fa25615e669896c4bc9c105` |
 
 To check a deployed copy on Windows, run `Get-FileHash .\runtimes\win-x64\native\*.dll` in the site folder and compare it with the table.
 
@@ -87,6 +87,8 @@ cargo zigbuild --locked --release --target x86_64-unknown-linux-gnu.2.28
 
 Copy the DLLs and shared object from `target/<target>/release/` to the matching `prebuilt/<rid>/` folder and update the digests above. Both Windows DLLs export all seven Rust ABI functions and import only Windows system libraries, including the Universal CRT.
 
+Builds on different machines do not match byte for byte. Among other things, Rust records the build machine's cargo registry path in panic locations.
+
 ## How the C binaries were built
 
 ```sh
@@ -96,7 +98,7 @@ READOBJ=llvm-readobj NM=llvm-nm CC_WIN_X64=x86_64-w64-mingw32-clang \
   CC_WIN_ARM64=aarch64-w64-mingw32-clang ZIG=zig ./build.sh prebuilt
 ```
 
-The Windows builds use LLVM-MinGW 20261117 (UCRT). The Linux build uses Zig 0.17.1 targeting glibc 2.28. The script checks that each binary exports exactly the eight C ABI functions.
+The Windows builds use LLVM-MinGW 20261117 (UCRT). The Linux build uses Zig 0.17.1 targeting glibc 2.28. The script checks that each binary exports exactly the eight C ABI functions. Rebuilt with these toolchains, the binaries come out byte for byte the same, apart from the link time stamp in each DLL's header.
 
 ## Windows binaries and macOS
 

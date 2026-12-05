@@ -249,6 +249,7 @@ See [native/csv-parquet-c/README.md](native/csv-parquet-c/README.md) and the fol
   - byte-identical output to `main` on 140 conversions (seven inputs, two of them with mixed-kind fields; five schema modes; both engines; whole and fed);
   - C: 1,149,958 checks under ASan and UBSan, clean under TSan; Rust: 38 tests; .NET: 248 tests;
   - C and Rust agree on 1,800 random documents fed in pieces and 800 converted whole, and 1.9 million fuzzed JSON inputs pass.
+- [x] 17.5 Rebuilt all six bundled binaries from this code with Rust 1.100.0, LLVM-MinGW 20261117 and Zig 0.17.1. With right expected types, the Linux builds execute 20% (C) and 30% (Rust) fewer instructions than `main`'s. Their 140 conversions match `main`, and the .NET tests pass with them.
 
 ## 6. Large-file safeguards
 
