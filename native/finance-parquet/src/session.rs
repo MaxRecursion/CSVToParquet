@@ -1256,8 +1256,8 @@ impl CsvSession {
         let schema = Arc::clone(&self.plan.as_ref().expect("a plan").schema);
         self.open_file(&schema)?;
         let mut batches = Vec::with_capacity(g.last - g.first);
-        for k in g.first..g.last {
-            if let Some(b) = lock(&self.chunks[k].state).batch.take() {
+        for chunk in &self.chunks[g.first..g.last] {
+            if let Some(b) = lock(&chunk.state).batch.take() {
                 batches.push(b);
             }
         }
