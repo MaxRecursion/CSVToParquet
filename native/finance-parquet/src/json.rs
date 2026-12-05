@@ -99,75 +99,72 @@ impl<'a> Reader<'a> {
         'a: 's,
     {
         let start = self.pos + 1;
-        let mut i = start;
         let data = self.data;
+        let Some(k) = memchr::memchr2(b'"', b'\\', &data[start..]) else {
+            return err(self.pos, "a string is never closed");
+        };
+        let at = start + k;
+        if data[start..at].iter().any(|&b| b < 0x20) {
+            return err(start, "a control character inside a string must be escaped");
+        }
+        if data[at] == b'"' {
+            self.pos = at + 1;
+            return Ok(unsafe { std::str::from_utf8_unchecked(&data[start..at]) });
+        }
+        // An escape: decode the whole string into scratch.
+        scratch.clear();
+        scratch.push_str(unsafe { std::str::from_utf8_unchecked(&data[start..at]) });
+        let mut i = at;
         loop {
-            let Some(k) = memchr::memchr2(b'"', b'\\', &data[i..]) else {
-                return err(self.pos, "a string is never closed");
-            };
-            let at = i + k;
-            if data[i..at].iter().any(|&b| b < 0x20) {
-                return err(i, "a control character inside a string must be escaped");
-            }
-            if data[at] == b'"' {
-                self.pos = at + 1;
-                return Ok(unsafe { std::str::from_utf8_unchecked(&data[start..at]) });
-            }
-            // An escape: decode the whole string into scratch.
-            scratch.clear();
-            scratch.push_str(unsafe { std::str::from_utf8_unchecked(&data[start..at]) });
-            i = at;
-            loop {
-                match data.get(i) {
-                    None => return err(self.pos, "a string is never closed"),
-                    Some(b'"') => {
-                        self.pos = i + 1;
-                        return Ok(scratch.as_str());
-                    }
-                    Some(b'\\') => {
-                        let escape = *data.get(i + 1).ok_or(JsonError { offset: i, message: "bad escape".into() })?;
-                        i += 2;
-                        let c = match escape {
-                            b'"' => '"',
-                            b'\\' => '\\',
-                            b'/' => '/',
-                            b'b' => '\u{8}',
-                            b'f' => '\u{c}',
-                            b'n' => '\n',
-                            b'r' => '\r',
-                            b't' => '\t',
-                            b'u' => {
-                                let hi = self.hex4(i)?;
-                                i += 4;
-                                let code = if (0xD800..0xDC00).contains(&hi) {
-                                    if data.get(i) != Some(&b'\\') || data.get(i + 1) != Some(&b'u') {
-                                        return err(i, "an unpaired UTF-16 surrogate escape");
-                                    }
-                                    let lo = self.hex4(i + 2)?;
-                                    if !(0xDC00..0xE000).contains(&lo) {
-                                        return err(i, "an unpaired UTF-16 surrogate escape");
-                                    }
-                                    i += 6;
-                                    0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
-                                } else if (0xDC00..0xE000).contains(&hi) {
-                                    return err(i - 6, "an unpaired UTF-16 surrogate escape");
-                                } else {
-                                    hi
-                                };
-                                char::from_u32(code).ok_or(JsonError { offset: i, message: "bad \\u escape".into() })?
-                            }
-                            _ => return err(i - 2, "an invalid escape sequence"),
-                        };
-                        scratch.push(c);
-                    }
-                    Some(_) => {
-                        let end = memchr::memchr2(b'"', b'\\', &data[i..]).map_or(data.len(), |k| i + k);
-                        if data[i..end].iter().any(|&b| b < 0x20) {
-                            return err(i, "a control character inside a string must be escaped");
+            match data.get(i) {
+                None => return err(self.pos, "a string is never closed"),
+                Some(b'"') => {
+                    self.pos = i + 1;
+                    return Ok(scratch.as_str());
+                }
+                Some(b'\\') => {
+                    let escape = *data.get(i + 1).ok_or(JsonError { offset: i, message: "bad escape".into() })?;
+                    i += 2;
+                    let c = match escape {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => {
+                            let hi = self.hex4(i)?;
+                            i += 4;
+                            let code = if (0xD800..0xDC00).contains(&hi) {
+                                if data.get(i) != Some(&b'\\') || data.get(i + 1) != Some(&b'u') {
+                                    return err(i, "an unpaired UTF-16 surrogate escape");
+                                }
+                                let lo = self.hex4(i + 2)?;
+                                if !(0xDC00..0xE000).contains(&lo) {
+                                    return err(i, "an unpaired UTF-16 surrogate escape");
+                                }
+                                i += 6;
+                                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                            } else if (0xDC00..0xE000).contains(&hi) {
+                                return err(i - 6, "an unpaired UTF-16 surrogate escape");
+                            } else {
+                                hi
+                            };
+                            char::from_u32(code).ok_or(JsonError { offset: i, message: "bad \\u escape".into() })?
                         }
-                        scratch.push_str(unsafe { std::str::from_utf8_unchecked(&data[i..end]) });
-                        i = end;
+                        _ => return err(i - 2, "an invalid escape sequence"),
+                    };
+                    scratch.push(c);
+                }
+                Some(_) => {
+                    let end = memchr::memchr2(b'"', b'\\', &data[i..]).map_or(data.len(), |k| i + k);
+                    if data[i..end].iter().any(|&b| b < 0x20) {
+                        return err(i, "a control character inside a string must be escaped");
                     }
+                    scratch.push_str(unsafe { std::str::from_utf8_unchecked(&data[i..end]) });
+                    i = end;
                 }
             }
         }
@@ -268,14 +265,6 @@ pub(crate) struct Node {
 pub(crate) struct Ctx {
     stamp: u64,
     scratch: String,
-    /// A key the types do not have is an error: expected types (a guess) do not fit.
-    strict: bool,
-}
-
-impl Ctx {
-    pub(crate) fn new(strict: bool) -> Self {
-        Self { stamp: 0, scratch: String::new(), strict }
-    }
 }
 
 impl Node {
@@ -459,6 +448,8 @@ pub(crate) enum JBuilder {
         children: Vec<JBuilder>,
         stamps: Vec<u64>,
         nulls: NullBufferBuilder,
+        /// Fused walks: each field's shape, as its index among the shape's fields once seen (shapes nest as types do).
+        kids: Vec<usize>,
     },
     List {
         field: Arc<Field>,
@@ -483,6 +474,7 @@ impl JBuilder {
                 children: fields.iter().map(|f| Self::for_field(f, capacity)).collect::<Result<_, _>>()?,
                 stamps: vec![0; fields.len()],
                 nulls: NullBufferBuilder::new(capacity),
+                kids: vec![usize::MAX; fields.len()],
                 fields: fields.clone(),
             },
             DataType::List(field) => {
@@ -591,7 +583,7 @@ impl JBuilder {
                 };
                 result.map_err(|m| JsonError { offset: at, message: format!("value {} {m}", preview(&r.data[at..r.pos])) })
             }
-            Self::Struct { fields, index, children, stamps, nulls } => {
+            Self::Struct { fields, index, children, stamps, nulls, .. } => {
                 if next != Some(b'{') {
                     return err(at, "expected an object");
                 }
@@ -608,9 +600,6 @@ impl JBuilder {
                         let key_at = r.pos;
                         let key = r.string(&mut ctx.scratch)?;
                         let slot = index.get(key).copied();
-                        if slot.is_none() && ctx.strict {
-                            return err(key_at, "a key the expected types do not have");
-                        }
                         r.expect(b':', "':'")?;
                         match slot {
                             Some(i) => {
@@ -656,6 +645,167 @@ impl JBuilder {
                 } else {
                     loop {
                         item.append(r, ctx, depth + 1)?;
+                        count += 1;
+                        match r.peek() {
+                            Some(b',') => r.pos += 1,
+                            Some(b']') => {
+                                r.pos += 1;
+                                break;
+                            }
+                            _ => return err(r.pos, "expected ',' or ']'"),
+                        }
+                    }
+                }
+                let last = *offsets.last().unwrap() as i64;
+                let end = i32::try_from(last + count).map_err(|_| JsonError { offset: at, message: "list too long".into() })?;
+                offsets.push(end);
+                nulls.append_non_null();
+                Ok(())
+            }
+        }
+    }
+
+    /// Node::observe and append in one pass over the value, with expected types: for a value that fits them, the
+    /// shape and the columns are exactly what the two give. An error (a value that does not fit, a key the types do
+    /// not have, invalid JSON) leaves both half-done: the caller drops them.
+    pub(crate) fn append_observe(&mut self, node: &mut Node, r: &mut Reader<'_>, ctx: &mut Ctx, depth: usize) -> JResult<()> {
+        if depth > 512 {
+            return err(r.pos, "JSON nesting is deeper than 512 levels");
+        }
+        let next = r.peek();
+        let at = r.pos;
+        let misfit = || err(at, "a value the expected types do not fit");
+        if next == Some(b'n') {
+            r.literal(b"null")?;
+            self.append_null();
+            return Ok(());
+        }
+        match self {
+            Self::Scalar(b, ScalarKind::RawJson) => {
+                // parsed types have none, but it would be each value's JSON text, observed as inference would
+                node.observe(r, ctx, depth)?;
+                b.append_str(unsafe { std::str::from_utf8_unchecked(&r.data[at..r.pos]) });
+                Ok(())
+            }
+            Self::Scalar(b, kind) => {
+                let kind = *kind;
+                let fits = match next {
+                    Some(b'"') => {
+                        let s = r.string(&mut ctx.scratch)?;
+                        node.kinds |= STRING;
+                        node.scalar.observe_json_string(s.as_bytes());
+                        if kind == ScalarKind::Text {
+                            b.append_str(s);
+                            true
+                        } else {
+                            b.append_parsed(s.as_bytes()).is_ok()
+                        }
+                    }
+                    Some(b't' | b'f') => {
+                        let v = next == Some(b't');
+                        r.literal(if v { b"true" } else { b"false" })?;
+                        node.kinds |= BOOLEAN;
+                        node.scalar.observe_json_bool();
+                        match kind {
+                            ScalarKind::Text => {
+                                b.append_str(if v { "true" } else { "false" });
+                                true
+                            }
+                            ScalarKind::Bool => b.append_parsed(if v { b"true" } else { b"false" }).is_ok(),
+                            _ => false,
+                        }
+                    }
+                    Some(b'{' | b'[') => {
+                        // the value's JSON text: its shape is observed as inference would
+                        kind == ScalarKind::Text && {
+                            node.observe(r, ctx, depth)?;
+                            b.append_str(unsafe { std::str::from_utf8_unchecked(&r.data[at..r.pos]) });
+                            true
+                        }
+                    }
+                    Some(_) => {
+                        let (raw, shape) = r.number()?;
+                        node.kinds |= NUMBER;
+                        node.scalar.observe_json_number(raw, &shape);
+                        match kind {
+                            ScalarKind::Text => {
+                                b.append_str(unsafe { std::str::from_utf8_unchecked(raw) });
+                                true
+                            }
+                            ScalarKind::Number => b.append_parsed(raw).is_ok(),
+                            _ => false,
+                        }
+                    }
+                    None => return err(at, "expected a value"),
+                };
+                if fits { Ok(()) } else { misfit() }
+            }
+            Self::Struct { index, children, stamps, nulls, kids, .. } => {
+                if next != Some(b'{') {
+                    return misfit();
+                }
+                node.kinds |= OBJECT;
+                r.pos += 1;
+                ctx.stamp += 1;
+                let stamp = ctx.stamp;
+                if r.peek() == Some(b'}') {
+                    r.pos += 1;
+                } else {
+                    loop {
+                        if r.peek() != Some(b'"') {
+                            return err(r.pos, "expected a property name");
+                        }
+                        let key = r.string(&mut ctx.scratch)?;
+                        let Some(&i) = index.get(key) else { return misfit() };
+                        if stamps[i] == stamp {
+                            return err(r.pos, "duplicate key in one object");
+                        }
+                        stamps[i] = stamp;
+                        if kids[i] == usize::MAX {
+                            // the field's first value in this chunk
+                            kids[i] = match node.index.get(key) {
+                                Some(&k) => k,
+                                None => {
+                                    let key = key.to_string();
+                                    node.index.insert(key.clone(), node.fields.len());
+                                    node.fields.push((key, Node::default()));
+                                    node.fields.len() - 1
+                                }
+                            };
+                        }
+                        r.expect(b':', "':'")?;
+                        children[i].append_observe(&mut node.fields[kids[i]].1, r, ctx, depth + 1)?;
+                        match r.peek() {
+                            Some(b',') => r.pos += 1,
+                            Some(b'}') => {
+                                r.pos += 1;
+                                break;
+                            }
+                            _ => return err(r.pos, "expected ',' or '}'"),
+                        }
+                    }
+                }
+                for (child, s) in children.iter_mut().zip(stamps.iter()) {
+                    if *s != stamp {
+                        child.append_null();
+                    }
+                }
+                nulls.append_non_null();
+                Ok(())
+            }
+            Self::List { item, offsets, nulls, .. } => {
+                if next != Some(b'[') {
+                    return misfit();
+                }
+                node.kinds |= ARRAY;
+                r.pos += 1;
+                let shape = node.item.get_or_insert_with(Default::default);
+                let mut count = 0i64;
+                if r.peek() == Some(b']') {
+                    r.pos += 1;
+                } else {
+                    loop {
+                        item.append_observe(shape, r, ctx, depth + 1)?;
                         count += 1;
                         match r.peek() {
                             Some(b',') => r.pos += 1,
@@ -722,7 +872,7 @@ pub(crate) fn for_each_record(
             return Ok(Err(e));
         }
         count += 1;
-        if count % 8192 == 0 {
+        if count.is_multiple_of(8192) {
             stop.check()?;
         }
     }

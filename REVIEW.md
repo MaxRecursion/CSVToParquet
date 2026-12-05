@@ -261,6 +261,79 @@ JSON uploads are now converted while they arrive, like CSV, on both engines: C A
 - **Rust:** 35 tests, including the boundary scan against a byte-at-a-time rule on 4,000 random inputs, JSON sessions fed at every cut point and byte by byte in every schema mode, megabytes in random pieces, certain errors, and the type-name parser.
 - **.NET:** 210 tests. New `StreamingTests` cover remembered JSON schemas on both routes: miss, hit with identical bytes, NDJSON sharing the entry, and stale with inference's output. They also cover early invalid UTF-8, late errors winning, and the JSON cache key.
 
+## Follow-up: less duplicated code, one parse for remembered JSON types
+
+The goals were to delete dead and redundant code, and to combine pipeline stages where that makes conversions faster. Every output stays byte-identical.
+
+**Dead and duplicated code removed**
+
+- **C: one copy of the session plumbing.** The CSV and JSON sessions each had their own copy of:
+  - the input and host checks, and the failure bookkeeping;
+  - cancellation polling, waiting and host writes;
+  - the restart after a dropped guess;
+  - the summary and the exported entry points.
+
+  These now live once in `src/session.c`, on a session head that both session types start with. The atomics and bit helpers are defined once in `cp.h`. `cp_cpu_count` was used only in its own file and is now static.
+- **Rust: one copy too.** These are now shared through a `Driver` trait over the CSV and JSON sessions:
+  - the panic guard and `line_of`;
+  - the session call, failure, cancellation, wait and drop logic.
+
+  The unused `memmap2` dependency and its license notices are gone. `cargo clippy` is now clean; it had flagged a loop that never looped.
+- **Strict speculative builds.** A build with expected types needed a strict mode, to treat an unknown key as a misfit. It also needed a speculative flag on chunks, walks and errors. The fused pass below handles misfits itself, so the build walkers, their contexts and the write loops no longer carry either.
+- **Size.** The deduplication removed 1,076 lines of engine source and added 913, including the 271 of `session.c`. The fused walkers then add about 260 lines to each engine.
+- **One message change.** A C CSV session given a NULL input pointer with a non-zero length now says "missing input". C JSON sessions and the Rust engine already did.
+
+**Inference and build in one parse**
+
+With remembered (expected) JSON types, each chunk used to be parsed twice while the upload arrived: once by an inference task and once by a build task. Now one task per chunk does both, in both engines:
+
+- **One walk per record.** The task walks each record once, holding the expected types and the inference shape side by side. Every value is observed for inference, then appended to its typed column. Types and shapes nest the same way, so one key lookup finds a field's type and its shape.
+- **Same shapes.** A walk that succeeds records exactly the shape that inference alone records, including the duplicate-key and nesting-depth checks.
+- **A misfit stops the walk.** A misfit is the first key the types lack, a value they do not fit, or invalid JSON. That chunk is then parsed again by inference alone, so the shape or error it reports is inference's own. What was built is dropped (`write(NULL, 0)`). The other chunks' tasks switch to inference alone at their next record, and the conversion continues as if it had no schema. The shapes already recorded are kept.
+- **Same window.** The tasks are queued within the build window, at most `workers + 2` chunks ahead of the writer. While the types are unconfirmed, inference therefore no longer runs ahead of the build.
+- **Mixed fields as on `main`.** The walk records strings, booleans and numbers as separate kinds, as inference does. A field that mixes kinds still becomes `VARCHAR`, with each value's raw JSON token when strings are among them. A remembered `VARCHAR` guess for such a field is therefore still dropped once the types are known.
+- **Inlining.** The fused walk also calls `text_value` and `type_find`, so GCC stopped inlining them into the build. Both are now always inlined (`CP_ALWAYS_INLINE` in `cp.h`).
+
+CSV already inferred and built in one pass with expected types; JSON now does too.
+
+**Results**
+
+Instructions executed for a whole conversion of a 19 MB JSON array of financial records, on one thread, against `main` at ebd2967. Callgrind counts them deterministically, unlike wall time on this 4-core VM. The C library was built with GCC 13 by `./build.sh native`.
+
+| Mode | C before | C after | Rust before | Rust after |
+|---|---:|---:|---:|---:|
+| Types inferred | 1,136 M | 1,142 M | 1,911 M | 1,908 M |
+| Exact schema | 832 M | 831 M | 1,251 M | 1,247 M |
+| Types expected (right) | 1,136 M | **933 M (-18%)** | 1,921 M | **1,333 M (-31%)** |
+
+Remembered types now cost 12% (C) and 7% (Rust) more instructions than an exact schema. That difference is inference itself, which still observes every value.
+
+The bundled binaries are built with clang (LLVM-MinGW and Zig). Built with clang 18, the C library executes fewer instructions than `main` in every mode: 0.6% fewer with types inferred, 0.9% fewer with an exact schema, and 21% fewer with right expected types (1,170 M to 930 M). With GCC, inference costs 0.6% more: GCC no longer inlines `observe` into the inference loop, now that the fused walk calls it too.
+
+Wall and CPU time for a whole conversion of the 210 MB array with right expected types (best of seven runs, in three rounds alternating with `main`):
+
+- **C:** 0.272 s to 0.248 s wall, and 1.05 s to 0.96 s of CPU.
+- **Rust:** 0.574 s to 0.493 s wall, and 1.51 s to 1.23 s of CPU.
+
+The other modes are unchanged within this VM's noise. Eight alternating pairs on the 19 MB array gave Rust inference the same median before and after: 54 ms.
+
+**Verification**
+
+- **Same bytes as `main`.** 140 conversions were compared:
+  - seven inputs: CSVs of 100 and 10 MB, the 210 MB financial JSON array, multi-megabyte nested NDJSON and a nested JSON array, and two 29 MB NDJSON files whose fields mix kinds, in every record or only in the last 1%;
+  - five modes: inferred, exact, right and wrong expected types, and small row groups;
+  - both engines, whole and fed in ten pieces.
+
+  Every status, message and SHA-256 matched, for each of the two commits.
+- **C unit tests:** 1,149,958 checks under ASan and UBSan, clean under TSan. A new test counts chunk parses. With expected types, a conversion parses each chunk exactly as often as with an exact schema, and half as often as without a schema.
+- **Rust:** 38 tests, including the same parse count. Clippy is clean.
+- **Against each other:** both libraries' sessions were fed in random pieces with no schema, and with right and wrong expected types. The inputs were 1,800 random documents and two multi-megabyte ones. Another 800 random documents were converted whole by both. Status, message, types and values agreed.
+- **JSON fuzzer:** 1.9 million inputs in 10 minutes on three workers, without a failure. The corpus was seeded with documents whose fields mix kinds.
+- **CSV fuzzer:** 219,000 inputs in 5 minutes on three workers, without a failure, for the shared session plumbing.
+- **.NET:** 248 tests pass with these libraries, set through `Conversion__NativeLibraryPath` and `Conversion__CLibraryPath`, and with the bundled binaries.
+
+**Bundled binaries.** `native/prebuilt/` still holds the binaries built from `main` with Rust 1.100.0, LLVM-MinGW 20261117 and Zig 0.17.1. They write the same bytes as this code, but still parse remembered JSON types twice. This container cannot download LLVM-MinGW, so rebuild them with the commands in `native/README.md`, and update the digests there, before deploying.
+
 ## Not verified here, and follow-ups
 
 - The Windows DLLs, Rust and C, were cross-compiled and inspected but not executed (Wine does not run in the build container), so the C library's Win32 threading code and both libraries' processor-group placement have only been compiled. Run `dotnet test -c Release` on the Windows/IIS host once.

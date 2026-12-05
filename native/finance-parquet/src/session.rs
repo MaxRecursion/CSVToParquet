@@ -40,9 +40,10 @@ use parquet::{
 use crate::{
     Error, Kind, Summary,
     columns::{Builder, preview},
-    csv::{Parser, RawField, Syntax, line_of},
+    csv::{Parser, RawField, Syntax},
+    guarded,
     host::{Host, Output, Sink},
-    pipeline,
+    line_of, panic_error, pipeline,
     scalar::{Infer, duckdb_name},
 };
 
@@ -91,6 +92,132 @@ impl Span {
 
     pub(crate) fn sub(&self, start: usize, end: usize) -> Span {
         Span { ptr: self.bytes()[start..end].as_ptr(), len: end - start }
+    }
+}
+
+/// How a session's driver waits for its tasks: a count of finished tasks, and a signal each time it grows.
+#[derive(Default)]
+pub(crate) struct Events {
+    count: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl Events {
+    pub(crate) fn seen(&self) -> u64 {
+        *lock(&self.count)
+    }
+
+    pub(crate) fn finished_one(&self) {
+        *lock(&self.count) += 1;
+        self.changed.notify_all();
+    }
+
+    /// Sleeps until a task finishes (one finished since `seen` was read) or 50 ms pass.
+    pub(crate) fn wait(&self, seen: u64) {
+        let count = lock(&self.count);
+        if *count == seen {
+            let _ = self.changed.wait_timeout(count, Duration::from_millis(50));
+        }
+    }
+}
+
+/// The bookkeeping of a session's calls (CSV here, JSON in json_session.rs).
+pub(crate) struct Calls {
+    /// The input as of the latest call.
+    pub(crate) data: Span,
+    /// The latest call is finish: the input is complete.
+    pub(crate) final_input: bool,
+    last_poll: Instant,
+    failure: Option<Error>,
+    finished: bool,
+}
+
+impl Calls {
+    pub(crate) fn new() -> Self {
+        Calls {
+            data: unsafe { Span::new(std::ptr::null(), 0) },
+            final_input: false,
+            last_poll: Instant::now(),
+            failure: None,
+            finished: false,
+        }
+    }
+}
+
+/// What every session's calls share; a session provides its state, its host and how to stop its tasks.
+pub(crate) trait Driver: Sized {
+    fn calls(&mut self) -> &mut Calls;
+    fn output(&self) -> &Output;
+    fn events(&self) -> &Events;
+    /// Stops the tasks: a failure, cancellation or the end of the session.
+    fn stop_tasks(&self);
+    /// Tasks queued or running.
+    fn outstanding(&self) -> usize;
+
+    /// One call: refuses a failed or finished session and a shorter input, makes `data` and `host` current while
+    /// `work` runs (a panic becomes an internal error), and keeps the first failure, which stops the tasks.
+    fn call<T>(
+        &mut self,
+        data: Span,
+        host: Host,
+        last: bool,
+        work: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let calls = self.calls();
+        if let Some(e) = &calls.failure {
+            return Err(e.clone());
+        }
+        if calls.finished {
+            return Err(Error::options("the session is finished"));
+        }
+        if data.len() < calls.data.len() {
+            return self.fail(Error::options("the input must keep every byte passed before"));
+        }
+        calls.data = data;
+        calls.final_input |= last;
+        self.output().set_host(Some(host));
+        let result = guarded(|| work(self));
+        self.output().set_host(None);
+        if last {
+            self.calls().finished = true;
+        }
+        result.or_else(|e| self.fail(e))
+    }
+
+    fn fail<T>(&mut self, e: Error) -> Result<T, Error> {
+        self.stop_tasks();
+        self.calls().failure = Some(e.clone());
+        Err(e)
+    }
+
+    /// Asks the host whether the conversion is cancelled, at most every 50 ms.
+    fn poll_cancel(&mut self) {
+        let calls = self.calls();
+        if calls.last_poll.elapsed() >= Duration::from_millis(50) {
+            calls.last_poll = Instant::now();
+            if self.output().cancelled() {
+                self.stop_tasks();
+            }
+        }
+    }
+
+    /// Sleeps until a task finishes (one finished since `seen` was read) or 50 ms pass, then polls for cancellation.
+    fn wait_some(&mut self, seen: u64) {
+        self.events().wait(seen);
+        self.poll_cancel();
+    }
+
+    /// Stops the tasks and waits until none is queued or running (for Drop: tasks read the input).
+    fn stop_and_wait(&mut self) {
+        self.stop_tasks();
+        self.output().set_host(None);
+        loop {
+            let seen = self.events().seen();
+            if self.outstanding() == 0 {
+                break;
+            }
+            self.events().wait(seen);
+        }
     }
 }
 
@@ -230,8 +357,7 @@ struct Shared {
     buried: AtomicBool,
     errors: Mutex<Errors>,
     queue: Mutex<Queue>,
-    events: Mutex<u64>,
-    changed: Condvar,
+    events: Events,
     chunks_done: AtomicUsize,
     count_left: AtomicUsize,
 }
@@ -281,12 +407,7 @@ impl Shared {
     }
 
     fn record_panic(&self, panic: Box<dyn std::any::Any + Send>) {
-        let detail = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("unknown panic");
-        self.record_internal(Error::internal(format!("native conversion failed: {detail}")));
+        self.record_internal(panic_error(panic));
     }
 }
 
@@ -305,8 +426,7 @@ fn run(shared: Arc<Shared>) {
         };
         execute(&shared, task);
         lock(&shared.queue).outstanding -= 1;
-        *lock(&shared.events) += 1;
-        shared.changed.notify_all();
+        shared.events.finished_one();
     }
 }
 
@@ -459,7 +579,7 @@ fn infer_chunk(sh: &Shared, chunk: &Chunk, width: usize) -> Result<Outcome, Erro
             }
         }
         rows += 1;
-        if rows % 16_384 == 0 && sh.abort.load(Ordering::Relaxed) {
+        if rows.is_multiple_of(16_384) && sh.abort.load(Ordering::Relaxed) {
             return Err(Error::cancelled());
         }
     }
@@ -487,10 +607,10 @@ fn parse_chunk(sh: &Shared, chunk: &Chunk, plan: &Plan, observe: bool) -> Result
             return Err(field_count_error(chunk, parser.offset_of(&fields[0]), fields.len(), width));
         }
         for (input, f) in fields.iter().enumerate() {
-            if let Some(s) = state.as_mut() {
-                if !f.raw.is_empty() {
-                    s[input].observe_text(f.value(&mut scratch));
-                }
+            if let Some(s) = state.as_mut()
+                && !f.raw.is_empty()
+            {
+                s[input].observe_text(f.value(&mut scratch));
             }
             let Some(out) = plan.target[input] else { continue };
             let builder = &mut builders[out];
@@ -521,7 +641,7 @@ fn parse_chunk(sh: &Shared, chunk: &Chunk, plan: &Plan, observe: bool) -> Result
         }
         rows += 1;
         // a guess that died elsewhere does not stop the chunk: its values must all be observed
-        if rows % 16_384 == 0 && sh.stopping(chunk.index) {
+        if rows.is_multiple_of(16_384) && sh.stopping(chunk.index) {
             return Err(Error::cancelled());
         }
     }
@@ -581,9 +701,7 @@ pub(crate) struct CsvSession {
     specs: Option<Vec<Field>>,
     block: usize,
     window: usize,
-    // the input as of the latest call
-    data: Span,
-    final_input: bool,
+    calls: Calls,
     // the header
     header_done: bool,
     skip: usize,
@@ -625,9 +743,6 @@ pub(crate) struct CsvSession {
     file: Option<FileOut>,
     rows_written: u64,
     row_groups: usize,
-    last_poll: Instant,
-    failure: Option<Error>,
-    finished: bool,
 }
 
 /// A power of two from 64 KiB to 1 MiB: at least eight chunks per worker when the input is small.
@@ -681,8 +796,7 @@ impl CsvSession {
             buried: AtomicBool::new(false),
             errors: Mutex::new(Errors::default()),
             queue: Mutex::new(Queue { limit: workers, ..Queue::default() }),
-            events: Mutex::new(0),
-            changed: Condvar::new(),
+            events: Events::default(),
             chunks_done: AtomicUsize::new(0),
             count_left: AtomicUsize::new(0),
         });
@@ -695,8 +809,7 @@ impl CsvSession {
             specs: options.schema,
             block: block_size(workers, hint),
             window,
-            data: unsafe { Span::new(std::ptr::null(), 0) },
-            final_input: false,
+            calls: Calls::new(),
             header_done: false,
             skip: 0,
             blank_scan: 0,
@@ -735,98 +848,26 @@ impl CsvSession {
             file: None,
             rows_written: 0,
             row_groups: 0,
-            last_poll: Instant::now(),
-            failure: None,
-            finished: false,
         }
     }
 
     /// Takes the bytes received so far.
     pub(crate) fn feed(&mut self, data: Span, host: Host) -> Result<(), Error> {
-        self.call(data, host, false).map(|_| ())
+        self.call(data, host, false, |s| {
+            s.take_bytes()?;
+            if s.header_done {
+                s.drive(Until::Queued)?;
+            }
+            Ok(())
+        })
     }
 
     /// Takes the complete input and finishes the conversion.
     pub(crate) fn finish(&mut self, data: Span, host: Host) -> Result<Summary, Error> {
-        self.call(data, host, true).map(|s| s.expect("a summary at the end"))
-    }
-
-    fn call(&mut self, data: Span, host: Host, last: bool) -> Result<Option<Summary>, Error> {
-        if let Some(e) = &self.failure {
-            return Err(e.clone());
-        }
-        if self.finished {
-            return Err(Error::options("the session is finished"));
-        }
-        if data.len < self.data.len {
-            return self.fail(Error::options("the input must keep every byte passed before"));
-        }
-        self.data = data;
-        self.output.set_host(Some(host));
-        if last {
-            self.final_input = true;
-        }
-        let result = catch_unwind(AssertUnwindSafe(|| -> Result<Option<Summary>, Error> {
-            self.take_bytes()?;
-            if last {
-                self.complete().map(Some)
-            } else {
-                if self.header_done {
-                    self.drive(Until::Queued)?;
-                }
-                Ok(None)
-            }
-        }))
-        .unwrap_or_else(|panic| {
-            let detail = panic
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| panic.downcast_ref::<&str>().copied())
-                .unwrap_or("unknown panic");
-            Err(Error::internal(format!("native conversion failed: {detail}")))
-        });
-        self.output.set_host(None);
-        if last {
-            self.finished = true;
-        }
-        match result {
-            Ok(summary) => Ok(summary),
-            Err(e) => self.fail(e),
-        }
-    }
-
-    fn fail<T>(&mut self, e: Error) -> Result<T, Error> {
-        self.sh.abort.store(true, Ordering::Release);
-        self.failure = Some(e.clone());
-        Err(e)
-    }
-
-    fn poll_cancel(&mut self) {
-        if self.last_poll.elapsed() >= Duration::from_millis(50) {
-            self.last_poll = Instant::now();
-            if self.output.cancelled() {
-                self.sh.abort.store(true, Ordering::Release);
-            }
-        }
-    }
-
-    /// Sleeps until a task finishes (one finished since `seen` was read) or 50 ms pass.
-    fn wait_some(&mut self, seen: u64) {
-        {
-            let events = lock(&self.sh.events);
-            if *events == seen {
-                let _ = self.sh.changed.wait_timeout(events, Duration::from_millis(50));
-            }
-        }
-        self.poll_cancel();
-    }
-
-    fn events(&self) -> u64 {
-        *lock(&self.sh.events)
-    }
-
-    fn outstanding(&self) -> usize {
-        lock(&self.sh.queue).outstanding
+        self.call(data, host, true, |s| {
+            s.take_bytes()?;
+            s.complete()
+        })
     }
 
     /// The outcome once tasks have settled: an internal failure, cancellation, invalid UTF-8, then data errors.
@@ -862,8 +903,8 @@ impl CsvSession {
     }
 
     fn read_header(&mut self) -> Result<(), Error> {
-        let all = self.data.bytes();
-        if !self.final_input && all.len() < 3 {
+        let all = self.calls.data.bytes();
+        if !self.calls.final_input && all.len() < 3 {
             return Ok(());
         }
         if all.starts_with(b"\xff\xfe") || all.starts_with(b"\xfe\xff") {
@@ -879,7 +920,7 @@ impl CsvSession {
             }
         }
         if !self.nonblank {
-            if !self.final_input {
+            if !self.calls.final_input {
                 return Ok(());
             }
             return Err(Error::invalid("the upload is empty"));
@@ -893,7 +934,7 @@ impl CsvSession {
                 i += 1;
             } else if t[i] == b'\r' && i + 1 < n && t[i + 1] == b'\n' {
                 i += 2;
-            } else if t[i] == b'\r' && i + 1 == n && !self.final_input {
+            } else if t[i] == b'\r' && i + 1 == n && !self.calls.final_input {
                 break; // a CR LF may be arriving
             } else {
                 self.head_started = true;
@@ -911,7 +952,7 @@ impl CsvSession {
             }
         }
         self.head_scan = i;
-        if self.head_end.is_none() && !self.final_input {
+        if self.head_end.is_none() && !self.calls.final_input {
             return Ok(());
         }
         let end = self.head_end.unwrap_or(n);
@@ -1005,7 +1046,7 @@ impl CsvSession {
     // ---- chunking ----
 
     fn body(&self) -> &'static [u8] {
-        &self.data.bytes()[self.body_start..]
+        &self.calls.data.bytes()[self.body_start..]
     }
 
     /// Counts the quotes and line feeds of the blocks whose bytes have all arrived (every block once the input is
@@ -1013,7 +1054,7 @@ impl CsvSession {
     fn count_blocks(&mut self) -> Result<(), Error> {
         let body = self.body();
         let (len, b) = (body.len(), self.block);
-        let ready = if self.final_input { len.div_ceil(b) } else { len / b };
+        let ready = if self.calls.final_input { len.div_ceil(b) } else { len / b };
         let first = self.counted;
         if ready <= first {
             return Ok(());
@@ -1033,13 +1074,13 @@ impl CsvSession {
                 lines: (0..n).map(|_| AtomicUsize::new(0)).collect(),
             });
             self.sh.count_left.store(n, Ordering::Release);
-            let base = self.data.sub(self.body_start, self.data.len);
+            let base = self.calls.data.sub(self.body_start, self.calls.data.len);
             for slot in 0..n {
                 let (s, e) = span(first + slot);
                 self.sh.submit(KEY_COUNT, Task::Count { batch: Arc::clone(&batch), slot, span: base.sub(s, e) });
             }
             loop {
-                let seen = self.events();
+                let seen = self.sh.events.seen();
                 if self.sh.count_left.load(Ordering::Acquire) == 0 {
                     break;
                 }
@@ -1118,7 +1159,7 @@ impl CsvSession {
             self.next_block = k + 1;
             self.seeking = false;
         }
-        if self.final_input && !self.cut_done {
+        if self.calls.final_input && !self.cut_done {
             if self.cut < len || self.chunks.is_empty() {
                 // the rest; a body without records gets one empty chunk
                 self.add_chunk(self.cut, len, self.cut_line);
@@ -1129,7 +1170,7 @@ impl CsvSession {
     }
 
     fn add_chunk(&mut self, start: usize, end: usize, line: usize) {
-        let span = self.data.sub(self.body_start + start, self.body_start + end);
+        let span = self.calls.data.sub(self.body_start + start, self.body_start + end);
         self.chunks.push(Arc::new(Chunk {
             index: self.chunks.len(),
             span,
@@ -1176,10 +1217,11 @@ impl CsvSession {
             if !done || !built {
                 break;
             }
-            if let Some(g) = &self.open {
-                if g.last > g.first && g.rows + rows > self.max_rows {
-                    self.close_group()?;
-                }
+            if let Some(g) = &self.open
+                && g.last > g.first
+                && g.rows + rows > self.max_rows
+            {
+                self.close_group()?;
             }
             let g = self.open.get_or_insert(OpenGroup { first: chunk.index, last: chunk.index, rows: 0, bytes: 0 });
             g.last = chunk.index + 1;
@@ -1288,7 +1330,7 @@ impl CsvSession {
         self.sh.drop_build.store(true, Ordering::Release);
         self.sh.buried.store(true, Ordering::Release);
         loop {
-            let seen = self.events();
+            let seen = self.sh.events.seen();
             if self.closed.iter().all(|w| w.left.load(Ordering::Acquire) == 0) {
                 break;
             }
@@ -1345,7 +1387,7 @@ impl CsvSession {
     /// queued, every chunk is done, or (with the input complete) every row group is written.
     fn drive(&mut self, until: Until) -> Result<(), Error> {
         loop {
-            let seen = self.events();
+            let seen = self.sh.events.seen();
             // tasks publish their results before they stop counting as outstanding: with none outstanding now,
             // whatever they left is seen below
             let busy = self.outstanding();
@@ -1462,18 +1504,29 @@ fn make_plan(width: usize, fields: Vec<(usize, Field)>) -> Plan {
 impl Drop for CsvSession {
     /// Stops the tasks and waits until none is queued or running: they read the input and the session's state.
     fn drop(&mut self) {
+        self.stop_and_wait();
+    }
+}
+
+impl Driver for CsvSession {
+    fn calls(&mut self) -> &mut Calls {
+        &mut self.calls
+    }
+
+    fn output(&self) -> &Output {
+        &self.output
+    }
+
+    fn events(&self) -> &Events {
+        &self.sh.events
+    }
+
+    fn stop_tasks(&self) {
         self.sh.abort.store(true, Ordering::Release);
-        self.output.set_host(None);
-        loop {
-            let seen = self.events();
-            if self.outstanding() == 0 {
-                break;
-            }
-            let events = lock(&self.sh.events);
-            if *events == seen {
-                let _ = self.sh.changed.wait_timeout(events, Duration::from_millis(50));
-            }
-        }
+    }
+
+    fn outstanding(&self) -> usize {
+        lock(&self.sh.queue).outstanding
     }
 }
 
@@ -1486,8 +1539,8 @@ pub(crate) fn chunk_bounds(body: &[u8], block: usize) -> Vec<usize> {
         0,
     );
     TEST_BLOCK.with(|b| b.set(0));
-    s.data = unsafe { Span::new(body.as_ptr(), body.len()) };
-    s.final_input = true;
+    s.calls.data = unsafe { Span::new(body.as_ptr(), body.len()) };
+    s.calls.final_input = true;
     s.header_done = true;
     s.count_blocks().unwrap();
     s.cut_chunks();

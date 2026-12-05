@@ -29,31 +29,6 @@
 #define JS_SSE2 1
 #endif
 
-#if defined(__GNUC__) || defined(__clang__)
-#define LOAD_SIZE(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
-#define LOAD_INT(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
-#define STORE_INT(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
-static inline unsigned ctz64(uint64_t x) { return (unsigned)__builtin_ctzll(x); }
-static inline unsigned popcount64(uint64_t x) { return (unsigned)__builtin_popcountll(x); }
-#else
-#define LOAD_SIZE(p) (*(volatile size_t *)(p))
-#define LOAD_INT(p) (*(volatile int *)(p))
-#define STORE_INT(p, v) (*(volatile int *)(p) = (v))
-static inline unsigned ctz64(uint64_t x) {
-    unsigned n = 0;
-    while (!(x & 1)) {
-        x >>= 1;
-        n++;
-    }
-    return n;
-}
-static inline unsigned popcount64(uint64_t x) {
-    unsigned n = 0;
-    for (; x; x &= x - 1) n++;
-    return n;
-}
-#endif
-
 #define MAX_DEPTH 512
 #define MAX_LEVEL 255 /* levels are bytes; DuckDB reads them as bytes too */
 enum { K_OBJECT = 1, K_ARRAY = 2, K_STRING = 4, K_BOOL = 8, K_NUMBER = 16 };
@@ -61,6 +36,7 @@ enum { K_OBJECT = 1, K_ARRAY = 2, K_STRING = 4, K_BOOL = 8, K_NUMBER = 16 };
 #ifdef CP_TESTING
 size_t cp_testing_json_target; /* non-zero: chunk size in bytes, for tests only */
 size_t cp_testing_json_block;  /* non-zero: structural scan block in bytes (a multiple of 64), for tests only */
+size_t cp_testing_json_walks;  /* chunk walks so far, for tests only */
 #endif
 
 /* ---------------------------------------------------------------------------------------------------------------
@@ -767,7 +743,7 @@ static int type_index(jtype *t) {
 }
 
 /* The field of struct t named key, or SIZE_MAX; *hint is the caller's guess at it. */
-static size_t type_find(const jtype *t, const uint8_t *key, size_t len, size_t *hint) {
+CP_ALWAYS_INLINE size_t type_find(const jtype *t, const uint8_t *key, size_t len, size_t *hint) {
     size_t h = *hint;
     if (h < t->nfields && t->fields[h].len == len && memcmp(t->fields[h].name, key, len) == 0) {
         *hint = h + 1;
@@ -1169,7 +1145,7 @@ typedef struct jchunk {
     size_t infer_records;
     jnode *node;
     /* build */
-    int speculative; /* built with expected types: a value that does not fit only disproves them */
+    int speculative; /* a fused task: built with expected types, which a value that does not fit only disproves */
     size_t expect_rows;
     int build_done; /* pool lock */
     jerr berr;      /* CP_CANCELLED: stopped early */
@@ -1190,7 +1166,7 @@ typedef struct jchunk {
 } jchunk;
 
 typedef struct jsession {
-    cp_session_head head;
+    cp_session_head head; /* first: CP_FORMAT_JSON, the input, the host, output and failure */
     /* options */
     int level, mode;
     size_t max_rows;
@@ -1200,10 +1176,7 @@ typedef struct jsession {
     size_t block, span; /* structure summaries, and UTF-8 checks (16 blocks) */
     cp_arena names;     /* names of the declared types */
 
-    /* the input as of the latest call (driver only) */
-    const uint8_t *data;
-    size_t avail;
-    int final;
+    /* the input (driver only) */
     int bom_known;
     size_t skip;
     const uint8_t *bytes; /* the input after any byte-order mark: every offset below is into it */
@@ -1263,32 +1236,12 @@ typedef struct jsession {
     cp_column *leaf_cols; /* type, physical type and levels of each leaf (no values) */
 
     /* the pool */
-    cp_job *job;
     int workers;
     cp_encoder *encoders;
-    int abort;          /* atomic: cancelled, or an internal failure */
     int misfit;         /* atomic: a value does not fit the expected types */
     int drop_build;     /* atomic: builds and encodings stop early, their work is dropped */
     size_t fail_index;  /* pool lock: the earliest chunk whose conversion failed, SIZE_MAX if none */
     size_t build_tasks; /* pool lock: build and encode tasks queued or running */
-    int internal;       /* pool lock */
-    cp_error internal_err;
-
-    /* the host of the current call */
-    const cp_host *host;
-    cp_cancel cancel;
-    uint64_t last_poll;
-
-    /* output */
-    uint64_t written;
-    int magic;
-    cp_rowgroup_meta *meta_groups;
-    size_t nmeta, meta_cap;
-    int64_t total_rows;
-
-    int status;   /* CP_OK until the session fails; a failed session stays failed */
-    int finished; /* cp_session_finish returned */
-    cp_error failure;
 } jsession;
 
 #define KEY_SCAN 0u
@@ -1296,27 +1249,9 @@ typedef struct jsession {
 #define KEY_INFER(i) (((uint64_t)(i) << 2) | 1u)
 #define KEY_BUILD(i) (((uint64_t)(i) << 2) | 2u)
 
-static void poll_cancel(jsession *c) {
-    uint64_t now = cp_now_ms();
-    if (now - c->last_poll >= 50) {
-        c->last_poll = now;
-        if (cp_poll_cancel(&c->cancel)) STORE_INT(&c->abort, 1);
-    }
-}
-
-/* Sleeps until a task finishes or 50 ms pass, polling the host for cancellation. Pool lock held. */
-static void wait_some(jsession *c) {
-    cp_job_wait_locked(c->job, 50);
-    cp_pool_unlock();
-    poll_cancel(c);
-    cp_pool_lock();
-}
-
-/* True once chunk k's task cannot matter: cancelled, an earlier chunk failed, or (for a speculative build) the
-   expected types are disproved or being dropped. */
-static int stopped(jsession *c, const jchunk *k, int speculative) {
-    if (LOAD_INT(&c->abort)) return 1;
-    if (speculative && (LOAD_INT(&c->misfit) || LOAD_INT(&c->drop_build))) return 1;
+/* True once chunk k's task cannot matter: cancelled, or an earlier chunk failed. */
+static int stopped(jsession *c, const jchunk *k) {
+    if (LOAD_INT(&c->head.abort)) return 1;
     cp_pool_lock();
     int earlier = c->fail_index < k->index;
     cp_pool_unlock();
@@ -1324,26 +1259,28 @@ static int stopped(jsession *c, const jchunk *k, int speculative) {
 }
 
 /* A finished task's error. Pool lock held. Running out of memory ends the conversion; a JSON error stops only later
-   chunks, as the earliest chunk's error is the one reported (a serial parse meets it first); a speculative build's
-   error only disproves the expected types. */
-static void task_error_locked(jsession *c, const jchunk *k, const jerr *e, int speculative) {
+   chunks, as the earliest chunk's error is the one reported (a serial parse meets it first). */
+static void task_error_locked(jsession *c, const jchunk *k, const jerr *e) {
     if (e->code == CP_INTERNAL) {
-        if (!c->internal) {
-            c->internal = 1;
-            CP_OOM(&c->internal_err);
+        if (!c->head.internal) {
+            c->head.internal = 1;
+            CP_OOM(&c->head.internal_err);
         }
-        STORE_INT(&c->abort, 1);
-    } else if (e->code == CP_INVALID_INPUT) {
-        if (speculative) STORE_INT(&c->misfit, 1);
-        else if (k->index < c->fail_index) c->fail_index = k->index;
+        STORE_INT(&c->head.abort, 1);
+    } else if (e->code == CP_INVALID_INPUT && k->index < c->fail_index) {
+        c->fail_index = k->index;
     }
 }
 
 /* Visits every record of chunk k (Rust's for_each_record). Returns 0, -1 for an error in r->err, or 1 when stopped. */
 typedef int (*record_fn)(void *state, reader *r);
 
-static int each_record(jsession *c, jchunk *k, reader *r, record_fn visit, void *state, size_t *records,
-                       int speculative) {
+static int each_record(jsession *c, jchunk *k, reader *r, record_fn visit, void *state, size_t *records) {
+#ifdef CP_TESTING
+    cp_pool_lock();
+    cp_testing_json_walks++;
+    cp_pool_unlock();
+#endif
     int first = k->index == 0, array = c->layout == LAYOUT_ARRAY;
     size_t count = 0;
     for (;;) {
@@ -1362,7 +1299,7 @@ static int each_record(jsession *c, jchunk *k, reader *r, record_fn visit, void 
             return fail(r, r->pos, array ? "each array element must be an object" : "expected an object");
         if (visit(state, r)) return -1;
         count++;
-        if ((count & 8191) == 0 && stopped(c, k, speculative)) return 1;
+        if ((count & 8191) == 0 && stopped(c, k)) return 1;
     }
 }
 
@@ -1382,7 +1319,7 @@ static void infer_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
     (void)worker;
     jsession *c = (jsession *)ctx;
     jchunk *k = (jchunk *)(uintptr_t)arg;
-    if (stopped(c, k, 0)) {
+    if (stopped(c, k)) {
         k->ierr.code = CP_CANCELLED;
     } else {
         reader r = {k->bytes, k->start, k->end, {0}, &k->ierr};
@@ -1390,7 +1327,7 @@ static void infer_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
         if (!s.root) {
             jerr_oom(&k->ierr);
         } else {
-            int rc = each_record(c, k, &r, infer_record, &s, &k->infer_records, 0);
+            int rc = each_record(c, k, &r, infer_record, &s, &k->infer_records);
             if (rc == 0) {
                 k->node = s.root;
                 s.root = NULL;
@@ -1402,7 +1339,7 @@ static void infer_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
         cp_buf_free(&r.scratch);
     }
     cp_pool_lock();
-    task_error_locked(c, k, &k->ierr, 0);
+    task_error_locked(c, k, &k->ierr);
     k->infer_done = 1;
     cp_pool_unlock();
 }
@@ -1415,7 +1352,6 @@ typedef struct bctx {
     uint64_t stamp;
     uint64_t *stamps; /* per struct field: the object that set it last */
     size_t *hints;    /* per struct: the field expected next */
-    int strict;       /* a key the types do not have is an error: expected types do not fit */
 } bctx;
 
 static int push_level(cp_column *col, int rep, int def) {
@@ -1444,7 +1380,7 @@ static int append_null(bctx *b, const jtype *t, int rep, int def) {
     return 0;
 }
 
-static int text_value(bctx *b, cp_column *col, const uint8_t *s, size_t n, int copy) {
+CP_ALWAYS_INLINE int text_value(bctx *b, cp_column *col, const uint8_t *s, size_t n, int copy) {
     if (n > UINT32_MAX) return -1;
     if (copy) {
         uint8_t *p = cp_arena_alloc(&b->k->arena, n);
@@ -1562,7 +1498,6 @@ static int append_struct(bctx *b, const jtype *t, reader *r, int rep, int depth)
                 if (read_string(r, &key, &n, &decoded)) return -1;
                 f = type_find(t, key, n, hint);
             }
-            if (f == SIZE_MAX && b->strict) return fail(r, key_at, "a key the expected types do not have");
             if (peek(r) != ':') return fail(r, r->pos, "expected ':'");
             r->pos++;
             if (f != SIZE_MAX) {
@@ -1659,35 +1594,62 @@ static int build_record(void *state, reader *r) {
     return 0;
 }
 
+static void free_chunk_build(jsession *c, jchunk *k) {
+    if (k->cols) {
+        for (size_t l = 0; l < c->nleaves; l++) cp_column_free(&k->cols[l]);
+        free(k->cols);
+        k->cols = NULL;
+    }
+    cp_arena_free(&k->arena);
+    if (k->out) {
+        for (size_t l = 0; l < c->nleaves; l++) cp_buf_free(&k->out[l]);
+        free(k->out);
+        k->out = NULL;
+    }
+    free(k->bounds);
+    free(k->starts);
+    free(k->meta);
+    k->bounds = NULL;
+    k->starts = NULL;
+    k->meta = NULL;
+    k->nbounds = k->bounds_cap = 0;
+    k->ngroups = 0;
+}
+
+/* Chunk k's empty columns and the walk's scratch, with the first row group's start noted: false when out of memory. */
+static int start_build(bctx *b) {
+    jsession *c = b->c;
+    jchunk *k = b->k;
+    size_t expected = k->expect_rows ? k->expect_rows : (k->end - k->start) / 64 + 16;
+    k->records = 0;
+    k->cols = (cp_column *)calloc(c->nleaves, sizeof(cp_column));
+    b->cols = k->cols;
+    b->stamps = (uint64_t *)calloc(c->nfields ? c->nfields : 1, sizeof(uint64_t));
+    b->hints = (size_t *)calloc(c->nstructs ? c->nstructs : 1, sizeof(size_t));
+    if (!k->cols || !b->stamps || !b->hints) return 0;
+    for (size_t l = 0; l < c->nleaves; l++) {
+        const cp_column *tpl = &c->leaf_cols[l];
+        if (cp_column_init(&k->cols[l], tpl->type, tpl->max_rep ? expected * 2 : expected) != 0) return 0;
+        k->cols[l].max_def = tpl->max_def;
+        k->cols[l].max_rep = tpl->max_rep;
+    }
+    return mark_bound(b) == 0;
+}
+
 static void build_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
     (void)job;
     (void)worker;
     jsession *c = (jsession *)ctx;
     jchunk *k = (jchunk *)(uintptr_t)arg;
-    int speculative = k->speculative;
-    if (stopped(c, k, speculative)) {
+    if (stopped(c, k)) {
         k->berr.code = CP_CANCELLED;
     } else {
         reader r = {k->bytes, k->start, k->end, {0}, &k->berr};
-        bctx b = {c, k, NULL, 0, NULL, NULL, speculative};
-        size_t expected = k->expect_rows ? k->expect_rows : (k->end - k->start) / 64 + 16;
-        int ok = 1;
-        k->records = 0;
-        k->cols = (cp_column *)calloc(c->nleaves, sizeof(cp_column));
-        b.stamps = (uint64_t *)calloc(c->nfields ? c->nfields : 1, sizeof(uint64_t));
-        b.hints = (size_t *)calloc(c->nstructs ? c->nstructs : 1, sizeof(size_t));
-        if (!k->cols || !b.stamps || !b.hints) ok = 0;
-        for (size_t l = 0; ok && l < c->nleaves; l++) {
-            const cp_column *tpl = &c->leaf_cols[l];
-            if (cp_column_init(&k->cols[l], tpl->type, tpl->max_rep ? expected * 2 : expected) != 0) ok = 0;
-            k->cols[l].max_def = tpl->max_def;
-            k->cols[l].max_rep = tpl->max_rep;
-        }
-        b.cols = k->cols;
-        if (!ok || mark_bound(&b)) {
+        bctx b = {c, k, NULL, 0, NULL, NULL};
+        if (!start_build(&b)) {
             jerr_oom(&k->berr);
         } else {
-            int rc = each_record(c, k, &r, build_record, &b, NULL, speculative);
+            int rc = each_record(c, k, &r, build_record, &b, NULL);
             if (rc == 0 && k->records % c->max_rows != 0 && mark_bound(&b)) jerr_oom(&k->berr);
             if (rc == 1) k->berr.code = CP_CANCELLED;
         }
@@ -1697,7 +1659,245 @@ static void build_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
         cp_buf_free(&r.scratch);
     }
     cp_pool_lock();
-    task_error_locked(c, k, &k->berr, speculative);
+    task_error_locked(c, k, &k->berr);
+    k->build_done = 1;
+    c->build_tasks--;
+    cp_pool_unlock();
+}
+
+/* ---- fused tasks: while expected types are unconfirmed, a chunk's shape and its build in one parse ----
+   The walk does what observe and append_value do, in one pass over each value: for every record that fits the
+   expected types, the shape and the columns are exactly theirs. A record that does not fit, or is not valid JSON, ends
+   the build; the chunk is then inferred again on its own, so that its shape and any error are inference's. */
+typedef struct fctx {
+    bctx b;
+    ictx x;
+    jnode *root;
+    jnode **kids; /* per struct field of the types: the shape of its values, once seen (shapes nest as types do) */
+    int building; /* 0 once the expected types are disproved or dropped: only the shape goes on */
+    int misfit;   /* the walk failed on a value the expected types do not fit, or on invalid JSON */
+} fctx;
+
+static int fuse_value(fctx *f, jnode *node, const jtype *t, reader *r, int rep, int depth);
+
+static int misfit_at(reader *r, size_t at) { return fail(r, at, "a value the expected types do not fit"); }
+
+static int fuse_scalar(fctx *f, jnode *node, const jtype *t, reader *r, int rep, int depth, int next, size_t at) {
+    bctx *b = &f->b;
+    cp_column *col = &b->cols[t->leaf];
+    const char *why, *suffix;
+    int rc;
+    if (t->skind == SK_RAW_JSON) { /* parsed types have none, but it would be each value's JSON text, observed */
+        if (observe(node, r, &f->x, depth)) return -1;
+        if (text_value(b, col, r->data + at, r->pos - at, 0)) return jerr_oom(r->err);
+        return push_level(col, rep, t->def) ? jerr_oom(r->err) : 0;
+    }
+    switch (next) {
+    case '"': {
+        const uint8_t *s;
+        size_t n;
+        int decoded;
+        if (read_string(r, &s, &n, &decoded)) return -1;
+        node->kinds |= K_STRING;
+        cp_infer_json_string(&node->scalar, s, n);
+        if (t->skind == SK_TEXT) {
+            if (text_value(b, col, s, n, decoded)) return jerr_oom(r->err);
+        } else if ((rc = append_typed(col, s, n, &why, &suffix)) != 0) {
+            return rc == -2 ? jerr_oom(r->err) : misfit_at(r, at);
+        }
+        break;
+    }
+    case 't':
+    case 'f': {
+        int v = next == 't';
+        if (literal(r, v ? "true" : "false", v ? 4 : 5)) return -1;
+        node->kinds |= K_BOOL;
+        cp_infer_json_bool(&node->scalar);
+        if (t->skind == SK_TEXT) {
+            if (text_value(b, col, (const uint8_t *)(v ? "true" : "false"), v ? 4 : 5, 0)) return jerr_oom(r->err);
+        } else if (t->skind == SK_BOOL) {
+            uint8_t *slot = (uint8_t *)append_slot(col);
+            if (!slot) return jerr_oom(r->err);
+            *slot = (uint8_t)v;
+        } else {
+            return misfit_at(r, at);
+        }
+        break;
+    }
+    case '{':
+    case '[': /* the value's JSON text: its shape is observed as inference would */
+        if (t->skind != SK_TEXT) return misfit_at(r, at);
+        if (observe(node, r, &f->x, depth)) return -1;
+        if (text_value(b, col, r->data + at, r->pos - at, 0)) return jerr_oom(r->err);
+        break;
+    case -1: return fail(r, at, "expected a value");
+    default:
+        if (number(r)) return -1;
+        node->kinds |= K_NUMBER;
+        cp_infer_json_number(&node->scalar, r->data + at, r->pos - at);
+        if (t->skind == SK_TEXT) {
+            if (text_value(b, col, r->data + at, r->pos - at, 0)) return jerr_oom(r->err);
+        } else if (t->skind != SK_NUMBER) {
+            return misfit_at(r, at);
+        } else if ((rc = append_typed(col, r->data + at, r->pos - at, &why, &suffix)) != 0) {
+            return rc == -2 ? jerr_oom(r->err) : misfit_at(r, at);
+        }
+        break;
+    }
+    return push_level(col, rep, t->def) ? jerr_oom(r->err) : 0;
+}
+
+/* The object at pos into struct t and its shape, node. */
+static int fuse_struct(fctx *f, jnode *node, const jtype *t, reader *r, int rep, int depth) {
+    bctx *b = &f->b;
+    node->kinds |= K_OBJECT;
+    r->pos++;
+    uint64_t stamp = ++b->stamp;
+    uint64_t *stamps = b->stamps + t->fid;
+    jnode **kids = f->kids + t->fid;
+    if (peek(r) == '}') {
+        r->pos++;
+    } else {
+        for (;;) {
+            if (peek(r) != '"') return fail(r, r->pos, "expected a property name");
+            size_t *hint = &b->hints[t->sid], i, n;
+            const uint8_t *key;
+            int decoded;
+            if (*hint < t->nfields && t->fields[*hint].plain && key_is(r, t->fields[*hint].name, t->fields[*hint].len)) {
+                i = (*hint)++;
+                key = t->fields[i].name;
+                n = t->fields[i].len;
+            } else {
+                if (read_string(r, &key, &n, &decoded)) return -1;
+                if ((i = type_find(t, key, n, hint)) == SIZE_MAX) return misfit_at(r, r->pos);
+            }
+            if (stamps[i] == stamp) return fail(r, r->pos, "duplicate key in one object");
+            stamps[i] = stamp;
+            if (!kids[i]) { /* the field's first value in this chunk */
+                jfield *g = node_find(node, key, n);
+                if (!g && !(g = node_add(node, key, n))) return jerr_oom(r->err);
+                kids[i] = g->node;
+            }
+            if (peek(r) != ':') return fail(r, r->pos, "expected ':'");
+            r->pos++;
+            if (fuse_value(f, kids[i], t->fields[i].type, r, rep, depth + 1)) return -1;
+            int c = peek(r);
+            if (c == ',') {
+                r->pos++;
+            } else if (c == '}') {
+                r->pos++;
+                break;
+            } else {
+                return fail(r, r->pos, "expected ',' or '}'");
+            }
+        }
+    }
+    for (size_t i = 0; i < t->nfields; i++)
+        if (stamps[i] != stamp && append_null(b, t->fields[i].type, rep, t->def)) return jerr_oom(r->err);
+    return 0;
+}
+
+static int fuse_list(fctx *f, jnode *node, const jtype *t, reader *r, int rep, int depth) {
+    node->kinds |= K_ARRAY;
+    r->pos++;
+    if (!node->item && !(node->item = node_new())) return jerr_oom(r->err);
+    size_t count = 0;
+    if (peek(r) == ']') {
+        r->pos++;
+    } else {
+        for (;;) {
+            if (fuse_value(f, node->item, t->item, r, count ? t->item->rep : rep, depth + 1)) return -1;
+            count++;
+            int c = peek(r);
+            if (c == ',') {
+                r->pos++;
+            } else if (c == ']') {
+                r->pos++;
+                break;
+            } else {
+                return fail(r, r->pos, "expected ',' or ']'");
+            }
+        }
+    }
+    if (count == 0 && append_null(&f->b, t->item, rep, t->def)) return jerr_oom(r->err);
+    return 0;
+}
+
+/* observe and append_value in one: the value at pos into the shape node and the columns of t. */
+static int fuse_value(fctx *f, jnode *node, const jtype *t, reader *r, int rep, int depth) {
+    if (depth > MAX_DEPTH) return fail(r, r->pos, "JSON nesting is deeper than 512 levels");
+    int next = peek(r);
+    size_t at = r->pos;
+    if (next == 'n') {
+        if (literal(r, "null", 4)) return -1;
+        return append_null(&f->b, t, rep, t->def - 1) ? jerr_oom(r->err) : 0;
+    }
+    switch (t->kind) {
+    case JT_STRUCT: return next == '{' ? fuse_struct(f, node, t, r, rep, depth) : misfit_at(r, at);
+    case JT_LIST: return next == '[' ? fuse_list(f, node, t, r, rep, depth) : misfit_at(r, at);
+    default: return fuse_scalar(f, node, t, r, rep, depth, next, at);
+    }
+}
+
+static int fuse_record(void *state, reader *r) {
+    fctx *f = (fctx *)state;
+    jsession *c = f->b.c;
+    if (f->building && (LOAD_INT(&c->misfit) || LOAD_INT(&c->drop_build))) f->building = 0; /* to be dropped */
+    if (!f->building) return observe(f->root, r, &f->x, 0);
+    if (fuse_struct(f, f->root, c->record, r, 0, 0)) {
+        f->misfit = r->err->code == CP_INVALID_INPUT;
+        return -1;
+    }
+    size_t records = ++f->b.k->records;
+    if (records % c->max_rows == 0 && mark_bound(&f->b)) return jerr_oom(r->err);
+    return 0;
+}
+
+static void fuse_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
+    (void)job;
+    (void)worker;
+    jsession *c = (jsession *)ctx;
+    jchunk *k = (jchunk *)(uintptr_t)arg;
+    int built = 0;
+    if (stopped(c, k)) {
+        k->ierr.code = CP_CANCELLED;
+    } else {
+        reader r = {k->bytes, k->start, k->end, {0}, &k->ierr};
+        fctx f = {{c, k, NULL, 0, NULL, NULL}, {0}, node_new(), NULL, 1, 0};
+        f.kids = (jnode **)calloc(c->nfields ? c->nfields : 1, sizeof(jnode *));
+        int rc = f.root && f.kids && start_build(&f.b) ? each_record(c, k, &r, fuse_record, &f, &k->infer_records)
+                                                       : jerr_oom(&k->ierr);
+        if (rc < 0 && f.misfit) {
+            /* the expected types are disproved (or the chunk is invalid): inferred again from the start, as the shape
+               holds part of the record that failed (and kids point into it) */
+            STORE_INT(&c->misfit, 1);
+            f.building = 0;
+            node_free(f.root);
+            k->ierr.code = CP_OK;
+            r.pos = k->start;
+            f.root = node_new();
+            rc = f.root ? each_record(c, k, &r, fuse_record, &f, &k->infer_records) : jerr_oom(&k->ierr);
+        }
+        if (rc == 0 && f.building && k->records % c->max_rows != 0 && mark_bound(&f.b)) rc = jerr_oom(&k->ierr);
+        if (rc == 0) {
+            k->node = f.root;
+            f.root = NULL;
+            built = f.building;
+        } else if (rc == 1) {
+            k->ierr.code = CP_CANCELLED;
+        }
+        k->ngroups = k->nbounds ? k->nbounds - 1 : 0;
+        node_free(f.root);
+        free(f.kids);
+        free(f.b.stamps);
+        free(f.b.hints);
+        cp_buf_free(&r.scratch);
+    }
+    k->berr.code = built ? CP_OK : CP_CANCELLED;
+    if (!built) free_chunk_build(c, k);
+    cp_pool_lock();
+    task_error_locked(c, k, &k->ierr);
+    k->infer_done = 1;
     k->build_done = 1;
     c->build_tasks--;
     cp_pool_unlock();
@@ -1714,13 +1914,13 @@ static void encode_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
     cp_error err = CP_ERROR_INIT;
     size_t n = c->nleaves, groups = k->ngroups;
     cp_encoder *enc = &c->encoders[worker];
-    if (!LOAD_INT(&c->abort) && !LOAD_INT(&c->drop_build)) {
+    if (!LOAD_INT(&c->head.abort) && !LOAD_INT(&c->drop_build)) {
         if (!enc->zstd && cp_encoder_init(enc, c->level) != 0) {
             CP_OOM(&err);
         } else {
             cp_buf *out = &k->out[l];
             size_t *starts = k->starts + l * (groups + 1);
-            for (size_t g = 0; g < groups && err.code == CP_OK && !LOAD_INT(&c->abort); g++) {
+            for (size_t g = 0; g < groups && err.code == CP_OK && !LOAD_INT(&c->head.abort); g++) {
                 const size_t *lo = k->bounds + g * 2 * n, *hi = k->bounds + (g + 1) * 2 * n;
                 starts[g] = out->len;
                 cp_encode_column(enc, &k->cols[l], lo[l], hi[l] - lo[l], lo[n + l], out, &k->meta[l * groups + g], &err);
@@ -1732,11 +1932,11 @@ static void encode_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
     cp_column_free(&k->cols[l]);
     cp_pool_lock();
     if (err.code != CP_OK) {
-        if (!c->internal) {
-            c->internal = 1;
-            cp_error_move(&c->internal_err, &err);
+        if (!c->head.internal) {
+            c->head.internal = 1;
+            cp_error_move(&c->head.internal_err, &err);
         }
-        STORE_INT(&c->abort, 1);
+        STORE_INT(&c->head.abort, 1);
     }
     if (--k->encode_left == 0) k->encoded = 1;
     c->build_tasks--;
@@ -1796,16 +1996,6 @@ static uint64_t escaped_of(uint64_t backslash, uint64_t *carry) {
     uint64_t sum = odd_starts + backslash;
     *carry = sum < odd_starts;
     return (even ^ (sum << 1)) & follows;
-}
-
-static uint64_t prefix_xor(uint64_t x) {
-    x ^= x << 1;
-    x ^= x << 2;
-    x ^= x << 4;
-    x ^= x << 8;
-    x ^= x << 16;
-    x ^= x << 32;
-    return x;
 }
 
 /* The 64 bytes at d[at] (spaces past end) */
@@ -1873,7 +2063,7 @@ static void scan_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
     (void)worker;
     jsession *c = (jsession *)ctx;
     size_t t = (size_t)arg;
-    if (!LOAD_INT(&c->abort)) {
+    if (!LOAD_INT(&c->head.abort)) {
         if (t < c->scan_spans) {
             c->scan_bad[t] = span_bad(c, c->scan_span0 + t);
         } else {
@@ -1950,10 +2140,10 @@ static int add_bound(jsession *c, size_t b) {
 static int find_bounds(jsession *c) {
     while (!c->bounds_done) {
         if (c->pending == SIZE_MAX) {
-            size_t limit = c->final ? c->end : c->len, p = c->next - 1;
+            size_t limit = c->head.final ? c->end : c->len, p = c->next - 1;
             if (!c->seeking) {
                 if (p >= limit) {
-                    if (c->final) c->bounds_done = 1;
+                    if (c->head.final) c->bounds_done = 1;
                     return 0;
                 }
                 size_t j = (p - c->start) / c->block;
@@ -1968,7 +2158,7 @@ static int find_bounds(jsession *c) {
             int64_t depth = c->seek_depth;
             uint64_t in = c->seek_in, carry = c->seek_carry;
             for (; w < limit; w += 64) {
-                if (!c->final && limit - w < 64) break; /* a word is read whole: its last bytes may change its first */
+                if (!c->head.final && limit - w < 64) break; /* a word is read whole: its last bytes may change its first */
                 marks m;
                 load_word(c->bytes, w, limit, &m);
                 uint64_t quotes = m.quote & ~escaped_of(m.backslash, &carry);
@@ -1995,7 +2185,7 @@ static int find_bounds(jsession *c) {
                 if (found != SIZE_MAX) break;
             }
             if (found == SIZE_MAX) {
-                if (c->final) {
+                if (c->head.final) {
                     c->bounds_done = 1;
                 } else {
                     c->seek_w = w;
@@ -2010,7 +2200,7 @@ static int find_bounds(jsession *c) {
             c->confirm_scan = found + 2;
         }
         size_t b = c->pending;
-        if (c->final) {
+        if (c->head.final) {
             if (b >= c->end) {
                 c->bounds_done = 1;
                 return 0;
@@ -2036,7 +2226,7 @@ size_t cp_testing_json_bounds(const uint8_t *data, size_t start, size_t end, siz
     memset(&c, 0, sizeof c);
     c.bytes = data;
     c.len = end;
-    c.final = 1;
+    c.head.final = 1;
     c.layout = LAYOUT_LINES;
     c.start = start;
     c.end = end;
@@ -2063,17 +2253,6 @@ size_t cp_testing_json_bounds(const uint8_t *data, size_t start, size_t end, siz
 /* ---------------------------------------------------------------------------------------------------------------
  * The driver: everything below runs on the calling thread.
  * ------------------------------------------------------------------------------------------------------------- */
-static size_t line_of(const jsession *c, size_t offset) {
-    size_t line = 1;
-    if (offset > c->len) offset = c->len;
-    const uint8_t *p = c->bytes, *end = c->bytes + offset;
-    while (p < end && (p = (const uint8_t *)memchr(p, '\n', (size_t)(end - p))) != NULL) {
-        line++;
-        p++;
-    }
-    return line;
-}
-
 /* A chunk's JSON error as the conversion's: "JSON error on line L (byte B): message". */
 static int report(const jsession *c, const jerr *e, cp_error *err) {
     if (e->code == CP_INTERNAL) {
@@ -2081,7 +2260,7 @@ static int report(const jsession *c, const jerr *e, cp_error *err) {
         return CP_INTERNAL;
     }
     char head[96];
-    int n = snprintf(head, sizeof head, "JSON error on line %zu (byte %zu): ", line_of(c, e->offset), e->offset);
+    int n = snprintf(head, sizeof head, "JSON error on line %zu (byte %zu): ", cp_line_of(c->bytes, c->len, e->offset), e->offset);
     cp_buf m = {0};
     cp_buf_put(&m, head, (size_t)n);
     cp_buf_put(&m, e->msg.data, e->msg.len);
@@ -2095,67 +2274,13 @@ static int report(const jsession *c, const jerr *e, cp_error *err) {
     return CP_INVALID_INPUT;
 }
 
-static int cancelled(cp_error *err) {
-    cp_fail(err, CP_CANCELLED, "conversion cancelled");
-    return CP_CANCELLED;
-}
-
 /* Why the conversion was aborted: an internal failure, or cancellation. */
 static int aborted(jsession *c, cp_error *err) {
     cp_pool_lock();
-    int internal = c->internal;
-    if (internal) cp_error_copy(err, &c->internal_err);
+    int internal = c->head.internal;
+    if (internal) cp_error_copy(err, &c->head.internal_err);
     cp_pool_unlock();
-    return internal ? (err->code != CP_OK ? err->code : CP_INTERNAL) : cancelled(err);
-}
-
-static void record_internal(jsession *c, cp_error *e) {
-    cp_pool_lock();
-    if (!c->internal) {
-        c->internal = 1;
-        cp_error_move(&c->internal_err, e);
-    }
-    cp_pool_unlock();
-    cp_error_free(e);
-    STORE_INT(&c->abort, 1);
-}
-
-static int host_write(jsession *c, const uint8_t *data, size_t n, cp_error *err) {
-    if (n && c->host->write(c->host->context, data, n) != 0) {
-        cp_fail(err, CP_INTERNAL, "the host could not write the Parquet output");
-        return CP_INTERNAL;
-    }
-    c->written += n;
-    return CP_OK;
-}
-
-static int write_magic(jsession *c, cp_error *err) {
-    if (c->magic) return CP_OK;
-    int rc = host_write(c, (const uint8_t *)"PAR1", 4, err);
-    if (rc == CP_OK) c->magic = 1;
-    return rc;
-}
-
-static void free_chunk_build(jsession *c, jchunk *k) {
-    if (k->cols) {
-        for (size_t l = 0; l < c->nleaves; l++) cp_column_free(&k->cols[l]);
-        free(k->cols);
-        k->cols = NULL;
-    }
-    cp_arena_free(&k->arena);
-    if (k->out) {
-        for (size_t l = 0; l < c->nleaves; l++) cp_buf_free(&k->out[l]);
-        free(k->out);
-        k->out = NULL;
-    }
-    free(k->bounds);
-    free(k->starts);
-    free(k->meta);
-    k->bounds = NULL;
-    k->starts = NULL;
-    k->meta = NULL;
-    k->nbounds = k->bounds_cap = 0;
-    k->ngroups = 0;
+    return internal ? (err->code != CP_OK ? err->code : CP_INTERNAL) : cp_session_cancelled(err);
 }
 
 /* Queues the encoding of a built chunk: one task per leaf. */
@@ -2182,7 +2307,7 @@ static int queue_encoding(jsession *c, jchunk *k, cp_error *err) {
     c->build_tasks += n;
     cp_pool_unlock();
     for (size_t l = 0; l < n; l++) {
-        if (cp_job_submit(c->job, KEY_ENCODE(k->index), encode_task, (uint64_t)(uintptr_t)k) != 0) {
+        if (cp_job_submit(c->head.job, KEY_ENCODE(k->index), encode_task, (uint64_t)(uintptr_t)k) != 0) {
             cp_pool_lock(); /* the tasks queued so far run; the rest never will */
             k->encode_left -= n - l;
             c->build_tasks -= n - l;
@@ -2199,21 +2324,21 @@ static int queue_encoding(jsession *c, jchunk *k, cp_error *err) {
 static int write_chunk(jsession *c, jchunk *k, cp_error *err) {
     size_t n = c->nleaves, groups = k->ngroups;
     if (groups == 0) return CP_OK;
-    int rc = write_magic(c, err);
+    int rc = cp_session_magic(&c->head, err);
     if (rc != CP_OK) return rc;
     cp_rowgroup_meta *grown =
-        (cp_rowgroup_meta *)cp_grow_array(c->meta_groups, &c->meta_cap, c->nmeta + groups, sizeof(cp_rowgroup_meta));
+        (cp_rowgroup_meta *)cp_grow_array(c->head.meta_groups, &c->head.meta_cap, c->head.nmeta + groups, sizeof(cp_rowgroup_meta));
     if (!grown) {
         CP_OOM(err);
         return CP_INTERNAL;
     }
-    c->meta_groups = grown;
+    c->head.meta_groups = grown;
     for (size_t g = 0; g < groups; g++) {
         cp_rowgroup_meta rg;
         memset(&rg, 0, sizeof rg);
         size_t first = g * c->max_rows;
         rg.rows = (int64_t)(k->records - first < c->max_rows ? k->records - first : c->max_rows);
-        rg.offset = (int64_t)c->written;
+        rg.offset = (int64_t)c->head.written;
         rg.columns = (cp_chunk_meta *)calloc(n, sizeof(cp_chunk_meta));
         if (!rg.columns) {
             CP_OOM(err);
@@ -2222,19 +2347,19 @@ static int write_chunk(jsession *c, jchunk *k, cp_error *err) {
         for (size_t l = 0; l < n; l++) {
             size_t a = k->starts[l * (groups + 1) + g], b = k->starts[l * (groups + 1) + g + 1];
             cp_chunk_meta m = k->meta[l * groups + g];
-            int64_t shift = (int64_t)c->written - (int64_t)a;
+            int64_t shift = (int64_t)c->head.written - (int64_t)a;
             if (m.dictionary_offset >= 0) m.dictionary_offset += shift;
             m.data_offset += shift;
             rg.columns[l] = m;
             rg.compressed += m.compressed;
             rg.uncompressed += m.uncompressed;
-            if (host_write(c, k->out[l].data + a, b - a, err) != CP_OK) {
+            if (cp_session_write(&c->head, k->out[l].data + a, b - a, err) != CP_OK) {
                 free(rg.columns);
                 return CP_INTERNAL;
             }
         }
-        c->meta_groups[c->nmeta++] = rg;
-        c->total_rows += rg.rows;
+        c->head.meta_groups[c->head.nmeta++] = rg;
+        c->head.total_rows += rg.rows;
     }
     return CP_OK;
 }
@@ -2336,10 +2461,10 @@ static int write_footer(jsession *c, cp_error *err) {
     size_t n = 0;
     for (size_t i = 0; i < r->nfields; i++) put_elems(r->fields[i].type, r->fields[i].name, r->fields[i].len, elems, &n);
     cp_buf footer = {0};
-    int frc = cp_write_footer_tree(&footer, elems, n, r->nfields, c->leaf_cols, c->nleaves, c->meta_groups, c->nmeta,
-                                   c->total_rows);
+    int frc = cp_write_footer_tree(&footer, elems, n, r->nfields, c->leaf_cols, c->nleaves, c->head.meta_groups, c->head.nmeta,
+                                   c->head.total_rows);
     free(elems);
-    int rc = frc != 0 ? CP_INTERNAL : host_write(c, footer.data, footer.len, err);
+    int rc = frc != 0 ? CP_INTERNAL : cp_session_write(&c->head, footer.data, footer.len, err);
     if (frc != 0) CP_OOM(err);
     cp_buf_free(&footer);
     return rc;
@@ -2419,12 +2544,12 @@ static void finish_layout(jsession *c) {
 /* Checks the UTF-8 spans and summarises the structure blocks whose bytes have all arrived: in parallel when there
    are several tasks' worth, here otherwise. */
 static int scan(jsession *c, cp_error *err) {
-    size_t spans = c->final ? (c->len + c->span - 1) / c->span : c->len >= 3 ? (c->len - 3) / c->span : 0;
+    size_t spans = c->head.final ? (c->len + c->span - 1) / c->span : c->len >= 3 ? (c->len - 3) / c->span : 0;
     if (spans < c->spans_checked) spans = c->spans_checked;
     size_t blocks = c->nsum;
     if ((c->layout == LAYOUT_ARRAY || c->layout == LAYOUT_LINES) && !c->bounds_done && c->failed_chunk == SIZE_MAX) {
         /* only when a boundary can be sought, at start + target - 1 or later */
-        size_t limit = c->final ? c->end : c->len;
+        size_t limit = c->head.final ? c->end : c->len;
         if (limit >= c->start && limit - c->start >= c->target && (limit - c->start) / c->block > blocks)
             blocks = (limit - c->start) / c->block;
     }
@@ -2448,15 +2573,15 @@ static int scan(jsession *c, cp_error *err) {
     c->scan_left = tasks;
     cp_pool_unlock();
     size_t t = 0;
-    if (tasks >= 4 && cp_job_workers(c->job) > 1) {
+    if (tasks >= 4 && cp_job_workers(c->head.job) > 1) {
         for (; t < tasks; t++)
-            if (cp_job_submit(c->job, KEY_SCAN, scan_task, (uint64_t)t) != 0) break;
+            if (cp_job_submit(c->head.job, KEY_SCAN, scan_task, (uint64_t)t) != 0) break;
     }
-    for (; t < tasks; t++) scan_task(c->job, c, (uint64_t)t, 0); /* the rest, here */
+    for (; t < tasks; t++) scan_task(c->head.job, c, (uint64_t)t, 0); /* the rest, here */
     cp_pool_lock();
-    while (c->scan_left > 0) wait_some(c);
+    while (c->scan_left > 0) cp_session_wait(&c->head);
     cp_pool_unlock();
-    if (LOAD_INT(&c->abort)) {
+    if (LOAD_INT(&c->head.abort)) {
         free(c->scan_bad);
         c->scan_bad = NULL;
         return aborted(c, err);
@@ -2494,7 +2619,7 @@ static int add_chunk(jsession *c, size_t start, size_t end) {
 static int make_chunks(jsession *c) {
     while (c->nchunks + 1 < c->nbounds && c->bounds[c->nchunks + 1] <= c->utf8_valid)
         if (add_chunk(c, c->bounds[c->nchunks], c->bounds[c->nchunks + 1])) return -1;
-    if (c->final && c->bounds_done && !c->chunks_done && c->nchunks + 1 == c->nbounds) {
+    if (c->head.final && c->bounds_done && !c->chunks_done && c->nchunks + 1 == c->nbounds) {
         if (add_chunk(c, c->bounds[c->nchunks], c->end)) return -1;
         c->chunks_done = 1;
     }
@@ -2505,22 +2630,22 @@ static int make_chunks(jsession *c) {
    the complete input, since invalid UTF-8 later on would outrank it. */
 static int advance(jsession *c, cp_error *err) {
     if (!c->bom_known) {
-        if (!c->final && c->avail < 3) return CP_OK;
-        c->skip = c->avail >= 3 && c->data[0] == 0xEF && c->data[1] == 0xBB && c->data[2] == 0xBF ? 3 : 0;
+        if (!c->head.final && c->head.avail < 3) return CP_OK;
+        c->skip = c->head.avail >= 3 && c->head.data[0] == 0xEF && c->head.data[1] == 0xBB && c->head.data[2] == 0xBF ? 3 : 0;
         c->bom_known = 1;
         c->target = json_target(c);
     }
-    c->bytes = c->skip ? c->data + c->skip : c->data;
-    c->len = c->avail - c->skip;
+    c->bytes = c->skip ? c->head.data + c->skip : c->head.data;
+    c->len = c->head.avail - c->skip;
     if (c->layout == LAYOUT_UNKNOWN && find_layout(c)) {
         CP_OOM(err);
         return CP_INTERNAL;
     }
-    if (c->final && !c->end_known && c->layout != LAYOUT_BAD) finish_layout(c);
+    if (c->head.final && !c->end_known && c->layout != LAYOUT_BAD) finish_layout(c);
     int rc = scan(c, err);
     if (rc != CP_OK) return rc;
     if (c->utf8_bad != SIZE_MAX) {
-        cp_fail(err, CP_INVALID_INPUT, "the JSON is not valid UTF-8 at line %zu (byte %zu)", line_of(c, c->utf8_bad),
+        cp_fail(err, CP_INVALID_INPUT, "the JSON is not valid UTF-8 at line %zu (byte %zu)", cp_line_of(c->bytes, c->len, c->utf8_bad),
                 c->utf8_bad);
         return CP_INVALID_INPUT;
     }
@@ -2534,12 +2659,14 @@ static int advance(jsession *c, cp_error *err) {
 
 /* ---- the work on chunks ---- */
 
-/* Queues the inference of every chunk found so far, and merges the shapes in order. */
+/* Queues the inference of every chunk found so far, and merges the shapes in order. While expected types are guessed,
+   the chunks are inferred by the fused tasks that build them (pump_build). */
 static int pump_infer(jsession *c, int *progress, cp_error *err) {
     if (c->mode == JM_EXACT) return CP_OK;
-    while (c->next_infer < c->nchunks && c->failed_chunk == SIZE_MAX) {
+    int fused = c->guessing && c->building == BUILD_FEED;
+    while (!fused && c->next_infer < c->nchunks && c->failed_chunk == SIZE_MAX) {
         jchunk *k = c->chunks[c->next_infer];
-        if (cp_job_submit(c->job, KEY_INFER(k->index), infer_task, (uint64_t)(uintptr_t)k) != 0) {
+        if (cp_job_submit(c->head.job, KEY_INFER(k->index), infer_task, (uint64_t)(uintptr_t)k) != 0) {
             CP_OOM(err);
             return CP_INTERNAL;
         }
@@ -2570,8 +2697,8 @@ static int pump_infer(jsession *c, int *progress, cp_error *err) {
     return CP_OK;
 }
 
-/* Builds chunks with the record's types, at most `window` past the next one to write; encodes what is built; writes
-   what is encoded, in order. */
+/* Builds chunks with the record's types, at most `window` past the next one to write (with expected types, a fused
+   task infers each chunk too); encodes what is built; writes what is encoded, in order. */
 static int pump_build(jsession *c, int *progress, cp_error *err) {
     size_t window = (size_t)(c->workers > 0 ? c->workers : 1) + 2;
     while (c->failed_chunk == SIZE_MAX && c->next_build < c->nchunks && c->next_build < c->next_write + window) {
@@ -2582,7 +2709,8 @@ static int pump_build(jsession *c, int *progress, cp_error *err) {
         k->build_done = 0;
         c->build_tasks++;
         cp_pool_unlock();
-        if (cp_job_submit(c->job, KEY_BUILD(k->index), build_task, (uint64_t)(uintptr_t)k) != 0) {
+        if (cp_job_submit(c->head.job, KEY_BUILD(k->index), k->speculative ? fuse_task : build_task,
+                          (uint64_t)(uintptr_t)k) != 0) {
             cp_pool_lock();
             c->build_tasks--;
             cp_pool_unlock();
@@ -2590,6 +2718,7 @@ static int pump_build(jsession *c, int *progress, cp_error *err) {
             return CP_INTERNAL;
         }
         c->next_build++;
+        if (k->speculative) c->next_infer = c->next_build;
         *progress = 1;
     }
     for (size_t i = c->next_write; i < c->next_build; i++) {
@@ -2611,16 +2740,17 @@ static int pump_build(jsession *c, int *progress, cp_error *err) {
         cp_pool_unlock();
         if (!done) break;
         if (k->berr.code != CP_OK) {
-            /* a speculative build's failure is a misfit (or comes from an earlier chunk's failure); a real one is
-               reported once the input is complete; running out of memory or being stopped comes with the abort */
+            /* a fused task's build is dropped on a misfit (stop_building follows) or for an inference error (reported
+               in order); a real build error is reported once the input is complete; running out of memory or being
+               stopped comes with the abort */
             if (!k->speculative && k->berr.code == CP_INVALID_INPUT && c->failed_chunk == SIZE_MAX) {
                 c->failed_chunk = k->index;
                 c->failed_build = 1;
                 *progress = 1;
-            } else if (!k->speculative && k->berr.code == CP_CANCELLED && !LOAD_INT(&c->abort)) {
+            } else if (!k->speculative && k->berr.code == CP_CANCELLED && !LOAD_INT(&c->head.abort)) {
                 cp_error e = CP_ERROR_INIT;
                 cp_fail(&e, CP_INTERNAL, "internal error: a chunk's conversion stopped early");
-                record_internal(c, &e);
+                cp_session_internal(&c->head, &e);
             }
             break;
         }
@@ -2638,7 +2768,7 @@ static int pump_build(jsession *c, int *progress, cp_error *err) {
 static int stop_building(jsession *c, cp_error *err) {
     STORE_INT(&c->drop_build, 1);
     cp_pool_lock();
-    while (c->build_tasks > 0) wait_some(c);
+    while (c->build_tasks > 0) cp_session_wait(&c->head);
     cp_pool_unlock();
     STORE_INT(&c->drop_build, 0);
     for (size_t i = 0; i < c->next_build; i++) {
@@ -2652,16 +2782,7 @@ static int stop_building(jsession *c, cp_error *err) {
     c->next_build = c->next_write = 0;
     c->building = BUILD_NONE;
     c->guessing = 0;
-    if (c->written > 0 && c->host->write(c->host->context, NULL, 0) != 0) {
-        cp_fail(err, CP_INTERNAL, "the host could not write the Parquet output");
-        return CP_INTERNAL;
-    }
-    c->written = 0;
-    c->magic = 0;
-    for (size_t g = 0; g < c->nmeta; g++) free(c->meta_groups[g].columns);
-    c->nmeta = 0;
-    c->total_rows = 0;
-    return CP_OK;
+    return cp_session_discard(&c->head, err);
 }
 
 enum { RUN_IDLE = 0, RUN_INFERRED, RUN_WRITTEN };
@@ -2672,10 +2793,10 @@ static int drive(jsession *c, int until, cp_error *err) {
     for (;;) {
         int progress = 0, rc;
         cp_pool_lock();
-        size_t outstanding = cp_job_outstanding_locked(c->job);
+        size_t outstanding = cp_job_outstanding_locked(c->head.job);
         cp_pool_unlock();
-        poll_cancel(c);
-        if (LOAD_INT(&c->abort)) return aborted(c, err);
+        cp_session_poll(&c->head);
+        if (LOAD_INT(&c->head.abort)) return aborted(c, err);
         rc = pump_infer(c, &progress, err);
         if (rc == CP_OK && c->building != BUILD_NONE && c->failed_chunk == SIZE_MAX) rc = pump_build(c, &progress, err);
         if (rc == CP_OK && c->guessing && c->building == BUILD_FEED && LOAD_INT(&c->misfit)) {
@@ -2683,10 +2804,10 @@ static int drive(jsession *c, int until, cp_error *err) {
             progress = 1;
         }
         if (rc != CP_OK) {
-            STORE_INT(&c->abort, 1);
+            STORE_INT(&c->head.abort, 1);
             return rc;
         }
-        if (LOAD_INT(&c->abort)) return aborted(c, err);
+        if (LOAD_INT(&c->head.abort)) return aborted(c, err);
         int finished;
         if (until == RUN_IDLE) finished = !progress;
         else if (c->failed_chunk != SIZE_MAX) finished = 1;
@@ -2695,13 +2816,13 @@ static int drive(jsession *c, int until, cp_error *err) {
         if (finished) return CP_OK;
         if (!progress) {
             cp_pool_lock();
-            size_t now = cp_job_outstanding_locked(c->job);
-            if (now == outstanding && now > 0) wait_some(c); /* no task finished since the checks above */
+            size_t now = cp_job_outstanding_locked(c->head.job);
+            if (now == outstanding && now > 0) cp_session_wait(&c->head); /* no task finished since the checks above */
             cp_pool_unlock();
             if (now == 0 && outstanding == 0) { /* nothing running and nothing to do: never expected */
                 cp_error e = CP_ERROR_INIT;
                 cp_fail(&e, CP_INTERNAL, "internal error: the conversion stalled");
-                record_internal(c, &e);
+                cp_session_internal(&c->head, &e);
                 return aborted(c, err);
             }
         }
@@ -2760,9 +2881,8 @@ static int complete(jsession *c, cp_error *err, cp_buf *summary) {
         return CP_INTERNAL;
     }
     /* with inferred types every record parsed and every value fits, so the output streams from here on */
-    if (c->mode != JM_EXACT && c->host->begin && c->host->begin(c->host->context, (const char *)columns.data, rows) != 0) {
+    if (c->mode != JM_EXACT && cp_session_begin(&c->head, (const char *)columns.data, rows, err) != CP_OK) {
         cp_buf_free(&columns);
-        cp_fail(err, CP_INTERNAL, "the host stopped the conversion");
         return CP_INTERNAL;
     }
     if (!keep) {
@@ -2774,26 +2894,12 @@ static int complete(jsession *c, cp_error *err, cp_buf *summary) {
         jchunk *k = c->chunks[c->failed_chunk];
         rc = report(c, c->failed_build ? &k->berr : &k->ierr, err);
     }
-    if (rc == CP_OK && cp_poll_cancel(&c->cancel)) rc = cancelled(err);
-    if (rc == CP_OK) rc = write_magic(c, err);
-    if (rc == CP_OK && c->mode == JM_EXACT && c->host->begin &&
-        c->host->begin(c->host->context, (const char *)columns.data, c->total_rows) != 0) {
-        cp_fail(err, CP_INTERNAL, "the host stopped the conversion");
-        rc = CP_INTERNAL;
-    }
+    if (rc == CP_OK && cp_poll_cancel(&c->head.cancel)) rc = cp_session_cancelled(err);
+    if (rc == CP_OK) rc = cp_session_magic(&c->head, err);
+    if (rc == CP_OK && c->mode == JM_EXACT)
+        rc = cp_session_begin(&c->head, (const char *)columns.data, c->head.total_rows, err);
     if (rc == CP_OK) rc = write_footer(c, err);
-    if (rc == CP_OK) {
-        char number[96];
-        int n = snprintf(number, sizeof number, "{\"rows\":%lld,\"rowGroups\":%zu,\"columns\":",
-                         (long long)c->total_rows, c->nmeta);
-        cp_buf_put(summary, number, (size_t)n);
-        cp_buf_put(summary, columns.data, columns.len - 1);
-        cp_buf_byte(summary, '}');
-        if (summary->failed) {
-            CP_OOM(err);
-            rc = CP_INTERNAL;
-        }
-    }
+    if (rc == CP_OK) rc = cp_session_summary(&c->head, &columns, summary, err);
     cp_buf_free(&columns);
     return rc;
 }
@@ -2882,8 +2988,8 @@ static int declare(jsession *c, const cp_options *o, cp_error *err) {
 
 static void free_session(jsession *c) {
     if (!c) return;
-    STORE_INT(&c->abort, 1);
-    cp_job_destroy(c->job); /* first: no task may still be using anything */
+    STORE_INT(&c->head.abort, 1);
+    cp_job_destroy(c->head.job); /* first: no task may still be using anything */
     for (size_t i = 0; i < c->nchunks; i++) {
         jchunk *k = c->chunks[i];
         free_chunk_build(c, k);
@@ -2908,11 +3014,8 @@ static void free_session(jsession *c) {
     free(c->depth_at);
     free(c->bounds);
     free(c->scan_bad);
-    for (size_t g = 0; g < c->nmeta; g++) free(c->meta_groups[g].columns);
-    free(c->meta_groups);
     cp_error_free(&c->layout_err);
-    cp_error_free(&c->internal_err);
-    cp_error_free(&c->failure);
+    cp_session_free_head(&c->head);
     free(c);
 }
 
@@ -2937,11 +3040,11 @@ int cp_json_open(const cp_options *o, uint64_t hint, cp_session **out, cp_error 
     c->span = c->block * 16;
     c->utf8_bad = c->pending = c->failed_chunk = SIZE_MAX;
     c->fail_index = SIZE_MAX;
-    c->last_poll = cp_now_ms();
-    c->job = cp_job_create(c, o->threads);
+    c->head.last_poll = cp_now_ms();
+    c->head.job = cp_job_create(c, o->threads);
     c->workers = cp_pool_workers();
     c->encoders = (cp_encoder *)calloc((size_t)(c->workers > 0 ? c->workers : 1), sizeof(cp_encoder));
-    int rc = !c->job || !c->encoders ? CP_INTERNAL : CP_OK;
+    int rc = !c->head.job || !c->encoders ? CP_INTERNAL : CP_OK;
     if (rc != CP_OK) CP_OOM(err);
     if (rc == CP_OK && c->mode != JM_INFER) rc = declare(c, o, err);
     if (rc == CP_OK && c->mode != JM_EXACT && !(c->root = node_new())) {
@@ -2958,106 +3061,20 @@ int cp_json_open(const cp_options *o, uint64_t hint, cp_session **out, cp_error 
     return CP_OK;
 }
 
-/* Checks a call's input and host, and makes them current. */
-static int take_input(jsession *c, const uint8_t *data, uint64_t length, const cp_host *host, cp_error *err) {
-    if (host == NULL || host->struct_size < (int32_t)sizeof(cp_host) || host->write == NULL) {
-        cp_fail(err, CP_BAD_OPTIONS, "missing or incompatible host callbacks");
-        return CP_BAD_OPTIONS;
-    }
-    if (length > (uint64_t)SIZE_MAX) {
-        cp_fail(err, CP_INVALID_INPUT, "the upload is too large for this process");
-        return CP_INVALID_INPUT;
-    }
-    if (length > 0 && data == NULL) {
-        cp_fail(err, CP_BAD_OPTIONS, "missing input");
-        return CP_BAD_OPTIONS;
-    }
-    if ((size_t)length < c->avail) {
-        cp_fail(err, CP_BAD_OPTIONS, "the input must keep every byte passed before");
-        return CP_BAD_OPTIONS;
-    }
-    c->data = data;
-    c->avail = (size_t)length;
-    c->host = host;
-    c->cancel.fn = host->is_cancelled;
-    c->cancel.context = host->context;
-    return CP_OK;
-}
-
-/* Records a failure: the session stays failed, and its tasks stop. */
-static int fail_session(jsession *c, int status, cp_error *err, char *message, size_t cap) {
-    if (err->code == CP_OK) cp_fail(err, status, "conversion failed");
-    c->status = status;
-    cp_error_move(&c->failure, err);
-    STORE_INT(&c->abort, 1);
-    const char *text = cp_error_text(&c->failure);
-    cp_set_message(message, cap, text, strlen(text));
-    return status;
-}
-
-static int unusable(jsession *c, char *message, size_t cap) {
-    const char *text = c->status ? cp_error_text(&c->failure) : "the session is finished";
-    cp_set_message(message, cap, text, strlen(text));
-    return c->status ? c->status : CP_BAD_OPTIONS;
-}
-
-int32_t cp_json_feed(cp_session *s, const uint8_t *data, uint64_t length, const cp_host *host, char *message,
-                     size_t message_capacity) {
+int cp_json_feed(cp_session *s, cp_error *err) {
     jsession *c = (jsession *)(void *)s;
-    if (c->status != CP_OK || c->finished) return unusable(c, message, message_capacity);
-    cp_error err = CP_ERROR_INIT;
-    int rc = take_input(c, data, length, host, &err);
-    if (rc == CP_OK && cp_poll_cancel(&c->cancel)) rc = cancelled(&err);
-    if (rc == CP_OK) rc = advance(c, &err);
-    if (rc == CP_OK) rc = drive(c, RUN_IDLE, &err);
-    if (rc != CP_OK) return fail_session(c, rc, &err, message, message_capacity);
-    cp_error_free(&err);
-    cp_set_message(message, message_capacity, "", 0);
-    return CP_OK;
+    int rc = cp_poll_cancel(&c->head.cancel) ? cp_session_cancelled(err) : CP_OK;
+    if (rc == CP_OK) rc = advance(c, err);
+    if (rc == CP_OK) rc = drive(c, RUN_IDLE, err);
+    return rc;
 }
 
-int32_t cp_json_finish(cp_session *s, const uint8_t *data, uint64_t length, const cp_host *host, char *message,
-                       size_t message_capacity) {
+int cp_json_finish(cp_session *s, cp_error *err, cp_buf *summary) {
     jsession *c = (jsession *)(void *)s;
-    if (c->status != CP_OK || c->finished) return unusable(c, message, message_capacity);
-    cp_error err = CP_ERROR_INIT;
-    cp_buf summary = {0};
-    c->final = 1;
-    int rc = take_input(c, data, length, host, &err);
-    if (rc == CP_OK && cp_poll_cancel(&c->cancel)) rc = cancelled(&err);
-    if (rc == CP_OK) rc = advance(c, &err);
-    if (rc == CP_OK) rc = complete(c, &err, &summary);
-    c->finished = 1;
-    if (rc != CP_OK) {
-        cp_buf_free(&summary);
-        return fail_session(c, rc, &err, message, message_capacity);
-    }
-    if (summary.len < message_capacity) {
-        cp_set_message(message, message_capacity, (const char *)summary.data, summary.len);
-    } else { /* thousands of columns: leave "columns" out rather than truncate the JSON */
-        char compact[96];
-        int n = snprintf(compact, sizeof compact, "{\"rows\":%lld,\"rowGroups\":%zu}", (long long)c->total_rows,
-                         c->nmeta);
-        cp_set_message(message, message_capacity, compact, n > 0 ? (size_t)n : 0);
-    }
-    cp_buf_free(&summary);
-    cp_error_free(&err);
-    return CP_OK;
+    int rc = cp_poll_cancel(&c->head.cancel) ? cp_session_cancelled(err) : CP_OK;
+    if (rc == CP_OK) rc = advance(c, err);
+    if (rc == CP_OK) rc = complete(c, err, summary);
+    return rc;
 }
 
 void cp_json_close(cp_session *s) { free_session((jsession *)(void *)s); }
-
-CP_EXPORT int32_t CP_CALL cp_convert_json(const uint8_t *data, uint64_t length, const cp_options *options,
-                                          const cp_host *host, char *message, size_t message_capacity) {
-    cp_error err = CP_ERROR_INIT;
-    cp_session *s = NULL;
-    int rc = cp_json_open(options, length, &s, &err);
-    if (rc != CP_OK) {
-        cp_set_message(message, message_capacity, cp_error_text(&err), strlen(cp_error_text(&err)));
-        cp_error_free(&err);
-        return rc;
-    }
-    rc = cp_json_finish(s, data, length, host, message, message_capacity);
-    cp_json_close(s);
-    return rc;
-}

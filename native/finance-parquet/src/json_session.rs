@@ -14,10 +14,9 @@ use std::{
     collections::VecDeque,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 use arrow_array::{RecordBatch, RecordBatchOptions};
@@ -33,7 +32,8 @@ use crate::{
     json::{Ctx, JBuilder, JsonError, MAX_LEVEL, Node, Reader, for_each_record, is_ws, max_definition, struct_fields},
     pipeline::{self, Encoded, Stop},
     scalar::duckdb_name,
-    session::{Mode, Span, lock},
+    line_of, panic_error,
+    session::{Calls, Driver, Events, Mode, Span, lock},
 };
 
 #[cfg(test)]
@@ -91,13 +91,18 @@ struct Chunk {
     state: Mutex<ChunkState>,
 }
 
+/// A chunk's shape and record count.
+type Inferred = Result<(Node, usize), Fail>;
+/// A chunk's row groups, encoded.
+type Built = Result<Vec<Encoded>, Fail>;
+
 #[derive(Default)]
 struct ChunkState {
     infer_done: bool,
-    infer: Option<Result<(Node, usize), Fail>>,
+    infer: Option<Inferred>,
     build_done: bool,
-    speculative: bool,
-    build: Option<Result<Vec<Encoded>, Fail>>,
+    /// A fused task's dropped build is Stopped, never a JSON error: only builds with settled types report one.
+    build: Option<Built>,
 }
 
 /// What builds use: the types, and the writer factory of the file being written.
@@ -112,15 +117,17 @@ struct Plan {
 /// What the session's tasks share with it.
 struct Shared {
     abort: AtomicBool,
-    /// Speculative builds stop: aborted, a misfit, or what was built is being dropped.
+    /// Builds with expected types stop: aborted, a misfit, or what was built is being dropped.
     spec_stop: AtomicBool,
     misfit: AtomicBool,
     fail_index: AtomicUsize,
     internal: Mutex<Option<Error>>,
-    events: Mutex<u64>,
-    changed: Condvar,
+    events: Events,
     outstanding: AtomicUsize,
     builds: AtomicUsize,
+    /// Tests: walks over a chunk's records so far.
+    #[cfg(test)]
+    walks: AtomicUsize,
 }
 
 impl Shared {
@@ -132,8 +139,7 @@ impl Shared {
                 sh.record_panic(panic);
             }
             sh.outstanding.fetch_sub(1, Ordering::AcqRel);
-            *lock(&sh.events) += 1;
-            sh.changed.notify_all();
+            sh.events.finished_one();
         });
     }
 
@@ -147,12 +153,13 @@ impl Shared {
     }
 
     fn record_panic(&self, panic: Box<dyn std::any::Any + Send>) {
-        let detail = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("unknown panic");
-        self.record_internal(Error::internal(format!("native conversion failed: {detail}")));
+        self.record_internal(panic_error(panic));
+    }
+
+    /// Tests count the walks over chunks.
+    fn walk(&self) {
+        #[cfg(test)]
+        self.walks.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -170,40 +177,97 @@ fn settle<T>(sh: &Shared, result: Result<Result<T, JsonError>, Error>) -> Result
     }
 }
 
-fn infer_chunk(sh: &Shared, chunk: &Chunk, array: bool) -> Result<(Node, usize), Fail> {
+fn infer_chunk(sh: &Shared, chunk: &Chunk, array: bool) -> Inferred {
     let stop = Stop::new(chunk.index, &sh.fail_index, &sh.abort);
     let mut r = Reader { data: &chunk.span.bytes()[..chunk.end], pos: chunk.start };
     let mut node = Node::default();
-    let mut ctx = Ctx::new(false);
+    let mut ctx = Ctx::default();
+    sh.walk();
     let result = for_each_record(&mut r, chunk.end, array, chunk.index == 0, &stop, |r| node.observe(r, &mut ctx, 0));
     settle(sh, result).map(|rows| (node, rows))
 }
 
-fn build_chunk(sh: &Shared, chunk: &Chunk, plan: &Plan, speculative: bool, capacity: usize) -> Result<Vec<Encoded>, Fail> {
-    let cancelled = if speculative { &sh.spec_stop } else { &sh.abort };
-    let stop = Stop::new(chunk.index, &sh.fail_index, cancelled);
+/// A built chunk's row groups, encoded.
+fn encode_chunk(builder: &mut JBuilder, chunk: &Chunk, plan: &Plan, stop: &Stop<'_>) -> Result<Vec<Encoded>, Error> {
+    let rows = builder.len();
+    let JBuilder::Struct { children, .. } = builder else { unreachable!("records are structs") };
+    let arrays = children.iter_mut().map(JBuilder::finish).collect::<Result<Vec<_>, _>>()?;
+    let batch = RecordBatch::try_new_with_options(
+        Arc::clone(&plan.schema),
+        arrays,
+        &RecordBatchOptions::new().with_row_count(Some(rows)),
+    )?;
+    let groups = pipeline::split_groups(vec![batch], plan.max_rows);
+    pipeline::encode_groups(&plan.factory, &plan.schema, groups, chunk.index, stop)
+}
+
+fn build_chunk(sh: &Shared, chunk: &Chunk, plan: &Plan, capacity: usize) -> Built {
+    let stop = Stop::new(chunk.index, &sh.fail_index, &sh.abort);
     let run = || -> Result<Result<Vec<Encoded>, JsonError>, Error> {
         let mut builder = JBuilder::new(&plan.record, capacity)?;
         let mut r = Reader { data: &chunk.span.bytes()[..chunk.end], pos: chunk.start };
-        let mut ctx = Ctx::new(speculative);
+        let mut ctx = Ctx::default();
+        sh.walk();
         let parsed = for_each_record(&mut r, chunk.end, plan.array, chunk.index == 0, &stop, |r| {
             builder.append(r, &mut ctx, 0)
         })?;
         if let Err(e) = parsed {
             return Ok(Err(e));
         }
-        let rows = builder.len();
-        let JBuilder::Struct { children, .. } = &mut builder else { unreachable!("records are structs") };
-        let arrays = children.iter_mut().map(JBuilder::finish).collect::<Result<Vec<_>, _>>()?;
-        let batch = RecordBatch::try_new_with_options(
-            Arc::clone(&plan.schema),
-            arrays,
-            &RecordBatchOptions::new().with_row_count(Some(rows)),
-        )?;
-        let groups = pipeline::split_groups(vec![batch], plan.max_rows);
-        Ok(Ok(pipeline::encode_groups(&plan.factory, &plan.schema, groups, chunk.index, &stop)?))
+        Ok(Ok(encode_chunk(&mut builder, chunk, plan, &stop)?))
     };
     settle(sh, run())
+}
+
+/// While expected types are unconfirmed: the chunk's shape and its build in one parse (JBuilder::append_observe).
+/// A record that does not fit them, or is not valid JSON, disproves them: the build is dropped and the chunk inferred
+/// again on its own, so that its shape and any error are inference's. Once the types are disproved by another chunk,
+/// or dropped, the shape goes on alone.
+fn fuse_chunk(sh: &Shared, chunk: &Chunk, plan: &Plan, capacity: usize) -> (Inferred, Built) {
+    let mut builder = match JBuilder::new(&plan.record, capacity) {
+        Ok(builder) => Some(builder),
+        Err(e) => {
+            sh.record_internal(e);
+            return (Err(Fail::Stopped), Err(Fail::Stopped));
+        }
+    };
+    let stop = Stop::new(chunk.index, &sh.fail_index, &sh.abort);
+    let mut r = Reader { data: &chunk.span.bytes()[..chunk.end], pos: chunk.start };
+    let mut node = Node::default();
+    let mut ctx = Ctx::default();
+    let mut misfit = false;
+    sh.walk();
+    let mut walked = for_each_record(&mut r, chunk.end, plan.array, chunk.index == 0, &stop, |r| {
+        if builder.is_some() && sh.spec_stop.load(Ordering::Acquire) {
+            builder = None; // it would be dropped
+        }
+        match &mut builder {
+            Some(b) => b.append_observe(&mut node, r, &mut ctx, 0).inspect_err(|_| misfit = true),
+            None => node.observe(r, &mut ctx, 0),
+        }
+    });
+    if misfit && matches!(walked, Ok(Err(_))) {
+        // inferred again from the start: the shape holds part of the record that failed
+        sh.misfit.store(true, Ordering::Release);
+        sh.spec_stop.store(true, Ordering::Release);
+        builder = None;
+        node = Node::default();
+        r.pos = chunk.start;
+        sh.walk();
+        walked = for_each_record(&mut r, chunk.end, plan.array, chunk.index == 0, &stop, |r| node.observe(r, &mut ctx, 0));
+    }
+    let infer = settle(sh, walked).map(|rows| (node, rows));
+    if let Err(Fail::Json(_)) = &infer {
+        sh.fail_index.fetch_min(chunk.index, Ordering::AcqRel);
+    }
+    let build = match (builder, &infer) {
+        (Some(mut builder), Ok(_)) => {
+            let stop = Stop::new(chunk.index, &sh.fail_index, &sh.spec_stop);
+            settle(sh, encode_chunk(&mut builder, chunk, plan, &stop).map(Ok))
+        }
+        _ => Err(Fail::Stopped),
+    };
+    (infer, build)
 }
 
 // ---- the structural scan ----
@@ -284,10 +348,6 @@ fn prefix_xor(mut x: u64) -> u64 {
     x
 }
 
-fn line_of(bytes: &[u8], offset: usize) -> usize {
-    1 + memchr::memchr_iter(b'\n', &bytes[..offset.min(bytes.len())]).count()
-}
-
 /// A JSON conversion fed piece by piece. Used by one thread at a time.
 pub(crate) struct JsonSession {
     sh: Arc<Shared>,
@@ -300,9 +360,8 @@ pub(crate) struct JsonSession {
     hint: u64,
     target: usize,
     window: usize,
-    // the input as of the latest call
-    data: Span,
-    final_input: bool,
+    calls: Calls,
+    // the input
     bom_known: bool,
     skip: usize,
     utf8_valid: usize,
@@ -340,9 +399,6 @@ pub(crate) struct JsonSession {
     file: Option<SerializedFileWriter<Sink>>,
     rows_written: u64,
     row_groups: usize,
-    last_poll: Instant,
-    failure: Option<Error>,
-    finished: bool,
 }
 
 impl JsonSession {
@@ -355,10 +411,11 @@ impl JsonSession {
                 misfit: AtomicBool::new(false),
                 fail_index: AtomicUsize::new(usize::MAX),
                 internal: Mutex::new(None),
-                events: Mutex::new(0),
-                changed: Condvar::new(),
+                events: Events::default(),
                 outstanding: AtomicUsize::new(0),
                 builds: AtomicUsize::new(0),
+                #[cfg(test)]
+                walks: AtomicUsize::new(0),
             }),
             output: Output::new(),
             level: options.level,
@@ -368,8 +425,7 @@ impl JsonSession {
             hint: if options.expected_length > 0 { options.expected_length } else { hint },
             target: 4 << 20,
             window: pipeline::threads().max(1) + 2,
-            data: unsafe { Span::new(std::ptr::null(), 0) },
-            final_input: false,
+            calls: Calls::new(),
             bom_known: false,
             skip: 0,
             utf8_valid: 0,
@@ -403,97 +459,31 @@ impl JsonSession {
             file: None,
             rows_written: 0,
             row_groups: 0,
-            last_poll: Instant::now(),
-            failure: None,
-            finished: false,
         }
     }
 
     /// Takes the bytes received so far.
     pub(crate) fn feed(&mut self, data: Span, host: Host) -> Result<(), Error> {
-        self.call(data, host, false).map(|_| ())
+        self.call(data, host, false, |s| {
+            s.take_input()?;
+            s.drive(Until::Idle)
+        })
     }
 
     /// Takes the complete input and finishes the conversion.
     pub(crate) fn finish(&mut self, data: Span, host: Host) -> Result<Summary, Error> {
-        self.call(data, host, true).map(|s| s.expect("a summary at the end"))
+        self.call(data, host, true, |s| {
+            s.take_input()?;
+            s.complete()
+        })
     }
 
-    fn call(&mut self, data: Span, host: Host, last: bool) -> Result<Option<Summary>, Error> {
-        if let Some(e) = &self.failure {
-            return Err(e.clone());
+    /// A call's start: a cancelled conversion stops; otherwise the new bytes are scanned and cut into chunks.
+    fn take_input(&mut self) -> Result<(), Error> {
+        if self.output.cancelled() {
+            return Err(Error::cancelled());
         }
-        if self.finished {
-            return Err(Error::options("the session is finished"));
-        }
-        if data.len() < self.data.len() {
-            return self.fail(Error::options("the input must keep every byte passed before"));
-        }
-        self.data = data;
-        self.output.set_host(Some(host));
-        if last {
-            self.final_input = true;
-        }
-        let result = catch_unwind(AssertUnwindSafe(|| -> Result<Option<Summary>, Error> {
-            if self.output.cancelled() {
-                return Err(Error::cancelled());
-            }
-            self.advance()?;
-            if last {
-                self.complete().map(Some)
-            } else {
-                self.drive(Until::Idle)?;
-                Ok(None)
-            }
-        }))
-        .unwrap_or_else(|panic| {
-            let detail = panic
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| panic.downcast_ref::<&str>().copied())
-                .unwrap_or("unknown panic");
-            Err(Error::internal(format!("native conversion failed: {detail}")))
-        });
-        self.output.set_host(None);
-        if last {
-            self.finished = true;
-        }
-        match result {
-            Ok(summary) => Ok(summary),
-            Err(e) => self.fail(e),
-        }
-    }
-
-    fn fail<T>(&mut self, e: Error) -> Result<T, Error> {
-        self.sh.abort.store(true, Ordering::Release);
-        self.sh.spec_stop.store(true, Ordering::Release);
-        self.failure = Some(e.clone());
-        Err(e)
-    }
-
-    fn poll_cancel(&mut self) {
-        if self.last_poll.elapsed() >= Duration::from_millis(50) {
-            self.last_poll = Instant::now();
-            if self.output.cancelled() {
-                self.sh.abort.store(true, Ordering::Release);
-                self.sh.spec_stop.store(true, Ordering::Release);
-            }
-        }
-    }
-
-    /// Sleeps until a task finishes (one finished since `seen` was read) or 50 ms pass.
-    fn wait_some(&mut self, seen: u64) {
-        {
-            let events = lock(&self.sh.events);
-            if *events == seen {
-                let _ = self.sh.changed.wait_timeout(events, Duration::from_millis(50));
-            }
-        }
-        self.poll_cancel();
-    }
-
-    fn events(&self) -> u64 {
-        *lock(&self.sh.events)
+        self.advance()
     }
 
     /// Why the tasks stopped: an internal failure, or cancellation.
@@ -503,7 +493,7 @@ impl JsonSession {
 
     /// The input after any byte-order mark: every offset is into it.
     fn bytes(&self) -> &'static [u8] {
-        &self.data.bytes()[self.skip..]
+        &self.calls.data.bytes()[self.skip..]
     }
 
     fn json_error(&self, e: &JsonError) -> Error {
@@ -531,8 +521,8 @@ impl JsonSession {
     /// for the complete input, since invalid UTF-8 later on would outrank it.
     fn advance(&mut self) -> Result<(), Error> {
         if !self.bom_known {
-            let all = self.data.bytes();
-            if !self.final_input && all.len() < 3 {
+            let all = self.calls.data.bytes();
+            if !self.calls.final_input && all.len() < 3 {
                 return Ok(());
             }
             self.skip = if all.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 };
@@ -543,7 +533,7 @@ impl JsonSession {
         if self.layout == Layout::Unknown {
             self.find_layout(bytes);
         }
-        if self.final_input && !self.end_known && self.layout != Layout::Bad {
+        if self.calls.final_input && !self.end_known && self.layout != Layout::Bad {
             self.finish_layout(bytes);
         }
         self.check_utf8(bytes)?;
@@ -563,7 +553,7 @@ impl JsonSession {
             Ok(_) => self.utf8_valid = bytes.len(),
             Err(e) => {
                 let at = from + e.valid_up_to();
-                if e.error_len().is_none() && !self.final_input {
+                if e.error_len().is_none() && !self.calls.final_input {
                     self.utf8_valid = at; // a character the next bytes may complete
                 } else {
                     return Err(Error::invalid(format!(
@@ -634,10 +624,10 @@ impl JsonSession {
     /// bytes further. A record end is a boundary once it is known to lie before the records' end: when a byte follows
     /// it (lines), or something other than whitespace does (an array, whose end is its closing bracket).
     fn scan(&mut self, bytes: &[u8]) {
-        let limit = if self.final_input { self.end } else { bytes.len() };
+        let limit = if self.calls.final_input { self.end } else { bytes.len() };
         while self.scan_at < limit {
             let w = self.scan_at;
-            if !self.final_input && limit - w < 64 {
+            if !self.calls.final_input && limit - w < 64 {
                 break; // a word is read whole: its last bytes may change its first
             }
             let m = load_word(bytes, w, limit);
@@ -667,7 +657,7 @@ impl JsonSession {
             self.scan_at = w + 64;
         }
         while let Some(&b) = self.candidates.front() {
-            let before_end = if self.final_input {
+            let before_end = if self.calls.final_input {
                 b < self.end
             } else if self.layout == Layout::Lines {
                 b < bytes.len()
@@ -679,7 +669,7 @@ impl JsonSession {
                 self.confirm_scan < bytes.len()
             };
             if !before_end {
-                if self.final_input {
+                if self.calls.final_input {
                     self.candidates.clear(); // every later one lies further on
                 }
                 break;
@@ -687,7 +677,7 @@ impl JsonSession {
             self.bounds.push(b);
             self.candidates.pop_front();
         }
-        if self.final_input {
+        if self.calls.final_input {
             self.bounds_done = true;
         }
     }
@@ -698,7 +688,7 @@ impl JsonSession {
             let i = self.chunks.len();
             self.add_chunk(self.bounds[i], self.bounds[i + 1]);
         }
-        if self.final_input && self.bounds_done && !self.chunks_done && self.chunks.len() + 1 == self.bounds.len() {
+        if self.calls.final_input && self.bounds_done && !self.chunks_done && self.chunks.len() + 1 == self.bounds.len() {
             self.add_chunk(*self.bounds.last().expect("the records' start"), self.end);
             self.chunks_done = true;
         }
@@ -709,20 +699,22 @@ impl JsonSession {
             index: self.chunks.len(),
             start,
             end,
-            span: self.data.sub(self.skip, self.data.len()),
+            span: self.calls.data.sub(self.skip, self.calls.data.len()),
             state: Mutex::new(ChunkState::default()),
         }));
     }
 
     // ---- the work on chunks ----
 
-    /// Queues the inference of every chunk found so far, and merges the shapes in order.
+    /// Queues the inference of every chunk found so far, and merges the shapes in order. While expected types are
+    /// guessed, the chunks are inferred by the fused tasks that build them (pump_build).
     fn pump_infer(&mut self, progress: &mut bool) {
         if self.mode == Mode::Exact {
             return;
         }
         let array = self.layout == Layout::Array;
-        while self.next_infer < self.chunks.len() && self.failed.is_none() {
+        let fused = self.guessing && self.building == Build::Feed;
+        while !fused && self.next_infer < self.chunks.len() && self.failed.is_none() {
             let chunk = Arc::clone(&self.chunks[self.next_infer]);
             self.next_infer += 1;
             *progress = true;
@@ -781,7 +773,8 @@ impl JsonSession {
         Ok(())
     }
 
-    /// Builds chunks with the types, at most `window` past the next one to write, and writes what is built in order.
+    /// Builds chunks with the types, at most `window` past the next one to write (with expected types, a fused task
+    /// infers each chunk too), and writes what is built in order.
     fn pump_build(&mut self, progress: &mut bool) -> Result<(), Error> {
         if self.plan.is_none() {
             if self.next_build >= self.chunks.len() {
@@ -792,33 +785,37 @@ impl JsonSession {
         let plan = Arc::clone(self.plan.as_ref().expect("a plan"));
         while self.failed.is_none() && self.next_build < self.chunks.len() && self.next_build < self.next_write + self.window {
             let chunk = Arc::clone(&self.chunks[self.next_build]);
-            let speculative = self.guessing;
             let capacity = self.infer_rows.get(chunk.index).copied().unwrap_or(1024);
-            {
-                let mut state = lock(&chunk.state);
-                state.build_done = false;
-                state.speculative = speculative;
-            }
+            lock(&chunk.state).build_done = false;
             self.sh.builds.fetch_add(1, Ordering::AcqRel);
             let plan = Arc::clone(&plan);
-            self.sh.spawn(move |sh| {
-                let result = build_chunk(sh, &chunk, &plan, speculative, capacity);
-                if let Err(Fail::Json(_)) = &result {
-                    if speculative {
-                        // a value does not fit the expected types: they are disproved, nothing is reported
-                        sh.misfit.store(true, Ordering::Release);
-                        sh.spec_stop.store(true, Ordering::Release);
-                    } else {
+            if self.guessing {
+                self.sh.spawn(move |sh| {
+                    let (infer, build) = fuse_chunk(sh, &chunk, &plan, capacity);
+                    {
+                        let mut state = lock(&chunk.state);
+                        state.infer = Some(infer);
+                        state.infer_done = true;
+                        state.build = Some(build);
+                        state.build_done = true;
+                    }
+                    sh.builds.fetch_sub(1, Ordering::AcqRel);
+                });
+                self.next_infer = self.next_build + 1;
+            } else {
+                self.sh.spawn(move |sh| {
+                    let result = build_chunk(sh, &chunk, &plan, capacity);
+                    if let Err(Fail::Json(_)) = &result {
                         sh.fail_index.fetch_min(chunk.index, Ordering::AcqRel);
                     }
-                }
-                {
-                    let mut state = lock(&chunk.state);
-                    state.build = Some(result);
-                    state.build_done = true;
-                }
-                sh.builds.fetch_sub(1, Ordering::AcqRel);
-            });
+                    {
+                        let mut state = lock(&chunk.state);
+                        state.build = Some(result);
+                        state.build_done = true;
+                    }
+                    sh.builds.fetch_sub(1, Ordering::AcqRel);
+                });
+            }
             self.next_build += 1;
             *progress = true;
         }
@@ -838,13 +835,14 @@ impl JsonSession {
                     self.next_write += 1;
                     *progress = true;
                 }
-                Some(Err(Fail::Json(e))) if !state.speculative => {
+                Some(Err(Fail::Json(e))) => {
                     self.failed = Some((chunk.index, e));
                     *progress = true;
                     break;
                 }
                 other => {
-                    // a misfit, or stopped: the misfit or the abort says what happens next
+                    // a fused task's dropped build, or stopped: the misfit, the chunk's inference error or the abort
+                    // says what happens next
                     state.build = other;
                     break;
                 }
@@ -857,7 +855,7 @@ impl JsonSession {
     fn stop_building(&mut self) -> Result<(), Error> {
         self.sh.spec_stop.store(true, Ordering::Release);
         loop {
-            let seen = self.events();
+            let seen = self.sh.events.seen();
             if self.sh.builds.load(Ordering::Acquire) == 0 {
                 break;
             }
@@ -884,7 +882,7 @@ impl JsonSession {
     /// shape is merged (Inferred) or every chunk is written (Written); or until a chunk fails.
     fn drive(&mut self, until: Until) -> Result<(), Error> {
         loop {
-            let seen = self.events();
+            let seen = self.sh.events.seen();
             // tasks publish their results before they stop counting as outstanding: with none outstanding now,
             // whatever they left is seen below
             let busy = self.sh.outstanding.load(Ordering::Acquire);
@@ -995,19 +993,30 @@ impl JsonSession {
 impl Drop for JsonSession {
     /// Stops the tasks and waits until none is queued or running: they read the input.
     fn drop(&mut self) {
+        self.stop_and_wait();
+    }
+}
+
+impl Driver for JsonSession {
+    fn calls(&mut self) -> &mut Calls {
+        &mut self.calls
+    }
+
+    fn output(&self) -> &Output {
+        &self.output
+    }
+
+    fn events(&self) -> &Events {
+        &self.sh.events
+    }
+
+    fn stop_tasks(&self) {
         self.sh.abort.store(true, Ordering::Release);
         self.sh.spec_stop.store(true, Ordering::Release);
-        self.output.set_host(None);
-        loop {
-            let seen = self.events();
-            if self.sh.outstanding.load(Ordering::Acquire) == 0 {
-                break;
-            }
-            let events = lock(&self.sh.events);
-            if *events == seen {
-                let _ = self.sh.changed.wait_timeout(events, Duration::from_millis(50));
-            }
-        }
+    }
+
+    fn outstanding(&self) -> usize {
+        self.sh.outstanding.load(Ordering::Acquire)
     }
 }
 
@@ -1017,8 +1026,8 @@ pub(crate) fn chunk_bounds(bytes: &[u8], start: usize, end: usize, target: usize
     TEST_TARGET.with(|t| t.set(target));
     let mut s = JsonSession::open(Options { level: 1, max_rows: 1, mode: Mode::Infer, schema: None, expected_length: 0 }, 0);
     TEST_TARGET.with(|t| t.set(0));
-    s.data = unsafe { Span::new(bytes.as_ptr(), end) };
-    s.final_input = true;
+    s.calls.data = unsafe { Span::new(bytes.as_ptr(), end) };
+    s.calls.final_input = true;
     s.bom_known = true;
     s.target = target;
     s.layout = Layout::Lines;
@@ -1118,10 +1127,10 @@ mod tests {
         let mut map = serde_json::Map::new();
         for (i, c) in json["columns"].as_array()?.iter().enumerate() {
             let mut ty = c["type"].as_str()?.to_string();
-            if let Some((at, to)) = spoil {
-                if at == i {
-                    ty = to.to_string();
-                }
+            if let Some((at, to)) = spoil
+                && at == i
+            {
+                ty = to.to_string();
             }
             map.insert(c["name"].as_str()?.to_string(), serde_json::Value::String(ty));
         }
@@ -1325,6 +1334,33 @@ mod tests {
         TEST_TARGET.with(|t| t.set(0));
     }
 
+    /// One walk over each chunk with exact types, and with right expected types too (a fused task infers each chunk
+    /// as it builds it); two with inference alone (the shape, then the build).
+    #[test]
+    fn expected_types_parse_each_chunk_once() {
+        let data = big();
+        TEST_TARGET.with(|t| t.set(150_000));
+        let infer = r#"{"maxRowGroupRows":4000}"#;
+        let base = whole(&data, infer);
+        let walks = |options: &str| {
+            let options: crate::Options = serde_json::from_str(options).unwrap();
+            let mut r = Received::default();
+            let host = host_for(&mut r);
+            let mut session = JsonSession::open(json_options(&options).unwrap(), 0);
+            let result = session.finish(unsafe { Span::new(data.as_ptr(), data.len()) }, host);
+            let (got, walks) = (outcome(&result), session.sh.walks.load(Ordering::Acquire));
+            drop(session);
+            (got, r.bytes, walks)
+        };
+        let exact = walks(r#"{"maxRowGroupRows":4000,"schema":{"id":"BIGINT","when":"DATE"}}"#);
+        let expected = walks(&expected_schema(&base.0, 4000, None).unwrap());
+        let inferred = walks(infer);
+        assert!(exact.0.starts_with("ok") && expected.0 == base.0 && inferred.0 == base.0, "{}", expected.0);
+        assert!(expected.1 == base.1.bytes && inferred.1 == base.1.bytes, "Parquet bytes differ");
+        assert!(exact.2 > 4 && expected.2 == exact.2 && inferred.2 == 2 * exact.2, "{} {} {}", exact.2, expected.2, inferred.2);
+        TEST_TARGET.with(|t| t.set(0));
+    }
+
     #[test]
     fn certain_errors_end_a_feed() {
         let options: crate::Options = serde_json::from_str("{}").unwrap();
@@ -1336,7 +1372,7 @@ mod tests {
         let mut s = JsonSession::open(json_options(&options).unwrap(), 0);
         s.feed(unsafe { Span::new(data.as_ptr(), bad) }, host).unwrap();
         let e = s.feed(unsafe { Span::new(data.as_ptr(), bad + 2) }, host).unwrap_err();
-        assert!(e.message.contains(&format!("not valid UTF-8 at line")) && e.message.contains(&format!("(byte {bad})")), "{}", e.message);
+        assert!(e.message.contains("not valid UTF-8 at line") && e.message.contains(&format!("(byte {bad})")), "{}", e.message);
         drop(s);
         data[bad] = b' ';
         data[1] = b'x'; // a syntax error at the start: certain only once the whole input is valid UTF-8

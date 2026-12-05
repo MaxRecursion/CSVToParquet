@@ -665,6 +665,27 @@ static void test_json_sessions(void) {
     int nspecs = json_specs(base.msg, specs, names, types, 8);
     CHECK(nspecs == 4);
     static const cp_column_spec exact[2] = {{"id", CP_BIGINT, 0, 0, 0, NULL}, {"when", CP_DATE, 0, 0, 0, NULL}};
+    /* one walk over each chunk with exact types, and with right expected types too (a fused task infers each chunk as
+       it builds it); two with inference alone (the shape, then the build) */
+    size_t walks[3];
+    for (int m = 0; m < 3; m++) {
+        cp_options o = infer;
+        if (m == 1) {
+            o.schema = exact;
+            o.schema_count = 2;
+        } else if (m == 2) {
+            o.schema = specs;
+            o.schema_count = nspecs;
+            o.schema_mode = CP_SCHEMA_EXPECTED;
+        }
+        outcome x;
+        size_t before = cp_testing_json_walks;
+        json_whole((const char *)doc.data, doc.len, &o, &x);
+        walks[m] = cp_testing_json_walks - before;
+        CHECK(x.rc == CP_OK && (m == 1 || (x.out.len == base.out.len && memcmp(x.out.data, base.out.data, x.out.len) == 0)));
+        cp_buf_free(&x.out);
+    }
+    CHECK(walks[1] > 4 && walks[2] == walks[1] && walks[0] == 2 * walks[1]);
     for (int mode = 0; mode < 5; mode++) {
         cp_options o = infer;
         outcome own, *w = &base;

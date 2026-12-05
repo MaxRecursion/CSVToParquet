@@ -417,10 +417,6 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub(crate) fn line_of(bytes: &[u8], offset: usize) -> usize {
-    1 + bytes[..offset.min(bytes.len())].iter().filter(|&&b| b == b'\n').count()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,7 +477,7 @@ mod tests {
     #[test]
     fn structural_index_parses_like_the_scalar_parser() {
         let alphabet = b"ab,,;\t\"\"\"\n\n\r 1";
-        let delimiters = [b',', b';', b'\t'];
+        let delimiters = b",;\t";
         let mut x = 0x2545_F491_4F6C_DD1Du64;
         let mut next = move || {
             x ^= x << 13;

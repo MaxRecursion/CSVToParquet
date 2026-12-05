@@ -40,6 +40,15 @@ typedef struct cp_error {
 #define CP_PRINTF(f, a)
 #endif
 
+/* A small helper on a hot path that has several callers, where a compiler's own heuristics would stop inlining it. */
+#if defined(__GNUC__) || defined(__clang__)
+#define CP_ALWAYS_INLINE static inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#define CP_ALWAYS_INLINE static __forceinline
+#else
+#define CP_ALWAYS_INLINE static inline
+#endif
+
 /* Each keeps the first error: they do nothing once e->code != CP_OK. */
 void cp_fail(cp_error *e, int code, const char *fmt, ...) CP_PRINTF(3, 4);
 void cp_fail_text(cp_error *e, int code, const char *text, size_t n);
@@ -312,6 +321,63 @@ int cp_write_footer_tree(cp_buf *out, const cp_schema_elem *elems, size_t nelems
                          size_t nleaves, const cp_rowgroup_meta *groups, size_t ngroups, int64_t rows);
 
 /* ---------------------------------------------------------------------------------------------------------------
+ * Atomics for state a driver shares with its tasks, and bit tricks for the structural scans.
+ * ------------------------------------------------------------------------------------------------------------- */
+#if defined(__GNUC__) || defined(__clang__)
+#define LOAD_SIZE(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define STORE_SIZE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define LOAD_INT(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define STORE_INT(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#else
+#define LOAD_SIZE(p) (*(volatile size_t *)(p))
+#define STORE_SIZE(p, v) (*(volatile size_t *)(p) = (v))
+#define LOAD_INT(p) (*(volatile int *)(p))
+#define STORE_INT(p, v) (*(volatile int *)(p) = (v))
+#endif
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
+
+static inline unsigned ctz64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned)__builtin_ctzll(x);
+#elif defined(_MSC_VER) && defined(_M_X64)
+    unsigned long i;
+    _BitScanForward64(&i, x);
+    return (unsigned)i;
+#else
+    unsigned n = 0;
+    while (!(x & 1u)) {
+        x >>= 1;
+        n++;
+    }
+    return n;
+#endif
+}
+
+static inline unsigned popcount64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned)__builtin_popcountll(x);
+#else
+    x = x - ((x >> 1) & 0x5555555555555555ull);
+    x = (x & 0x3333333333333333ull) + ((x >> 2) & 0x3333333333333333ull);
+    return (unsigned)((((x + (x >> 4)) & 0x0F0F0F0F0F0F0F0Full) * 0x0101010101010101ull) >> 56);
+#endif
+}
+
+/* Bit i set when an odd number of bits at or below i are set. */
+static inline uint64_t prefix_xor(uint64_t x) {
+    x ^= x << 1;
+    x ^= x << 2;
+    x ^= x << 4;
+    x ^= x << 8;
+    x ^= x << 16;
+    x ^= x << 32;
+    return x;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------
  * The shared worker pool (threads.c).
  * ------------------------------------------------------------------------------------------------------------- */
 typedef struct cp_cancel {
@@ -320,7 +386,6 @@ typedef struct cp_cancel {
     volatile int cancelled;
 } cp_cancel;
 
-int cp_cpu_count(void);
 uint64_t cp_now_ms(void);
 /* Calls the host's cancellation callback; only the calling thread of a conversion may. */
 int cp_poll_cancel(cp_cancel *c);
@@ -347,22 +412,63 @@ size_t cp_job_outstanding_locked(const cp_job *job);
 /* With the pool lock held: sleeps until one of the job's tasks finishes, or `ms` pass. */
 void cp_job_wait_locked(cp_job *job, unsigned ms);
 
-/* Shared by the CSV and JSON entry points (csv.c). */
-int cp_validate_options(const cp_options *o, int json, cp_error *err); /* 0, or -1 with err set */
-void cp_set_message(char *message, size_t cap, const char *text, size_t n); /* NUL-terminated, cut at a character */
-
-/* Every session starts with its format, so that the cp_session_* entry points (csv.c) can tell CSV from JSON. */
+/* ---------------------------------------------------------------------------------------------------------------
+ * Sessions (session.c). Every format's session starts with this head, so that the cp_session_* entry points can tell
+ * the formats apart, and shares this plumbing. The driver is the thread calling cp_session_*; tasks run on the pool.
+ * ------------------------------------------------------------------------------------------------------------- */
 typedef struct cp_session_head {
     int32_t format; /* CP_FORMAT_* */
+    /* the input as of the latest call (driver only) */
+    const uint8_t *data;
+    size_t avail;
+    int final; /* the latest call is cp_session_finish: the input is complete */
+    /* the host of the current call (driver only) */
+    const cp_host *host;
+    cp_cancel cancel;
+    uint64_t last_poll;
+    /* the pool */
+    cp_job *job;
+    int abort;             /* atomic: cancelled, or failed for an internal reason */
+    int internal;          /* pool lock */
+    cp_error internal_err; /* pool lock */
+    /* output (driver only) */
+    uint64_t written;
+    int magic; /* "PAR1" is written */
+    cp_rowgroup_meta *meta_groups;
+    size_t nmeta, meta_cap;
+    int64_t total_rows;
+    int status;   /* CP_OK until the session fails; a failed session stays failed */
+    int finished; /* cp_session_finish returned */
+    cp_error failure;
 } cp_session_head;
 
-/* JSON sessions (json.c); `hint` is the expected input length when the options give none (0: unknown). */
+/* Each format's session (csv.c, json.c). `hint` is the expected input length when the options give none (0: unknown).
+   feed and finish run once the call's input and host are current in the head; finish fills `summary`. */
+int cp_csv_open(const cp_options *o, uint64_t hint, cp_session **out, cp_error *err);
+int cp_csv_feed(cp_session *s, cp_error *err);
+int cp_csv_finish(cp_session *s, cp_error *err, cp_buf *summary);
+void cp_csv_close(cp_session *s);
 int cp_json_open(const cp_options *o, uint64_t hint, cp_session **out, cp_error *err);
-int32_t cp_json_feed(cp_session *s, const uint8_t *data, uint64_t length, const cp_host *host, char *message,
-                     size_t message_capacity);
-int32_t cp_json_finish(cp_session *s, const uint8_t *data, uint64_t length, const cp_host *host, char *message,
-                       size_t message_capacity);
+int cp_json_feed(cp_session *s, cp_error *err);
+int cp_json_finish(cp_session *s, cp_error *err, cp_buf *summary);
 void cp_json_close(cp_session *s);
+
+int cp_validate_options(const cp_options *o, int json, cp_error *err);     /* csv.c: 0, or -1 with err set */
+void cp_set_message(char *message, size_t cap, const char *text, size_t n); /* NUL-terminated, cut at a character */
+size_t cp_line_of(const uint8_t *bytes, size_t len, size_t offset);         /* 1 + the line feeds before offset */
+
+void cp_session_poll(cp_session_head *h); /* polls the host for cancellation, at most every 50 ms */
+void cp_session_wait(cp_session_head *h); /* pool lock held: sleeps until a task finishes or 50 ms pass, polling */
+void cp_session_internal(cp_session_head *h, cp_error *e); /* keeps the first internal failure, stops the tasks; takes e */
+void cp_session_oom(cp_session_head *h);
+int cp_session_cancelled(cp_error *err); /* fails with "conversion cancelled" */
+int cp_session_write(cp_session_head *h, const uint8_t *data, size_t n, cp_error *err);
+int cp_session_magic(cp_session_head *h, cp_error *err);   /* "PAR1", once */
+int cp_session_discard(cp_session_head *h, cp_error *err); /* the host drops what was written; so do the counts */
+int cp_session_begin(cp_session_head *h, const char *columns, int64_t rows, cp_error *err); /* the host's begin, if any */
+/* {"rows":R,"rowGroups":G,"columns":C} from the head's counts and `columns` (NUL-terminated) */
+int cp_session_summary(const cp_session_head *h, const cp_buf *columns, cp_buf *summary, cp_error *err);
+void cp_session_free_head(cp_session_head *h);
 
 #ifdef CP_TESTING
 extern size_t cp_testing_chunk_target; /* non-zero: chunk size in bytes, for tests only */
@@ -371,6 +477,7 @@ extern int cp_testing_masks; /* the structural index's mask builder, for tests o
 void cp_testing_parse(const uint8_t *data, size_t len, uint8_t delim, int masks, cp_buf *out);
 extern size_t cp_testing_json_target; /* non-zero: JSON chunk size in bytes */
 extern size_t cp_testing_json_block;  /* non-zero: JSON structural scan block in bytes, a multiple of 64 */
+extern size_t cp_testing_json_walks;  /* JSON chunk walks so far (each one parse of a chunk's records) */
 size_t cp_testing_json_bounds(const uint8_t *data, size_t start, size_t end, size_t target, size_t block, size_t *out,
                               size_t cap);
 #endif

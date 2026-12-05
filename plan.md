@@ -236,6 +236,20 @@ See [native/csv-parquet-c/README.md](native/csv-parquet-c/README.md) and the fol
   - byte-identical C output to the previous release;
   - 210 MB of JSON converted by the time its last byte arrives on a 1 Gbit/s link when its first record's keys were seen before.
 
+### Phase 17: Refactor
+- [x] 17.1 C: the plumbing both session formats duplicated now lives once in `src/session.c`, on a shared session head:
+  - input and host checks, and failure bookkeeping;
+  - cancellation polling, waiting and host writes;
+  - the restart, the summary and the entry points.
+
+  Atomics and bit helpers are defined once in `cp.h`, and file-local helpers are static.
+- [x] 17.2 Rust: one copy of the panic guard, `line_of`, and the session call, failure, cancellation, wait and drop logic, behind a `Driver` trait. The unused `memmap2` dependency is gone, and clippy is clean.
+- [x] 17.3 Both engines: with expected JSON types, one task per chunk infers and builds in a single parse. A misfit re-parses that chunk for inference alone and drops the build. This replaces the strict speculative build, and executes 18% (C) and 31% (Rust) fewer instructions with right expected types. Fields that mix kinds keep `main`'s raw-JSON handling.
+- [x] 17.4 Verified:
+  - byte-identical output to `main` on 140 conversions (seven inputs, two of them with mixed-kind fields; five schema modes; both engines; whole and fed);
+  - C: 1,149,958 checks under ASan and UBSan, clean under TSan; Rust: 38 tests; .NET: 248 tests;
+  - C and Rust agree on 1,800 random documents fed in pieces and 800 converted whole, and 1.9 million fuzzed JSON inputs pass.
+
 ## 6. Large-file safeguards
 
 - [x] S1: Body size limit lifted per request via `IHttpMaxRequestBodySizeFeature`, before the body is read (Phase 4). Implemented by task 4.2.

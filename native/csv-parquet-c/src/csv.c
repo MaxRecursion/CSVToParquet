@@ -200,44 +200,6 @@ static int next_record_scalar(parser *ps, fields *f, size_t *at, const char **wh
  * the index restarts after it. The masks are built with AVX2 when the CPU has it, else SSE2; other architectures parse
  * with next_record_scalar alone.
  * ------------------------------------------------------------------------------------------------------------- */
-static inline unsigned ctz64(uint64_t x) {
-#if defined(__GNUC__) || defined(__clang__)
-    return (unsigned)__builtin_ctzll(x);
-#elif defined(_MSC_VER) && defined(_M_X64)
-    unsigned long i;
-    _BitScanForward64(&i, x);
-    return (unsigned)i;
-#else
-    unsigned n = 0;
-    while (!(x & 1u)) {
-        x >>= 1;
-        n++;
-    }
-    return n;
-#endif
-}
-
-static inline unsigned popcount64(uint64_t x) {
-#if defined(__GNUC__) || defined(__clang__)
-    return (unsigned)__builtin_popcountll(x);
-#else
-    x = x - ((x >> 1) & 0x5555555555555555ull);
-    x = (x & 0x3333333333333333ull) + ((x >> 2) & 0x3333333333333333ull);
-    return (unsigned)((((x + (x >> 4)) & 0x0F0F0F0F0F0F0F0Full) * 0x0101010101010101ull) >> 56);
-#endif
-}
-
-/* Bit i set when an odd number of bits at or below i are set. */
-static inline uint64_t prefix_xor(uint64_t x) {
-    x ^= x << 1;
-    x ^= x << 2;
-    x ^= x << 4;
-    x ^= x << 8;
-    x ^= x << 16;
-    x ^= x << 32;
-    return x;
-}
-
 #ifdef CP_TESTING
 /* The reference the tests compare the vector versions with. */
 static void masks_scalar(const uint8_t *p, uint8_t delim, uint64_t *quotes, uint64_t *seps) {
@@ -503,13 +465,6 @@ static const uint8_t *unescape(const field *x, cp_buf *scratch, size_t *n) {
     return scratch->data;
 }
 
-static size_t line_of(const uint8_t *bytes, size_t len, size_t offset) {
-    size_t line = 1;
-    if (offset > len) offset = len;
-    for (size_t i = 0; i < offset; i++) line += bytes[i] == '\n';
-    return line;
-}
-
 /* Quote characters and line feeds in p[0, n): sixteen bytes at a time with SSE2, else eight at a time. */
 static void count_marks(const uint8_t *p, size_t n, size_t *quotes, size_t *lines) {
     size_t q = 0, l = 0, i = 0;
@@ -567,16 +522,6 @@ static int ascii_ieq(const char *a, const char *b) {
     }
 }
 
-void cp_set_message(char *message, size_t cap, const char *text, size_t n) {
-    if (!message || cap == 0) return;
-    size_t k = n < cap - 1 ? n : cap - 1;
-    /* do not split a UTF-8 sequence */
-    while (k > 0 && k < n && ((unsigned char)text[k] & 0xC0) == 0x80) k--;
-    memcpy(message, text, k);
-    message[k] = 0;
-}
-
-
 /* ---------------------------------------------------------------------------------------------------------------
  * Conversion state
  * ------------------------------------------------------------------------------------------------------------- */
@@ -619,7 +564,7 @@ enum { MODE_INFER = 0, MODE_EXACT, MODE_EXPECTED };
 enum { BUILD_NONE = 0, BUILD_FEED, BUILD_AFTER }; /* inference only; building while the input arrives; after inference */
 
 struct cp_session {
-    cp_session_head head; /* first: CP_FORMAT_CSV */
+    cp_session_head head; /* first: CP_FORMAT_CSV, the input, the host, output and failure */
     /* options */
     uint8_t delim;
     uint8_t cls[256];
@@ -630,11 +575,6 @@ struct cp_session {
     cp_column_spec *specs;  /* copied; names point into spec_text */
     size_t nspecs;
     char *spec_text;
-
-    /* the input as of the latest call (driver only) */
-    const uint8_t *data;
-    size_t avail;
-    int final;
 
     /* the header (driver only) */
     int header_done;
@@ -682,48 +622,17 @@ struct cp_session {
     size_t ngroups, groups_cap, group_head;
     size_t pending_bytes;  /* queued chunks not placed yet */
     size_t closed_bytes;   /* chunks of closed groups not written yet */
-    int magic_written;
 
     /* the pool */
-    cp_job *job;
     int workers;            /* pool workers: encoder slots and inference states */
     cp_encoder *encoders;   /* one per worker, created on first use */
     cp_infer *worker_infer; /* workers x infer_stride */
     size_t infer_stride;    /* width rounded up to whole cache lines, so workers never share one */
-    int abort;              /* atomic: cancelled, or failed for an internal reason */
     size_t utf8_index;      /* atomic: earliest chunk with invalid UTF-8, SIZE_MAX if none */
     size_t data_index;      /* atomic: earliest chunk with a data error, SIZE_MAX if none */
-    cp_error utf8_err, data_err, internal_err; /* pool lock */
-    int internal;                              /* pool lock */
-
-    /* the host of the current call (driver only) */
-    const cp_host *host;
-    cp_cancel cancel;
-    uint64_t last_poll;
-
-    /* output (driver only) */
-    uint64_t written;
-    cp_rowgroup_meta *meta_groups;
-    size_t nmeta, meta_cap;
-    int64_t total_rows;
-
-    int status;   /* CP_OK until the session fails; a failed session stays failed */
-    int finished; /* cp_session_finish returned */
-    cp_error failure;
+    cp_error utf8_err, data_err; /* pool lock */
 };
 typedef struct cp_session conv;
-
-#if defined(__GNUC__) || defined(__clang__)
-#define LOAD_SIZE(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
-#define STORE_SIZE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
-#define LOAD_INT(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
-#define STORE_INT(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
-#else
-#define LOAD_SIZE(p) (*(volatile size_t *)(p))
-#define STORE_SIZE(p, v) (*(volatile size_t *)(p) = (v))
-#define LOAD_INT(p) (*(volatile int *)(p))
-#define STORE_INT(p, v) (*(volatile int *)(p) = (v))
-#endif
 
 static size_t chunk_len(const chunk *k) { return k->end - k->start; }
 
@@ -763,25 +672,6 @@ static void record_error(size_t *index, cp_error *slot, size_t k, cp_error *e) {
     }
     cp_pool_unlock();
     cp_error_free(e);
-}
-
-/* Keeps the first internal failure and stops the tasks; e is taken either way. */
-static void record_internal(conv *c, cp_error *e) {
-    if (e->code == CP_OK) cp_fail(e, CP_INTERNAL, "internal error");
-    cp_pool_lock();
-    if (!c->internal) {
-        c->internal = 1;
-        cp_error_move(&c->internal_err, e);
-    }
-    STORE_INT(&c->abort, 1);
-    cp_pool_unlock();
-    cp_error_free(e);
-}
-
-static void record_oom(conv *c) {
-    cp_error e = CP_ERROR_INIT;
-    CP_OOM(&e);
-    record_internal(c, &e);
 }
 
 /* ---------------------------------------------------------------------------------------------------------------
@@ -851,7 +741,7 @@ static int infer_chunk(conv *c, chunk *k, int worker, cp_error *err) {
         }
         if (status != CP_OK) break;
         rows++;
-        if ((rows & 16383) == 0 && LOAD_INT(&c->abort)) {
+        if ((rows & 16383) == 0 && LOAD_INT(&c->head.abort)) {
             status = CP_CANCELLED;
             break;
         }
@@ -1014,7 +904,7 @@ static int parse_chunk(conv *c, chunk *k, int worker, int observe, int *misfit, 
         if (status != CP_OK) break;
         rows++;
         /* a guess that died elsewhere does not stop the chunk: its values must all be observed */
-        if ((rows & 16383) == 0 && (LOAD_INT(&c->abort) || LOAD_SIZE(&c->data_index) < k->index))
+        if ((rows & 16383) == 0 && (LOAD_INT(&c->head.abort) || LOAD_SIZE(&c->data_index) < k->index))
             status = CP_CANCELLED;
     }
     free(f.v);
@@ -1036,7 +926,7 @@ static void chunk_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
     chunk *k = (chunk *)(uintptr_t)arg;
     int built = 0, kind = k->kind;
     cp_error e = CP_ERROR_INIT;
-    if (!LOAD_INT(&c->abort) && LOAD_SIZE(&c->utf8_index) > k->index) {
+    if (!LOAD_INT(&c->head.abort) && LOAD_SIZE(&c->utf8_index) > k->index) {
         int rc = CP_OK, checked = 1;
         if (kind != TASK_BUILD) { /* a build after inference runs on chunks already checked */
             size_t n = chunk_len(k), valid = cp_utf8_valid_prefix(k->ptr, n);
@@ -1065,7 +955,7 @@ static void chunk_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
                 }
             }
             if (rc == CP_INVALID_INPUT) record_error(&c->data_index, &c->data_err, k->index, &e);
-            else if (rc == CP_INTERNAL) record_internal(c, &e);
+            else if (rc == CP_INTERNAL) cp_session_internal(&c->head, &e);
         }
     }
     cp_error_free(&e);
@@ -1163,7 +1053,7 @@ static int encode_column(conv *c, rgroup *g, size_t j, int worker, cp_error *err
         size_t row0 = s * per, nrows = g->rows - row0 < per ? g->rows - row0 : per;
         cp_chunk_meta *m = &g->meta[j * g->nsub + s];
         starts[s] = g->out[j].len;
-        if (LOAD_INT(&c->abort) || LOAD_INT(&c->drop_build)) {
+        if (LOAD_INT(&c->head.abort) || LOAD_INT(&c->drop_build)) {
             status = CP_CANCELLED;
             break;
         }
@@ -1189,10 +1079,10 @@ static void encode_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
     cp_pool_lock();
     size_t j = g->next_column++;
     cp_pool_unlock();
-    if (!LOAD_INT(&c->abort) && !LOAD_INT(&c->drop_build)) {
+    if (!LOAD_INT(&c->head.abort) && !LOAD_INT(&c->drop_build)) {
         cp_error e = CP_ERROR_INIT;
         int rc = encode_column(c, g, j, worker, &e);
-        if (rc != CP_OK && rc != CP_CANCELLED) record_internal(c, &e);
+        if (rc != CP_OK && rc != CP_CANCELLED) cp_session_internal(&c->head, &e);
         cp_error_free(&e);
     }
     cp_pool_lock();
@@ -1207,22 +1097,6 @@ static void encode_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
 #define KEY_CHUNK(index) (((uint64_t)(index) << 1) | 1u) /* a row group's encoding before later chunks' parsing */
 #define KEY_ENCODE(first) ((uint64_t)(first) << 1)
 
-static void poll_cancel(conv *c) {
-    uint64_t now = cp_now_ms();
-    if (now - c->last_poll >= 50) {
-        c->last_poll = now;
-        if (cp_poll_cancel(&c->cancel)) STORE_INT(&c->abort, 1);
-    }
-}
-
-/* Sleeps until a task of this conversion finishes or 50 ms pass, polling the host for cancellation. Pool lock held. */
-static void wait_some(conv *c) {
-    cp_job_wait_locked(c->job, 50);
-    cp_pool_unlock();
-    poll_cancel(c);
-    cp_pool_lock();
-}
-
 static int chunk_done(const chunk *k, int *built) {
     cp_pool_lock();
     int done = k->done;
@@ -1231,30 +1105,14 @@ static int chunk_done(const chunk *k, int *built) {
     return done;
 }
 
-static int host_write(conv *c, const uint8_t *data, size_t n, cp_error *err) {
-    if (c->host->write(c->host->context, data, n) != 0) {
-        cp_fail(err, CP_INTERNAL, "the host could not write the Parquet output");
-        return CP_INTERNAL;
-    }
-    c->written += n;
-    return CP_OK;
-}
-
-static int write_magic(conv *c, cp_error *err) {
-    if (c->magic_written) return CP_OK;
-    int rc = host_write(c, (const uint8_t *)"PAR1", 4, err);
-    if (rc == CP_OK) c->magic_written = 1;
-    return rc;
-}
-
 /* The outcome once the tasks have settled: an internal failure, cancellation, invalid UTF-8, then data errors. */
 static int task_failure(conv *c, cp_error *err) {
     int rc = CP_OK;
     cp_pool_lock();
-    if (c->internal) {
-        cp_error_copy(err, &c->internal_err);
+    if (c->head.internal) {
+        cp_error_copy(err, &c->head.internal_err);
         rc = err->code != CP_OK ? err->code : CP_INTERNAL;
-    } else if (LOAD_INT(&c->abort)) {
+    } else if (LOAD_INT(&c->head.abort)) {
         rc = CP_CANCELLED;
     } else if (LOAD_SIZE(&c->utf8_index) != SIZE_MAX) {
         cp_error_copy(err, &c->utf8_err);
@@ -1308,7 +1166,7 @@ static int close_group(conv *c) {
     g->encode_left = c->ncols;
     cp_pool_unlock();
     for (size_t j = 0; j < c->ncols; j++) {
-        if (cp_job_submit(c->job, KEY_ENCODE(g->first), encode_task, (uint64_t)(uintptr_t)g) != 0) {
+        if (cp_job_submit(c->head.job, KEY_ENCODE(g->first), encode_task, (uint64_t)(uintptr_t)g) != 0) {
             cp_pool_lock();
             g->encode_left -= c->ncols - j; /* the ones never queued */
             if (g->encode_left == 0) g->done = 1;
@@ -1348,21 +1206,21 @@ static int assign_chunks(conv *c, int *progress) {
 /* Writes the sub-groups of g in order, column chunk by column chunk, and records their metadata. */
 static int write_row_group(conv *c, rgroup *g, cp_error *err) {
     if (g->nsub == 0) return CP_OK;
-    int rc = write_magic(c, err);
+    int rc = cp_session_magic(&c->head, err);
     if (rc != CP_OK) return rc;
-    cp_rowgroup_meta *grown = (cp_rowgroup_meta *)cp_grow_array(c->meta_groups, &c->meta_cap, c->nmeta + g->nsub,
+    cp_rowgroup_meta *grown = (cp_rowgroup_meta *)cp_grow_array(c->head.meta_groups, &c->head.meta_cap, c->head.nmeta + g->nsub,
                                                                 sizeof(cp_rowgroup_meta));
     if (!grown) {
         CP_OOM(err);
         return CP_INTERNAL;
     }
-    c->meta_groups = grown;
+    c->head.meta_groups = grown;
     size_t per = (size_t)c->max_rows;
     for (size_t s = 0; s < g->nsub; s++) {
         cp_rowgroup_meta rg;
         memset(&rg, 0, sizeof rg);
         rg.rows = (int64_t)(g->rows - s * per < per ? g->rows - s * per : per);
-        rg.offset = (int64_t)c->written;
+        rg.offset = (int64_t)c->head.written;
         rg.columns = (cp_chunk_meta *)calloc(c->ncols ? c->ncols : 1, sizeof(cp_chunk_meta));
         if (!rg.columns) {
             CP_OOM(err);
@@ -1371,19 +1229,19 @@ static int write_row_group(conv *c, rgroup *g, cp_error *err) {
         for (size_t j = 0; j < c->ncols; j++) {
             size_t a = g->sub_start[j * (g->nsub + 1) + s], b = g->sub_start[j * (g->nsub + 1) + s + 1];
             cp_chunk_meta m = g->meta[j * g->nsub + s];
-            int64_t shift = (int64_t)c->written - (int64_t)a;
+            int64_t shift = (int64_t)c->head.written - (int64_t)a;
             if (m.dictionary_offset >= 0) m.dictionary_offset += shift;
             m.data_offset += shift;
             rg.columns[j] = m;
             rg.compressed += m.compressed;
             rg.uncompressed += m.uncompressed;
-            if (b > a && host_write(c, g->out[j].data + a, b - a, err) != CP_OK) {
+            if (b > a && cp_session_write(&c->head, g->out[j].data + a, b - a, err) != CP_OK) {
                 free(rg.columns);
                 return CP_INTERNAL;
             }
         }
-        c->meta_groups[c->nmeta++] = rg;
-        c->total_rows += rg.rows;
+        c->head.meta_groups[c->head.nmeta++] = rg;
+        c->head.total_rows += rg.rows;
     }
     return CP_OK;
 }
@@ -1395,7 +1253,7 @@ static int write_groups(conv *c, int *progress, cp_error *err) {
         cp_pool_lock();
         int done = g->done;
         cp_pool_unlock();
-        if (!done || LOAD_INT(&c->abort)) break; /* after a failed encode, the group is incomplete */
+        if (!done || LOAD_INT(&c->head.abort)) break; /* after a failed encode, the group is incomplete */
         int rc = write_row_group(c, g, err);
         c->closed_bytes -= g->bytes;
         free_group(c, g);
@@ -1422,12 +1280,12 @@ static int queue_chunks(conv *c, int *progress) {
                                               : TASK_INFER;
         c->next_queue++;
         *progress = 1;
-        if (cp_job_submit(c->job, KEY_CHUNK(k->index), chunk_task, (uint64_t)(uintptr_t)k) != 0) {
+        if (cp_job_submit(c->head.job, KEY_CHUNK(k->index), chunk_task, (uint64_t)(uintptr_t)k) != 0) {
             cp_pool_lock();
             k->done = 1;
             c->chunks_done++;
             cp_pool_unlock();
-            record_oom(c);
+            cp_session_oom(&c->head);
             return CP_INTERNAL;
         }
     }
@@ -1441,7 +1299,7 @@ static int stop_building(conv *c, int discard, cp_error *err) {
     cp_pool_lock();
     c->buried = 1;
     for (size_t i = c->group_head; i < c->ngroups; i++) {
-        while (c->groups[i]->encode_left > 0) wait_some(c);
+        while (c->groups[i]->encode_left > 0) cp_session_wait(&c->head);
     }
     cp_pool_unlock();
     STORE_INT(&c->drop_build, 0);
@@ -1462,17 +1320,7 @@ static int stop_building(conv *c, int discard, cp_error *err) {
     }
     c->building = BUILD_NONE;
     c->pending_bytes = c->closed_bytes = 0;
-    if (!discard) return CP_OK;
-    if (c->written > 0 && c->host->write(c->host->context, NULL, 0) != 0) {
-        cp_fail(err, CP_INTERNAL, "the host could not write the Parquet output");
-        return CP_INTERNAL;
-    }
-    c->written = 0;
-    c->magic_written = 0;
-    for (size_t g = 0; g < c->nmeta; g++) free(c->meta_groups[g].columns);
-    c->nmeta = 0;
-    c->total_rows = 0;
-    return CP_OK;
+    return discard ? cp_session_discard(&c->head, err) : CP_OK;
 }
 
 /* Invalid UTF-8 is the final error once every chunk before it is done: nothing can outrank it any more. */
@@ -1491,28 +1339,28 @@ static int drive(conv *c, int until, cp_error *err) {
     for (;;) {
         int progress = 0, rc = CP_OK;
         cp_pool_lock();
-        size_t outstanding = cp_job_outstanding_locked(c->job);
+        size_t outstanding = cp_job_outstanding_locked(c->head.job);
         cp_pool_unlock();
-        poll_cancel(c);
-        if (LOAD_INT(&c->abort)) return task_failure(c, err);
+        cp_session_poll(&c->head);
+        if (LOAD_INT(&c->head.abort)) return task_failure(c, err);
         if (c->building == BUILD_FEED) {
             if (LOAD_INT(&c->guess_dead)) rc = stop_building(c, 1, err);
             else if (LOAD_SIZE(&c->utf8_index) != SIZE_MAX || LOAD_SIZE(&c->data_index) != SIZE_MAX)
                 rc = stop_building(c, 0, err); /* the conversion fails: only the earliest error matters now */
             if (rc != CP_OK) {
-                STORE_INT(&c->abort, 1);
+                STORE_INT(&c->head.abort, 1);
                 return rc;
             }
         }
         if (queue_chunks(c, &progress) != CP_OK) return task_failure(c, err);
         if (c->building != BUILD_NONE) {
             if (assign_chunks(c, &progress) != 0) {
-                record_oom(c);
+                cp_session_oom(&c->head);
                 return task_failure(c, err);
             }
             rc = write_groups(c, &progress, err);
             if (rc != CP_OK) {
-                STORE_INT(&c->abort, 1);
+                STORE_INT(&c->head.abort, 1);
                 return rc;
             }
         }
@@ -1530,13 +1378,13 @@ static int drive(conv *c, int until, cp_error *err) {
         }
         if (!progress) {
             cp_pool_lock();
-            size_t now = cp_job_outstanding_locked(c->job);
-            if (now == outstanding && now > 0) wait_some(c); /* no task finished since the checks above */
+            size_t now = cp_job_outstanding_locked(c->head.job);
+            if (now == outstanding && now > 0) cp_session_wait(&c->head); /* no task finished since the checks above */
             cp_pool_unlock();
             if (now == 0 && outstanding == 0) { /* nothing running and nothing to do: never expected */
                 cp_error e = CP_ERROR_INIT;
                 cp_fail(&e, CP_INTERNAL, "internal error: the conversion stalled");
-                record_internal(c, &e);
+                cp_session_internal(&c->head, &e);
                 return task_failure(c, err);
             }
         }
@@ -1623,9 +1471,9 @@ static int is_space(uint8_t ch) { return ch == ' ' || ch == '\t' || ch == '\n' |
 /* Reads the header once its record is complete; until then returns CP_OK with header_done unset. The scans resume
    where the previous call stopped. */
 static int read_header(conv *c, cp_error *err) {
-    const uint8_t *d = c->data;
-    size_t len = c->avail;
-    if (!c->final && len < 3) return CP_OK;
+    const uint8_t *d = c->head.data;
+    size_t len = c->head.avail;
+    if (!c->head.final && len < 3) return CP_OK;
     if (len >= 2 && ((d[0] == 0xFF && d[1] == 0xFE) || (d[0] == 0xFE && d[1] == 0xFF))) {
         cp_fail(err, CP_INVALID_INPUT, "the CSV is UTF-16 (\"Unicode Text\"); save it as CSV UTF-8");
         return CP_INVALID_INPUT;
@@ -1638,7 +1486,7 @@ static int read_header(conv *c, cp_error *err) {
         else c->nonblank = 1;
     }
     if (!c->nonblank) {
-        if (!c->final) return CP_OK;
+        if (!c->head.final) return CP_OK;
         cp_fail(err, CP_INVALID_INPUT, "the upload is empty");
         return CP_INVALID_INPUT;
     }
@@ -1649,7 +1497,7 @@ static int read_header(conv *c, cp_error *err) {
     while (!c->head_started && i < n) {
         if (t[i] == '\n') i++;
         else if (t[i] == '\r' && i + 1 < n && t[i + 1] == '\n') i += 2;
-        else if (t[i] == '\r' && i + 1 == n && !c->final) break; /* a CR LF may be arriving */
+        else if (t[i] == '\r' && i + 1 == n && !c->head.final) break; /* a CR LF may be arriving */
         else c->head_started = 1;
     }
     if (c->head_started) {
@@ -1665,7 +1513,7 @@ static int read_header(conv *c, cp_error *err) {
         c->head_odd = odd;
     }
     c->head_scan = i;
-    if (c->head_end == SIZE_MAX && !c->final) return CP_OK;
+    if (c->head_end == SIZE_MAX && !c->head.final) return CP_OK;
     size_t end = c->head_end == SIZE_MAX ? n : c->head_end;
 
     parser ps = {t, end, 0, c->delim, c->cls, NULL, 0, 0, 0, 0};
@@ -1681,7 +1529,7 @@ static int read_header(conv *c, cp_error *err) {
     }
     if (got < 0) {
         free(f.v);
-        cp_fail(err, CP_INVALID_INPUT, "CSV syntax error on line %zu (byte %zu): %s", line_of(t, n, at), at, why);
+        cp_fail(err, CP_INVALID_INPUT, "CSV syntax error on line %zu (byte %zu): %s", cp_line_of(t, n, at), at, why);
         return CP_INVALID_INPUT;
     }
     c->width = f.n;
@@ -1751,7 +1599,7 @@ static int read_header(conv *c, cp_error *err) {
     cp_buf_free(&scratch);
     if (status != CP_OK) return status;
     c->body_start = c->skip + ps.pos;
-    c->body_line = line_of(t, n, ps.pos);
+    c->body_line = cp_line_of(t, n, ps.pos);
     c->cut_line = c->body_line;
     status = setup_columns(c, err);
     if (status != CP_OK) return status;
@@ -1764,9 +1612,9 @@ static void count_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
     (void)job;
     (void)worker;
     conv *c = (conv *)ctx;
-    size_t b = (size_t)arg, start = b * c->block, body_len = c->avail - c->body_start;
+    size_t b = (size_t)arg, start = b * c->block, body_len = c->head.avail - c->body_start;
     size_t n = body_len - start < c->block ? body_len - start : c->block, q, l;
-    count_marks(c->data + c->body_start + start, n, &q, &l);
+    count_marks(c->head.data + c->body_start + start, n, &q, &l);
     cp_pool_lock();
     c->cum_quotes[b + 1] = q; /* this block's counts; the driver sums them once all are in */
     c->cum_lines[b + 1] = l;
@@ -1777,8 +1625,8 @@ static void count_task(cp_job *job, void *ctx, uint64_t arg, int worker) {
 /* Counts the quotes and line feeds of the blocks whose bytes have all arrived (every block once the input is
    complete), in parallel when there are many. */
 static int count_blocks(conv *c) {
-    size_t body_len = c->avail - c->body_start, B = c->block;
-    size_t ready = c->final ? (body_len + B - 1) / B : body_len / B, first = c->counted;
+    size_t body_len = c->head.avail - c->body_start, B = c->block;
+    size_t ready = c->head.final ? (body_len + B - 1) / B : body_len / B, first = c->counted;
     if (ready <= first) return CP_OK;
     if (ready + 1 > c->blocks_cap) {
         size_t cap = c->blocks_cap;
@@ -1791,23 +1639,23 @@ static int count_blocks(conv *c) {
         c->cum_lines = l;
         c->blocks_cap = cap;
     }
-    if (ready - first >= 16 && cp_job_workers(c->job) > 1) {
+    if (ready - first >= 16 && cp_job_workers(c->head.job) > 1) {
         cp_pool_lock();
         c->count_left = ready - first;
         cp_pool_unlock();
         for (size_t b = first; b < ready; b++) {
-            if (cp_job_submit(c->job, KEY_COUNT, count_task, b) != 0) {
-                for (size_t r = b; r < ready; r++) count_task(c->job, c, r, 0); /* the rest, here */
+            if (cp_job_submit(c->head.job, KEY_COUNT, count_task, b) != 0) {
+                for (size_t r = b; r < ready; r++) count_task(c->head.job, c, r, 0); /* the rest, here */
                 break;
             }
         }
         cp_pool_lock();
-        while (c->count_left > 0) wait_some(c);
+        while (c->count_left > 0) cp_session_wait(&c->head);
         cp_pool_unlock();
     } else {
         for (size_t b = first; b < ready; b++) {
             size_t start = b * B, n = body_len - start < B ? body_len - start : B;
-            count_marks(c->data + c->body_start + start, n, &c->cum_quotes[b + 1], &c->cum_lines[b + 1]);
+            count_marks(c->head.data + c->body_start + start, n, &c->cum_quotes[b + 1], &c->cum_lines[b + 1]);
         }
     }
     if (first == 0) c->cum_quotes[0] = c->cum_lines[0] = 0;
@@ -1830,7 +1678,7 @@ static int add_chunk(conv *c, size_t start, size_t end, size_t line) {
     k->index = c->nchunks;
     k->start = start;
     k->end = end;
-    k->ptr = c->data + c->body_start + start;
+    k->ptr = c->head.data + c->body_start + start;
     k->line = line;
     c->chunks[c->nchunks++] = k;
     return 0;
@@ -1840,8 +1688,8 @@ static int add_chunk(conv *c, size_t start, size_t end, size_t line) {
    preceded by an even number of quotes, unless an earlier chunk already reaches past b * block. The cuts depend only
    on the bytes, never on how they arrived. */
 static int cut_chunks(conv *c) {
-    size_t body_len = c->avail - c->body_start, B = c->block;
-    const uint8_t *body = c->data + c->body_start;
+    size_t body_len = c->head.avail - c->body_start, B = c->block;
+    const uint8_t *body = c->head.data + c->body_start;
     while (!c->cut_done) {
         size_t b = c->next_block, pos = b * B;
         if (b > c->counted || pos >= body_len) break; /* the counts before b are needed; or there is no such block */
@@ -1881,7 +1729,7 @@ static int cut_chunks(conv *c) {
         c->next_block = b + 1;
         c->seeking = 0;
     }
-    if (c->final && !c->cut_done) {
+    if (c->head.final && !c->cut_done) {
         if (c->cut < body_len || c->nchunks == 0) { /* the rest; a body without records gets one empty chunk */
             if (add_chunk(c, c->cut, body_len, c->cut_line) != 0) return CP_INTERNAL;
             c->cut = body_len;
@@ -1935,10 +1783,10 @@ static int write_footer(conv *c, cp_error *err) {
         schema_cols[k].type = c->types[k];
         schema_cols[k].physical = cp_physical_of(c->types[k], &schema_cols[k].flba_length);
     }
-    int frc = cp_write_footer(&footer, (const char *const *)c->names, schema_cols, c->ncols, c->meta_groups, c->nmeta,
-                              c->total_rows);
+    int frc = cp_write_footer(&footer, (const char *const *)c->names, schema_cols, c->ncols, c->head.meta_groups, c->head.nmeta,
+                              c->head.total_rows);
     free(schema_cols);
-    int rc = frc != 0 ? CP_INTERNAL : host_write(c, footer.data, footer.len, err);
+    int rc = frc != 0 ? CP_INTERNAL : cp_session_write(&c->head, footer.data, footer.len, err);
     if (frc != 0) CP_OOM(err);
     cp_buf_free(&footer);
     return rc;
@@ -1983,9 +1831,8 @@ static int complete(conv *c, cp_error *err, cp_buf *summary) {
         CP_OOM(err);
         return CP_INTERNAL;
     }
-    if (c->host->begin && c->host->begin(c->host->context, (const char *)columns.data, rows) != 0) {
+    if (cp_session_begin(&c->head, (const char *)columns.data, rows, err) != CP_OK) {
         cp_buf_free(&columns);
-        cp_fail(err, CP_INTERNAL, "the host stopped the conversion");
         return CP_INTERNAL;
     }
     if (!keep) {
@@ -1999,26 +1846,10 @@ static int complete(conv *c, cp_error *err, cp_buf *summary) {
     }
     rc = drive(c, UNTIL_WRITTEN, err);
     if (rc == CP_OK) rc = task_failure(c, err);
-    if (rc == CP_OK) {
-        if (cp_poll_cancel(&c->cancel)) {
-            cp_fail(err, CP_CANCELLED, "conversion cancelled");
-            rc = CP_CANCELLED;
-        }
-    }
-    if (rc == CP_OK) rc = write_magic(c, err);
+    if (rc == CP_OK && cp_poll_cancel(&c->head.cancel)) rc = cp_session_cancelled(err);
+    if (rc == CP_OK) rc = cp_session_magic(&c->head, err);
     if (rc == CP_OK) rc = write_footer(c, err);
-    if (rc == CP_OK) {
-        char number[96];
-        snprintf(number, sizeof number, "{\"rows\":%lld,\"rowGroups\":%zu,\"columns\":", (long long)c->total_rows,
-                 c->nmeta);
-        cp_buf_put(summary, number, strlen(number));
-        cp_buf_put(summary, columns.data, columns.len - 1);
-        cp_buf_byte(summary, '}');
-        if (summary->failed) {
-            CP_OOM(err);
-            rc = CP_INTERNAL;
-        }
-    }
+    if (rc == CP_OK) rc = cp_session_summary(&c->head, &columns, summary, err);
     cp_buf_free(&columns);
     return rc;
 }
@@ -2086,7 +1917,7 @@ int cp_validate_options(const cp_options *o, int json, cp_error *err) {
     return 0;
 }
 
-static int open_session(const cp_options *o, uint64_t hint, conv **out, cp_error *err) {
+int cp_csv_open(const cp_options *o, uint64_t hint, cp_session **out, cp_error *err) {
     *out = NULL;
     if (cp_validate_options(o, 0, err)) return CP_BAD_OPTIONS;
     conv *c = (conv *)calloc(1, sizeof(conv));
@@ -2106,7 +1937,7 @@ static int open_session(const cp_options *o, uint64_t hint, conv **out, cp_error
     c->next_block = 1;
     STORE_SIZE(&c->utf8_index, (size_t)SIZE_MAX);
     STORE_SIZE(&c->data_index, (size_t)SIZE_MAX);
-    c->last_poll = cp_now_ms();
+    c->head.last_poll = cp_now_ms();
     if (o->schema_count > 0) { /* the caller's schema need not outlive this call */
         size_t n = (size_t)o->schema_count, text = 0;
         for (size_t k = 0; k < n; k++) text += strlen(o->schema[k].name) + 1;
@@ -2129,8 +1960,8 @@ static int open_session(const cp_options *o, uint64_t hint, conv **out, cp_error
         }
         c->nspecs = n;
     }
-    c->job = cp_job_create(c, o->threads);
-    if (!c->job) {
+    c->head.job = cp_job_create(c, o->threads);
+    if (!c->head.job) {
         free(c->specs);
         free(c->spec_text);
         free(c);
@@ -2138,7 +1969,7 @@ static int open_session(const cp_options *o, uint64_t hint, conv **out, cp_error
         return CP_INTERNAL;
     }
     c->workers = cp_pool_workers() > 0 ? cp_pool_workers() : 1;
-    int workers = cp_job_workers(c->job);
+    int workers = cp_job_workers(c->head.job);
     c->block = block_size(workers, o->expected_length > 0 ? (uint64_t)o->expected_length : hint);
     /* enough input in flight that a slow column encode never idles the other workers, little enough to bound memory */
     size_t groups = 4 + (size_t)workers / 4;
@@ -2151,8 +1982,8 @@ static int open_session(const cp_options *o, uint64_t hint, conv **out, cp_error
 }
 
 static void free_session(conv *c) {
-    STORE_INT(&c->abort, 1);
-    cp_job_destroy(c->job); /* first: no task may still be using anything */
+    STORE_INT(&c->head.abort, 1);
+    cp_job_destroy(c->head.job); /* first: no task may still be using anything */
     if (c->groups) {
         for (size_t g = c->group_head; g < c->ngroups; g++) free_group(c, c->groups[g]);
     }
@@ -2180,35 +2011,10 @@ static void free_session(conv *c) {
         for (int k = 0; k < c->workers; k++) cp_encoder_free(&c->encoders[k]);
     }
     free(c->encoders);
-    for (size_t g = 0; g < c->nmeta; g++) free(c->meta_groups[g].columns);
-    free(c->meta_groups);
     cp_error_free(&c->utf8_err);
     cp_error_free(&c->data_err);
-    cp_error_free(&c->internal_err);
-    cp_error_free(&c->failure);
+    cp_session_free_head(&c->head);
     free(c);
-}
-
-/* Checks a call's input and host, and makes them current. */
-static int take_input(conv *c, const uint8_t *data, uint64_t length, const cp_host *host, cp_error *err) {
-    if (host == NULL || host->struct_size < (int32_t)sizeof(cp_host) || host->write == NULL) {
-        cp_fail(err, CP_BAD_OPTIONS, "missing or incompatible host callbacks");
-        return CP_BAD_OPTIONS;
-    }
-    if (length > (uint64_t)SIZE_MAX) {
-        cp_fail(err, CP_INVALID_INPUT, "the upload is too large for this process");
-        return CP_INVALID_INPUT;
-    }
-    if ((length > 0 && data == NULL) || (size_t)length < c->avail) {
-        cp_fail(err, CP_BAD_OPTIONS, "the input must keep every byte passed before");
-        return CP_BAD_OPTIONS;
-    }
-    c->data = data;
-    c->avail = (size_t)length;
-    c->host = host;
-    c->cancel.fn = host->is_cancelled;
-    c->cancel.context = host->context;
-    return CP_OK;
 }
 
 /* Does what the bytes so far allow: the header, then counting and cutting chunks. */
@@ -2224,110 +2030,16 @@ static int take_bytes(conv *c, cp_error *err) {
     return CP_OK;
 }
 
-/* Records a failure: the session stays failed, and its tasks stop. */
-static int fail_session(conv *c, int status, cp_error *err, char *message, size_t cap) {
-    if (err->code == CP_OK) cp_fail(err, status, "conversion failed");
-    c->status = status;
-    cp_error_move(&c->failure, err);
-    STORE_INT(&c->abort, 1);
-    const char *text = cp_error_text(&c->failure);
-    cp_set_message(message, cap, text, strlen(text));
-    return status;
-}
-
-/* A call on a session that cannot take it: NULL, failed, or finished. */
-static int unusable(conv *c, char *message, size_t cap) {
-    const char *text = c == NULL     ? "missing session"
-                       : c->status   ? cp_error_text(&c->failure)
-                                     : "the session is finished";
-    cp_set_message(message, cap, text, strlen(text));
-    return c == NULL ? CP_BAD_OPTIONS : c->status ? c->status : CP_BAD_OPTIONS;
-}
-
-CP_EXPORT int32_t CP_CALL cp_abi_version(void) { return CP_ABI_VERSION; }
-
-CP_EXPORT int32_t CP_CALL cp_configure(int32_t threads) { return cp_pool_configure(threads > 0 ? threads : 0); }
-
-CP_EXPORT int32_t CP_CALL cp_session_open(const cp_options *options, cp_session **session, char *message,
-                                          size_t message_capacity) {
-    cp_error err = CP_ERROR_INIT;
-    if (session == NULL) {
-        cp_set_message(message, message_capacity, "missing session", 15);
-        return CP_BAD_OPTIONS;
-    }
-    int rc;
-    if (options != NULL && options->struct_size >= (int32_t)sizeof(cp_options) && options->format != CP_FORMAT_CSV) {
-        *session = NULL;
-        if (options->format == CP_FORMAT_JSON) rc = cp_json_open(options, 0, session, &err);
-        else cp_fail(&err, rc = CP_BAD_OPTIONS, "unknown input format");
-    } else {
-        rc = open_session(options, 0, session, &err);
-    }
-    if (rc != CP_OK) cp_set_message(message, message_capacity, cp_error_text(&err), strlen(cp_error_text(&err)));
-    else cp_set_message(message, message_capacity, "", 0);
-    cp_error_free(&err);
+int cp_csv_feed(cp_session *c, cp_error *err) {
+    int rc = take_bytes(c, err);
+    if (rc == CP_OK && c->header_done) rc = drive(c, UNTIL_QUEUED, err);
     return rc;
 }
 
-CP_EXPORT int32_t CP_CALL cp_session_feed(cp_session *c, const uint8_t *data, uint64_t length, const cp_host *host,
-                                          char *message, size_t message_capacity) {
-    if (c != NULL && c->head.format == CP_FORMAT_JSON) return cp_json_feed(c, data, length, host, message, message_capacity);
-    if (c == NULL || c->status != CP_OK || c->finished) return unusable(c, message, message_capacity);
-    cp_error err = CP_ERROR_INIT;
-    int rc = take_input(c, data, length, host, &err);
-    if (rc == CP_OK) rc = take_bytes(c, &err);
-    if (rc == CP_OK && c->header_done) rc = drive(c, UNTIL_QUEUED, &err);
-    if (rc != CP_OK) return fail_session(c, rc, &err, message, message_capacity);
-    cp_error_free(&err);
-    cp_set_message(message, message_capacity, "", 0);
-    return CP_OK;
-}
-
-CP_EXPORT int32_t CP_CALL cp_session_finish(cp_session *c, const uint8_t *data, uint64_t length, const cp_host *host,
-                                            char *message, size_t message_capacity) {
-    if (c != NULL && c->head.format == CP_FORMAT_JSON)
-        return cp_json_finish(c, data, length, host, message, message_capacity);
-    if (c == NULL || c->status != CP_OK || c->finished) return unusable(c, message, message_capacity);
-    cp_error err = CP_ERROR_INIT;
-    cp_buf summary = {0};
-    c->final = 1;
-    int rc = take_input(c, data, length, host, &err);
-    if (rc == CP_OK) rc = take_bytes(c, &err);
-    if (rc == CP_OK) rc = complete(c, &err, &summary);
-    c->finished = 1;
-    if (rc != CP_OK) {
-        cp_buf_free(&summary);
-        return fail_session(c, rc, &err, message, message_capacity);
-    }
-    if (summary.len < message_capacity) {
-        cp_set_message(message, message_capacity, (const char *)summary.data, summary.len);
-    } else { /* thousands of columns: leave "columns" out rather than truncate the JSON */
-        char compact[96];
-        int n = snprintf(compact, sizeof compact, "{\"rows\":%lld,\"rowGroups\":%zu}", (long long)c->total_rows,
-                         c->nmeta);
-        cp_set_message(message, message_capacity, compact, n > 0 ? (size_t)n : 0);
-    }
-    cp_buf_free(&summary);
-    cp_error_free(&err);
-    return CP_OK;
-}
-
-CP_EXPORT void CP_CALL cp_session_close(cp_session *c) {
-    if (c && c->head.format == CP_FORMAT_JSON) cp_json_close(c);
-    else if (c) free_session(c);
-}
-
-CP_EXPORT int32_t CP_CALL cp_convert_csv(const uint8_t *data, uint64_t length, const cp_options *options,
-                                         const cp_host *host, char *message, size_t message_capacity) {
-    cp_error err = CP_ERROR_INIT;
-    conv *c = NULL;
-    int rc = open_session(options, length, &c, &err);
-    if (rc != CP_OK) {
-        cp_set_message(message, message_capacity, cp_error_text(&err), strlen(cp_error_text(&err)));
-        cp_error_free(&err);
-        return rc;
-    }
-    rc = cp_session_finish(c, data, length, host, message, message_capacity);
-    free_session(c);
+int cp_csv_finish(cp_session *c, cp_error *err, cp_buf *summary) {
+    int rc = take_bytes(c, err);
+    if (rc == CP_OK) rc = complete(c, err, summary);
     return rc;
 }
+
+void cp_csv_close(cp_session *c) { free_session(c); }

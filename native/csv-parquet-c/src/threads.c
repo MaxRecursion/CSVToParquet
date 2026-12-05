@@ -74,7 +74,7 @@ static uint64_t now_ms(void) {
 /* Each worker's stack: nested JSON recurses once per level (at most 512). */
 #define WORKER_STACK ((size_t)8 << 20)
 
-int cp_cpu_count(void) {
+static int cpu_count(void) {
     long n;
 #if defined(_WIN32)
     n = (long)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
@@ -215,7 +215,7 @@ static void *worker_main(void *p) {
 static void pool_start_locked(void) {
     if (pool_started) return;
     pool_started = 1;
-    int wanted = pool_requested > 0 ? pool_requested : cp_cpu_count();
+    int wanted = pool_requested > 0 ? pool_requested : cpu_count();
     if (wanted > CP_MAX_POOL) wanted = CP_MAX_POOL;
     for (int k = 0; k < wanted; k++) {
 #if defined(_WIN32)
