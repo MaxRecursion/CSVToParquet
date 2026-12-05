@@ -96,6 +96,7 @@ upload ─► chunks at record boundaries ─► check UTF-8, work out the types
 
 - **Every value decides the type.** A column becomes a number, date or timestamp only if every value in the whole file converts to that type without loss; otherwise it stays text. Money becomes an exact `DECIMAL`, and `00501` stays text. See [Exact types](#exact-types).
 - **Small tasks, shared threads.** The work is split into small tasks on one pool of worker threads per engine, one thread per CPU core. All uploads share the pool, and a single large upload uses every core.
+- **One pass with remembered types.** When the types are remembered from an earlier upload, each chunk is parsed once: every value is checked by inference and written to its typed column in the same pass. If a value does not fit the remembered types, that work is dropped and the conversion carries on with inference alone.
 - **The same result however the work is split.** Rows keep their order, and the error reported is the first one in the file, as if the file were read from start to finish.
 - **Bounded memory.** Only a window of chunks is in memory at once: a 500 MB file needs about 130 MB.
 - **It never crashes the server.** Every failure, even running out of memory, comes back as an error code and a message.

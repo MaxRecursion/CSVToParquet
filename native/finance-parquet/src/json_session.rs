@@ -91,13 +91,18 @@ struct Chunk {
     state: Mutex<ChunkState>,
 }
 
+/// A chunk's shape and record count.
+type Inferred = Result<(Node, usize), Fail>;
+/// A chunk's row groups, encoded.
+type Built = Result<Vec<Encoded>, Fail>;
+
 #[derive(Default)]
 struct ChunkState {
     infer_done: bool,
-    infer: Option<Result<(Node, usize), Fail>>,
+    infer: Option<Inferred>,
     build_done: bool,
-    speculative: bool,
-    build: Option<Result<Vec<Encoded>, Fail>>,
+    /// A fused task's dropped build is Stopped, never a JSON error: only builds with settled types report one.
+    build: Option<Built>,
 }
 
 /// What builds use: the types, and the writer factory of the file being written.
@@ -112,7 +117,7 @@ struct Plan {
 /// What the session's tasks share with it.
 struct Shared {
     abort: AtomicBool,
-    /// Speculative builds stop: aborted, a misfit, or what was built is being dropped.
+    /// Builds with expected types stop: aborted, a misfit, or what was built is being dropped.
     spec_stop: AtomicBool,
     misfit: AtomicBool,
     fail_index: AtomicUsize,
@@ -120,6 +125,9 @@ struct Shared {
     events: Events,
     outstanding: AtomicUsize,
     builds: AtomicUsize,
+    /// Tests: walks over a chunk's records so far.
+    #[cfg(test)]
+    walks: AtomicUsize,
 }
 
 impl Shared {
@@ -147,6 +155,12 @@ impl Shared {
     fn record_panic(&self, panic: Box<dyn std::any::Any + Send>) {
         self.record_internal(panic_error(panic));
     }
+
+    /// Tests count the walks over chunks.
+    fn walk(&self) {
+        #[cfg(test)]
+        self.walks.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// A task's result: a JSON error, or stopped (an internal failure is recorded on the way).
@@ -163,40 +177,97 @@ fn settle<T>(sh: &Shared, result: Result<Result<T, JsonError>, Error>) -> Result
     }
 }
 
-fn infer_chunk(sh: &Shared, chunk: &Chunk, array: bool) -> Result<(Node, usize), Fail> {
+fn infer_chunk(sh: &Shared, chunk: &Chunk, array: bool) -> Inferred {
     let stop = Stop::new(chunk.index, &sh.fail_index, &sh.abort);
     let mut r = Reader { data: &chunk.span.bytes()[..chunk.end], pos: chunk.start };
     let mut node = Node::default();
-    let mut ctx = Ctx::new(false);
+    let mut ctx = Ctx::default();
+    sh.walk();
     let result = for_each_record(&mut r, chunk.end, array, chunk.index == 0, &stop, |r| node.observe(r, &mut ctx, 0));
     settle(sh, result).map(|rows| (node, rows))
 }
 
-fn build_chunk(sh: &Shared, chunk: &Chunk, plan: &Plan, speculative: bool, capacity: usize) -> Result<Vec<Encoded>, Fail> {
-    let cancelled = if speculative { &sh.spec_stop } else { &sh.abort };
-    let stop = Stop::new(chunk.index, &sh.fail_index, cancelled);
+/// A built chunk's row groups, encoded.
+fn encode_chunk(builder: &mut JBuilder, chunk: &Chunk, plan: &Plan, stop: &Stop<'_>) -> Result<Vec<Encoded>, Error> {
+    let rows = builder.len();
+    let JBuilder::Struct { children, .. } = builder else { unreachable!("records are structs") };
+    let arrays = children.iter_mut().map(JBuilder::finish).collect::<Result<Vec<_>, _>>()?;
+    let batch = RecordBatch::try_new_with_options(
+        Arc::clone(&plan.schema),
+        arrays,
+        &RecordBatchOptions::new().with_row_count(Some(rows)),
+    )?;
+    let groups = pipeline::split_groups(vec![batch], plan.max_rows);
+    pipeline::encode_groups(&plan.factory, &plan.schema, groups, chunk.index, stop)
+}
+
+fn build_chunk(sh: &Shared, chunk: &Chunk, plan: &Plan, capacity: usize) -> Built {
+    let stop = Stop::new(chunk.index, &sh.fail_index, &sh.abort);
     let run = || -> Result<Result<Vec<Encoded>, JsonError>, Error> {
         let mut builder = JBuilder::new(&plan.record, capacity)?;
         let mut r = Reader { data: &chunk.span.bytes()[..chunk.end], pos: chunk.start };
-        let mut ctx = Ctx::new(speculative);
+        let mut ctx = Ctx::default();
+        sh.walk();
         let parsed = for_each_record(&mut r, chunk.end, plan.array, chunk.index == 0, &stop, |r| {
             builder.append(r, &mut ctx, 0)
         })?;
         if let Err(e) = parsed {
             return Ok(Err(e));
         }
-        let rows = builder.len();
-        let JBuilder::Struct { children, .. } = &mut builder else { unreachable!("records are structs") };
-        let arrays = children.iter_mut().map(JBuilder::finish).collect::<Result<Vec<_>, _>>()?;
-        let batch = RecordBatch::try_new_with_options(
-            Arc::clone(&plan.schema),
-            arrays,
-            &RecordBatchOptions::new().with_row_count(Some(rows)),
-        )?;
-        let groups = pipeline::split_groups(vec![batch], plan.max_rows);
-        Ok(Ok(pipeline::encode_groups(&plan.factory, &plan.schema, groups, chunk.index, &stop)?))
+        Ok(Ok(encode_chunk(&mut builder, chunk, plan, &stop)?))
     };
     settle(sh, run())
+}
+
+/// While expected types are unconfirmed: the chunk's shape and its build in one parse (JBuilder::append_observe).
+/// A record that does not fit them, or is not valid JSON, disproves them: the build is dropped and the chunk inferred
+/// again on its own, so that its shape and any error are inference's. Once the types are disproved by another chunk,
+/// or dropped, the shape goes on alone.
+fn fuse_chunk(sh: &Shared, chunk: &Chunk, plan: &Plan, capacity: usize) -> (Inferred, Built) {
+    let mut builder = match JBuilder::new(&plan.record, capacity) {
+        Ok(builder) => Some(builder),
+        Err(e) => {
+            sh.record_internal(e);
+            return (Err(Fail::Stopped), Err(Fail::Stopped));
+        }
+    };
+    let stop = Stop::new(chunk.index, &sh.fail_index, &sh.abort);
+    let mut r = Reader { data: &chunk.span.bytes()[..chunk.end], pos: chunk.start };
+    let mut node = Node::default();
+    let mut ctx = Ctx::default();
+    let mut misfit = false;
+    sh.walk();
+    let mut walked = for_each_record(&mut r, chunk.end, plan.array, chunk.index == 0, &stop, |r| {
+        if builder.is_some() && sh.spec_stop.load(Ordering::Acquire) {
+            builder = None; // it would be dropped
+        }
+        match &mut builder {
+            Some(b) => b.append_observe(&mut node, r, &mut ctx, 0).inspect_err(|_| misfit = true),
+            None => node.observe(r, &mut ctx, 0),
+        }
+    });
+    if misfit && matches!(walked, Ok(Err(_))) {
+        // inferred again from the start: the shape holds part of the record that failed
+        sh.misfit.store(true, Ordering::Release);
+        sh.spec_stop.store(true, Ordering::Release);
+        builder = None;
+        node = Node::default();
+        r.pos = chunk.start;
+        sh.walk();
+        walked = for_each_record(&mut r, chunk.end, plan.array, chunk.index == 0, &stop, |r| node.observe(r, &mut ctx, 0));
+    }
+    let infer = settle(sh, walked).map(|rows| (node, rows));
+    if let Err(Fail::Json(_)) = &infer {
+        sh.fail_index.fetch_min(chunk.index, Ordering::AcqRel);
+    }
+    let build = match (builder, &infer) {
+        (Some(mut builder), Ok(_)) => {
+            let stop = Stop::new(chunk.index, &sh.fail_index, &sh.spec_stop);
+            settle(sh, encode_chunk(&mut builder, chunk, plan, &stop).map(Ok))
+        }
+        _ => Err(Fail::Stopped),
+    };
+    (infer, build)
 }
 
 // ---- the structural scan ----
@@ -343,6 +414,8 @@ impl JsonSession {
                 events: Events::default(),
                 outstanding: AtomicUsize::new(0),
                 builds: AtomicUsize::new(0),
+                #[cfg(test)]
+                walks: AtomicUsize::new(0),
             }),
             output: Output::new(),
             level: options.level,
@@ -633,13 +706,15 @@ impl JsonSession {
 
     // ---- the work on chunks ----
 
-    /// Queues the inference of every chunk found so far, and merges the shapes in order.
+    /// Queues the inference of every chunk found so far, and merges the shapes in order. While expected types are
+    /// guessed, the chunks are inferred by the fused tasks that build them (pump_build).
     fn pump_infer(&mut self, progress: &mut bool) {
         if self.mode == Mode::Exact {
             return;
         }
         let array = self.layout == Layout::Array;
-        while self.next_infer < self.chunks.len() && self.failed.is_none() {
+        let fused = self.guessing && self.building == Build::Feed;
+        while !fused && self.next_infer < self.chunks.len() && self.failed.is_none() {
             let chunk = Arc::clone(&self.chunks[self.next_infer]);
             self.next_infer += 1;
             *progress = true;
@@ -698,7 +773,8 @@ impl JsonSession {
         Ok(())
     }
 
-    /// Builds chunks with the types, at most `window` past the next one to write, and writes what is built in order.
+    /// Builds chunks with the types, at most `window` past the next one to write (with expected types, a fused task
+    /// infers each chunk too), and writes what is built in order.
     fn pump_build(&mut self, progress: &mut bool) -> Result<(), Error> {
         if self.plan.is_none() {
             if self.next_build >= self.chunks.len() {
@@ -709,33 +785,37 @@ impl JsonSession {
         let plan = Arc::clone(self.plan.as_ref().expect("a plan"));
         while self.failed.is_none() && self.next_build < self.chunks.len() && self.next_build < self.next_write + self.window {
             let chunk = Arc::clone(&self.chunks[self.next_build]);
-            let speculative = self.guessing;
             let capacity = self.infer_rows.get(chunk.index).copied().unwrap_or(1024);
-            {
-                let mut state = lock(&chunk.state);
-                state.build_done = false;
-                state.speculative = speculative;
-            }
+            lock(&chunk.state).build_done = false;
             self.sh.builds.fetch_add(1, Ordering::AcqRel);
             let plan = Arc::clone(&plan);
-            self.sh.spawn(move |sh| {
-                let result = build_chunk(sh, &chunk, &plan, speculative, capacity);
-                if let Err(Fail::Json(_)) = &result {
-                    if speculative {
-                        // a value does not fit the expected types: they are disproved, nothing is reported
-                        sh.misfit.store(true, Ordering::Release);
-                        sh.spec_stop.store(true, Ordering::Release);
-                    } else {
+            if self.guessing {
+                self.sh.spawn(move |sh| {
+                    let (infer, build) = fuse_chunk(sh, &chunk, &plan, capacity);
+                    {
+                        let mut state = lock(&chunk.state);
+                        state.infer = Some(infer);
+                        state.infer_done = true;
+                        state.build = Some(build);
+                        state.build_done = true;
+                    }
+                    sh.builds.fetch_sub(1, Ordering::AcqRel);
+                });
+                self.next_infer = self.next_build + 1;
+            } else {
+                self.sh.spawn(move |sh| {
+                    let result = build_chunk(sh, &chunk, &plan, capacity);
+                    if let Err(Fail::Json(_)) = &result {
                         sh.fail_index.fetch_min(chunk.index, Ordering::AcqRel);
                     }
-                }
-                {
-                    let mut state = lock(&chunk.state);
-                    state.build = Some(result);
-                    state.build_done = true;
-                }
-                sh.builds.fetch_sub(1, Ordering::AcqRel);
-            });
+                    {
+                        let mut state = lock(&chunk.state);
+                        state.build = Some(result);
+                        state.build_done = true;
+                    }
+                    sh.builds.fetch_sub(1, Ordering::AcqRel);
+                });
+            }
             self.next_build += 1;
             *progress = true;
         }
@@ -755,13 +835,14 @@ impl JsonSession {
                     self.next_write += 1;
                     *progress = true;
                 }
-                Some(Err(Fail::Json(e))) if !state.speculative => {
+                Some(Err(Fail::Json(e))) => {
                     self.failed = Some((chunk.index, e));
                     *progress = true;
                     break;
                 }
                 other => {
-                    // a misfit, or stopped: the misfit or the abort says what happens next
+                    // a fused task's dropped build, or stopped: the misfit, the chunk's inference error or the abort
+                    // says what happens next
                     state.build = other;
                     break;
                 }
@@ -1250,6 +1331,33 @@ mod tests {
                 assert_eq!(got.1.drops, 1, "dropped once");
             }
         }
+        TEST_TARGET.with(|t| t.set(0));
+    }
+
+    /// One walk over each chunk with exact types, and with right expected types too (a fused task infers each chunk
+    /// as it builds it); two with inference alone (the shape, then the build).
+    #[test]
+    fn expected_types_parse_each_chunk_once() {
+        let data = big();
+        TEST_TARGET.with(|t| t.set(150_000));
+        let infer = r#"{"maxRowGroupRows":4000}"#;
+        let base = whole(&data, infer);
+        let walks = |options: &str| {
+            let options: crate::Options = serde_json::from_str(options).unwrap();
+            let mut r = Received::default();
+            let host = host_for(&mut r);
+            let mut session = JsonSession::open(json_options(&options).unwrap(), 0);
+            let result = session.finish(unsafe { Span::new(data.as_ptr(), data.len()) }, host);
+            let (got, walks) = (outcome(&result), session.sh.walks.load(Ordering::Acquire));
+            drop(session);
+            (got, r.bytes, walks)
+        };
+        let exact = walks(r#"{"maxRowGroupRows":4000,"schema":{"id":"BIGINT","when":"DATE"}}"#);
+        let expected = walks(&expected_schema(&base.0, 4000, None).unwrap());
+        let inferred = walks(infer);
+        assert!(exact.0.starts_with("ok") && expected.0 == base.0 && inferred.0 == base.0, "{}", expected.0);
+        assert!(expected.1 == base.1.bytes && inferred.1 == base.1.bytes, "Parquet bytes differ");
+        assert!(exact.2 > 4 && expected.2 == exact.2 && inferred.2 == 2 * exact.2, "{} {} {}", exact.2, expected.2, inferred.2);
         TEST_TARGET.with(|t| t.set(0));
     }
 

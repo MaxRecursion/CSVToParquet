@@ -40,6 +40,15 @@ typedef struct cp_error {
 #define CP_PRINTF(f, a)
 #endif
 
+/* A small helper on a hot path that has several callers, where a compiler's own heuristics would stop inlining it. */
+#if defined(__GNUC__) || defined(__clang__)
+#define CP_ALWAYS_INLINE static inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#define CP_ALWAYS_INLINE static __forceinline
+#else
+#define CP_ALWAYS_INLINE static inline
+#endif
+
 /* Each keeps the first error: they do nothing once e->code != CP_OK. */
 void cp_fail(cp_error *e, int code, const char *fmt, ...) CP_PRINTF(3, 4);
 void cp_fail_text(cp_error *e, int code, const char *text, size_t n);
@@ -468,6 +477,7 @@ extern int cp_testing_masks; /* the structural index's mask builder, for tests o
 void cp_testing_parse(const uint8_t *data, size_t len, uint8_t delim, int masks, cp_buf *out);
 extern size_t cp_testing_json_target; /* non-zero: JSON chunk size in bytes */
 extern size_t cp_testing_json_block;  /* non-zero: JSON structural scan block in bytes, a multiple of 64 */
+extern size_t cp_testing_json_walks;  /* JSON chunk walks so far (each one parse of a chunk's records) */
 size_t cp_testing_json_bounds(const uint8_t *data, size_t start, size_t end, size_t target, size_t block, size_t *out,
                               size_t cap);
 #endif
