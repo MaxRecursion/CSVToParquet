@@ -1,5 +1,7 @@
 # CSV to Parquet
 
+[![CI](https://github.com/MaxRecursion/CSVToParquet/actions/workflows/ci.yml/badge.svg)](https://github.com/MaxRecursion/CSVToParquet/actions/workflows/ci.yml)
+
 An internal ASP.NET Core 10 minimal API that converts CSV, Base64 CSV and JSON uploads to ZSTD Parquet, built for 100-500 MB payloads and hosted on IIS. The Parquet files are meant to be mounted in DuckDB-WASM inside a Blazor WebAssembly app and queried with SQL, so **values must come back exactly as they were sent**.
 
 **Use the ZSTD routes** (`/api/convert/csv-to-zstd-parquet`, `/api/convert/base64-csv-to-zstd-parquet`, `/api/convert/json-to-zstd-parquet`). They are served by a bundled Rust library that:
@@ -134,6 +136,12 @@ dotnet test
 ```bash
 dotnet test --filter Category=LargeFile
 ```
+
+GitHub Actions runs the tests on every push to `main` and on every pull request ([workflow](.github/workflows/ci.yml)):
+
+- the .NET tests on Linux x64, Windows x64 and Windows ARM64, each against that platform's bundled native libraries;
+- the Rust tests and clippy with Rust 1.100.0, and the C unit tests under ASan and UBSan;
+- a check that the bundled binaries match the digests in [native/README.md](native/README.md).
 
 ## Configuration
 
