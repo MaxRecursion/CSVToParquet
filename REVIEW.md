@@ -348,7 +348,7 @@ The other modes are unchanged within this VM's noise. Eight alternating pairs on
 
 ## Not verified here, and follow-ups
 
-- The Windows DLLs, Rust and C, were cross-compiled and inspected but not executed (Wine does not run in the build container), so the C library's Win32 threading code and both libraries' processor-group placement have only been compiled. Run `dotnet test -c Release` on the Windows/IIS host once.
+- The Windows DLLs, Rust and C, could not be executed in the build container (Wine does not run there). CI now runs the .NET tests with them on Windows x64 and Windows ARM64, which runs the C library's Win32 threading code. The runners have a single processor group, so spreading workers over several groups (machines with more than 64 logical processors) has still only been compiled.
 - IIS itself was not exercised; the publish output (`web.config` in-process, 4 GB request limit, `runtimes\win-x64\native\finance_parquet.dll`) was checked.
 - `PERFORMANCE_REPORT.md` and `benchmarks/rust-comparison/` describe the previous converter and the browser benchmark; they were not re-run.
 - Open from the original plan: the 507 check is per request, so simultaneous uploads all pass it against the same free space (plan task 10.10).

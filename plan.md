@@ -251,6 +251,14 @@ See [native/csv-parquet-c/README.md](native/csv-parquet-c/README.md) and the fol
   - C and Rust agree on 1,800 random documents fed in pieces and 800 converted whole, and 1.9 million fuzzed JSON inputs pass.
 - [x] 17.5 Rebuilt all six bundled binaries from this code with Rust 1.100.0, LLVM-MinGW 20261117 and Zig 0.17.1. With right expected types, the Linux builds execute 20% (C) and 30% (Rust) fewer instructions than `main`'s. Their 140 conversions match `main`, and the .NET tests pass with them.
 
+### Phase 18: Continuous integration
+- [x] 18.1 GitHub Actions runs on every push to `main` and every pull request (`.github/workflows/ci.yml`):
+  - the .NET tests on Linux x64, Windows x64 and Windows ARM64, each with that platform's bundled native libraries, after checking that .NET runs on the expected architecture;
+  - Rust clippy and tests with Rust 1.100.0;
+  - the C build with warnings as errors, and its unit tests under ASan and UBSan;
+  - a check that the bundled binaries match the digests in `native/README.md`.
+- [x] 18.2 The first run executed the Windows DLLs: 246 of the 248 .NET tests passed on both Windows runners. The other two configured the missing library as `/nonexistent/...`, which has no drive on Windows and resolves against the app's drive, so the error did not contain the configured text. They now configure a fully qualified path.
+
 ## 6. Large-file safeguards
 
 - [x] S1: Body size limit lifted per request via `IHttpMaxRequestBodySizeFeature`, before the body is read (Phase 4). Implemented by task 4.2.
