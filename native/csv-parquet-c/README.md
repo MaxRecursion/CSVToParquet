@@ -107,12 +107,12 @@ The 500 MB benchmark CSV (3.9 million rows, 12 columns) held in memory converts 
 ./build.sh test        # 1,149,000+ unit checks under AddressSanitizer + UndefinedBehaviorSanitizer (clang)
 ./build.sh native      # build/libcsvparquet.so for this machine
 ./build.sh fuzz        # libFuzzer harnesses: build/fuzz_csv and build/fuzz_json corpus/
-./build.sh prebuilt    # win-x64 (MinGW-w64 GCC), win-arm64 and linux-x64 (Zig) into ../prebuilt/<rid>/
+./build.sh prebuilt    # win-x64, win-arm64 and linux-x64 into ../prebuilt/<rid>/
 ```
 
-- **win-x64** is built with MinGW's own C99 `printf` (`__USE_MINGW_ANSI_STDIO=1`), because the system `msvcrt.dll` does not support `%zu`. It imports only `kernel32` and `msvcrt`.
-- **win-arm64** is linked by Zig against the Universal CRT.
-- **linux-x64** targets glibc 2.28.
+- **The bundled DLLs** are built with LLVM-MinGW 20261117 (UCRT), chosen through `CC_WIN_X64` and `CC_WIN_ARM64` as in [native/README.md](../README.md#how-the-c-binaries-were-built). They import only `kernel32` and the Universal CRT.
+- **Without those variables**, win-x64 is built with MinGW-w64 GCC and win-arm64 with Zig. win-x64 always uses MinGW's own C99 `printf` (`__USE_MINGW_ANSI_STDIO=1`), because the `msvcrt.dll` that GCC links against does not support `%zu`.
+- **linux-x64** is built with Zig 0.17.1 and targets glibc 2.28.
 
 ## Testing
 
