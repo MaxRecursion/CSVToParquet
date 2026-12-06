@@ -22,7 +22,7 @@ CsvToParquetConverter.ConvertCsv("transactions.csv", "transactions.parquet");
 await CsvToParquetConverter.ConvertJsonAsync(request.Body, outputStream);
 ```
 
-See [src/CsvToParquet/README.md](src/CsvToParquet/README.md) for the API, and the release steps in [.github/workflows/release.yml](.github/workflows/release.yml).
+See [src/CsvToParquet/README.md](src/CsvToParquet/README.md) for the API. Releases publish with nuget.org Trusted Publishing (no stored API key); the steps are in [.github/workflows/release.yml](.github/workflows/release.yml).
 
 New to the project? [Architecture](#architecture) explains how the pieces fit together.
 
