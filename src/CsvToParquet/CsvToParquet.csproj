@@ -1,0 +1,47 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <!-- Function pointers into the native converters. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <PropertyGroup Label="Package">
+    <PackageId>CsvToParquet</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>MaxRecursion</Authors>
+    <Description>Converts CSV and JSON to ZSTD-compressed Parquet with native C and Rust engines, about 200 times faster than ChoETL.Parquet. Column types are inferred from every value: exact DECIMAL, DATE, microsecond TIMESTAMP, BIGINT, BOOLEAN, text that keeps leading zeros, and STRUCT and lists for nested JSON. Ready for DuckDB, including DuckDB-WASM. Windows x64/ARM64, Linux x64/ARM64 and macOS ARM64.</Description>
+    <PackageTags>csv;json;parquet;zstd;duckdb;duckdb-wasm;convert;converter;etl;arrow</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/MaxRecursion/CSVToParquet</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/MaxRecursion/CSVToParquet</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <EnablePackageValidation>true</EnablePackageValidation>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+    <!-- The native binaries are per-RID assets under runtimes/, not assemblies. -->
+    <NoWarn>$(NoWarn);NU5100</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="CsvToParquet.Api" />
+    <InternalsVisibleTo Include="CsvToParquet.Api.Tests" />
+    <InternalsVisibleTo Include="CsvToParquet.Tests" />
+  </ItemGroup>
+
+  <!-- NuGet copies runtimes/<rid>/native/* into every app that uses the package: all of them for a portable build,
+       only the matching one for a RID-specific publish. The API and the tests copy the same files themselves. -->
+  <ItemGroup>
+    <None Include="../../native/prebuilt/**/*" Exclude="../../native/prebuilt/*" Pack="true"
+          PackagePath="runtimes/%(RecursiveDir)native/%(Filename)%(Extension)" Visible="false" />
+    <None Include="README.md" Pack="true" PackagePath="" />
+    <None Include="../../LICENSE" Pack="true" PackagePath="" Visible="false" />
+    <None Include="../../native/THIRD-PARTY-NOTICES.zip" Pack="true" PackagePath="" Visible="false" />
+  </ItemGroup>
+
+</Project>

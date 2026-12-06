@@ -1,4 +1,5 @@
 using System.Threading.RateLimiting;
+using CsvToParquet;
 using CsvToParquet.Api;
 using Microsoft.Extensions.Hosting.WindowsServices;
 using Microsoft.Extensions.Options;
@@ -13,8 +14,23 @@ builder.Host.UseWindowsService(); // no-op unless started by the Service Control
 
 builder.Services.Configure<ConversionOptions>(builder.Configuration.GetSection(ConversionOptions.SectionName));
 builder.Services.AddSingleton<ParquetConverter>();
-builder.Services.AddSingleton<RustParquetConverter>();
-builder.Services.AddSingleton<CParquetConverter>();
+builder.Services.AddSingleton(services =>
+{
+    var settings = services.GetRequiredService<IOptions<ConversionOptions>>().Value;
+    var path = settings.NativeLibraryPath ?? services.GetRequiredService<IConfiguration>()["NativeComparison:LibraryPath"];
+    var engine = new RustParquetConverter(path, settings.NativeThreads, "Conversion:NativeLibraryPath");
+    services.GetRequiredService<ILogger<RustParquetConverter>>().LogInformation(
+        "Native Parquet converter ready: {Path}, {Threads} worker threads", engine.LibraryPath, engine.Threads);
+    return engine;
+});
+builder.Services.AddSingleton(services =>
+{
+    var settings = services.GetRequiredService<IOptions<ConversionOptions>>().Value;
+    var engine = new CParquetConverter(settings.CLibraryPath, settings.NativeThreads, "Conversion:CLibraryPath");
+    services.GetRequiredService<ILogger<CParquetConverter>>().LogInformation(
+        "C Parquet converter ready: {Path}, {Threads} worker threads", engine.LibraryPath, engine.Threads);
+    return engine;
+});
 builder.Services.AddSingleton<SchemaCache>();
 builder.Services.AddSingleton<ResultStore>();
 builder.Services.AddHostedService<ResultCleanup>();

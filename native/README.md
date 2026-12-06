@@ -7,7 +7,7 @@ The ZSTD routes are served by two native libraries with the same type rules, val
 
 See the [README](../README.md#zstd-routes-native-converters) for the type rules and measurements.
 
-The API project ships the Release binaries under `prebuilt/` as content. Ordinary .NET builds copy every platform's binaries to `runtimes/<rid>/native/`; a RID-specific publish copies only its own. Neither the build machine nor the server needs Rust or a C compiler. The service loads both libraries at start-up and refuses to start, naming the file, if either is missing or built for another ABI version.
+The API project ships the Release binaries under `prebuilt/` as content, and the `CsvToParquet` NuGet package (`src/CsvToParquet`) carries the same files as `runtimes/<rid>/native/` assets. Ordinary .NET builds copy every platform's binaries to `runtimes/<rid>/native/`; a RID-specific publish copies only its own. Neither the build machine nor the server needs Rust or a C compiler. The service loads both libraries at start-up and refuses to start, naming the file, if either is missing or built for another ABI version.
 
 | .NET RID | File under `prebuilt/<rid>/` | SHA-256 |
 |---|---|---|
@@ -17,6 +17,10 @@ The API project ships the Release binaries under `prebuilt/` as content. Ordinar
 | win-arm64 | csvparquet.dll | `6cd9d42253aa2ff7205d637c1f746992cfabdf792306f329d1d2020fe8b992c1` |
 | linux-x64 (glibc 2.28+) | libfinance_parquet.so | `202af3f84d54571a356c15834091671a3eae6eececde107ca55416183b39d535` |
 | linux-x64 (glibc 2.28+) | libcsvparquet.so | `403806a901a9619a2282ca386304141da1c7c00f4fa25615e669896c4bc9c105` |
+| linux-arm64 (glibc 2.28+) | libfinance_parquet.so | `8343bdf3095f30ba715632406919fe86bfcd9ee4a55390a2a66971bd1d28eeaa` |
+| linux-arm64 (glibc 2.28+) | libcsvparquet.so | `d68258ceaa026d6ebb1e5b8e18b0118be9f62c8ef6d4ea66584ac592f6a85b67` |
+| osx-arm64 (macOS 12+) | libfinance_parquet.dylib | `376ff9c3a163aeeb50871c91acf957a0bea90c49fd0605dcf1e5ff0fa0b70d7b` |
+| osx-arm64 (macOS 12+) | libcsvparquet.dylib | `2687e399154e008bcf33a0737dfb3c4a6d2680fea35b16d1e8cb1f9f1e45d760` |
 
 To check a deployed copy on Windows, run `Get-FileHash .\runtimes\win-x64\native\*.dll` in the site folder and compare it with the table.
 
@@ -69,7 +73,7 @@ On Windows both pools place their workers in every processor group, so servers w
 
 ## How the Rust binaries were built
 
-The bundled binaries were built from the locked Arrow/Parquet 60.2.0 dependency set with Rust 1.100.0. The Windows builds use LLVM-MinGW 20261117 (UCRT), and the Linux build uses Zig 0.17.1 targeting glibc 2.28. Use `CARGO_PROFILE_RELEASE_STRIP=symbols` and the crate's Release profile.
+The bundled binaries were built from the locked Arrow/Parquet 60.2.0 dependency set with Rust 1.100.0. The Windows builds use LLVM-MinGW 20261117 (UCRT), and the Linux x64 and ARM64 builds use Zig 0.17.1 targeting glibc 2.28. Use `CARGO_PROFILE_RELEASE_STRIP=symbols` and the crate's Release profile.
 
 ```sh
 cd native/finance-parquet
@@ -83,6 +87,7 @@ CC_aarch64_pc_windows_gnullvm=aarch64-w64-mingw32-clang \
   CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER=aarch64-w64-mingw32-clang \
   cargo build --locked --release --target aarch64-pc-windows-gnullvm
 cargo zigbuild --locked --release --target x86_64-unknown-linux-gnu.2.28
+cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28
 ```
 
 Copy the DLLs and shared object from `target/<target>/release/` to the matching `prebuilt/<rid>/` folder and update the digests above. Both Windows DLLs export all seven Rust ABI functions and import only Windows system libraries, including the Universal CRT.
@@ -98,15 +103,14 @@ READOBJ=llvm-readobj NM=llvm-nm CC_WIN_X64=x86_64-w64-mingw32-clang \
   CC_WIN_ARM64=aarch64-w64-mingw32-clang ZIG=zig ./build.sh prebuilt
 ```
 
-The Windows builds use LLVM-MinGW 20261117 (UCRT). The Linux build uses Zig 0.17.1 targeting glibc 2.28. The script checks that each binary exports exactly the eight C ABI functions. Rebuilt with these toolchains, the binaries come out byte for byte the same, apart from the link time stamp in each DLL's header.
+The Windows builds use LLVM-MinGW 20261117 (UCRT). The Linux x64 and ARM64 builds use Zig 0.17.1 targeting glibc 2.28. The script checks that each binary exports exactly the eight C ABI functions. Rebuilt with these toolchains, the binaries come out byte for byte the same, apart from the link time stamp in each DLL's header.
 
-## Windows binaries and macOS
+## Windows and macOS binaries
 
 - **Windows binaries were cross-compiled.** Both .NET publishes contain the matching DLLs. Their PE architecture, imports and exports were inspected, and CI runs the .NET tests with them on Windows x64 and Windows ARM64 ([workflow](../.github/workflows/ci.yml)). IIS itself is not part of CI.
-- **macOS is not bundled.** Linking the Rust library for macOS needs Apple's SDK, which the build container lacks. On a Mac, build both libraries yourself:
-  - Rust: run `cargo build --release` in `finance-parquet/`.
-  - C: run `./build.sh native` in `csv-parquet-c/`, which writes `build/libcsvparquet.dylib`. The macOS ARM64 builds are used by the Release integration suite.
-
-  Then copy them to `prebuilt/osx-arm64/`, or set `Conversion:NativeLibraryPath` and `Conversion:CLibraryPath`.
+- **macOS binaries are built on a GitHub macOS runner**, since linking the Rust library for macOS needs Apple's SDK, which the build container lacks. The [macOS workflow](../.github/workflows/native-macos.yml) runs both libraries' test suites, then builds them with Apple clang (SDK 26.5) for macOS 12 or later (`MACOSX_DEPLOYMENT_TARGET=12.0`) and uploads them as the `native-osx-arm64` artifact. The bundled pair comes from run 47616955331 at commit 818acdd. Each exports exactly its ABI functions and links only libSystem (the Rust library also links libiconv and CoreFoundation). CI runs the .NET tests and the package smoke test with them on macOS ARM64. To rebuild by hand on a Mac:
+  - Rust: `MACOSX_DEPLOYMENT_TARGET=12.0 CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --locked --release` in `finance-parquet/`.
+  - C: `MACOSX_DEPLOYMENT_TARGET=12.0 ./build.sh native` in `csv-parquet-c/`, which writes `build/libcsvparquet.dylib`.
+- **Intel Macs and Alpine (musl) are not bundled.** Build the libraries there as above and set `Conversion:NativeLibraryPath` and `Conversion:CLibraryPath`.
 
 Third-party license texts for every linked crate, zstd and the toolchain runtimes are in `THIRD-PARTY-NOTICES/` (see `TOOLCHAINS.txt` there). They ship with the API as `native-NOTICES.zip`.

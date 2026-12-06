@@ -6,7 +6,9 @@
 #   win-x64    MinGW-w64 GCC cross build      (apt install mingw-w64)
 #   win-arm64  Zig cross build                (pip install ziglang)
 #   linux-x64  Zig cross build for glibc 2.28 (pip install ziglang)
-#   prebuilt   win-x64, win-arm64 and linux-x64 into ../prebuilt/<rid>/
+#   linux-arm64 Zig cross build for glibc 2.28 (pip install ziglang)
+#   prebuilt   win-x64, win-arm64, linux-x64 and linux-arm64 into ../prebuilt/<rid>/
+#              (osx-arm64 is built on macOS with `native`; see ../README.md)
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -56,7 +58,7 @@ case "${1:-native}" in
   native)
     COMPILE_FLAGS=(-fPIC)
     if [ "$(uname)" = Darwin ]; then
-      link "${2:-build/libcsvparquet.dylib}" ${CC:-clang} -- -lpthread -lm
+      link "${2:-build/libcsvparquet.dylib}" ${CC:-clang} -- -lpthread -lm -Wl,-install_name,@rpath/libcsvparquet.dylib
     else
       link "${2:-build/libcsvparquet.so}" ${CC:-gcc} -- -lpthread -lm -Wl,--no-undefined
     fi ;;
@@ -88,9 +90,13 @@ case "${1:-native}" in
   linux-x64)
     COMPILE_FLAGS=(-fPIC)
     link "${2:-build/linux-x64/libcsvparquet.so}" $ZIG cc -target x86_64-linux-gnu.2.28 -- -lpthread -lm -s -Wl,--no-undefined ;;
+  linux-arm64)
+    COMPILE_FLAGS=(-fPIC)
+    link "${2:-build/linux-arm64/libcsvparquet.so}" $ZIG cc -target aarch64-linux-gnu.2.28 -- -lpthread -lm -s -Wl,--no-undefined ;;
   prebuilt)
     "$0" win-x64 ../prebuilt/win-x64/csvparquet.dll
     "$0" win-arm64 ../prebuilt/win-arm64/csvparquet.dll
-    "$0" linux-x64 ../prebuilt/linux-x64/libcsvparquet.so ;;
+    "$0" linux-x64 ../prebuilt/linux-x64/libcsvparquet.so
+    "$0" linux-arm64 ../prebuilt/linux-arm64/libcsvparquet.so ;;
   *) echo "unknown target $1" >&2; exit 2 ;;
 esac

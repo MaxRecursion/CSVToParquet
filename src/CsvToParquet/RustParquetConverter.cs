@@ -2,9 +2,8 @@ using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
-using Microsoft.Extensions.Options;
 
-namespace CsvToParquet.Api;
+namespace CsvToParquet;
 
 /// <summary>
 /// Calls the bundled Rust library (<c>native/finance-parquet</c>) that converts CSV and JSON to ZSTD Parquet with
@@ -32,17 +31,16 @@ internal sealed unsafe class RustParquetConverter : INativeEngine
 
     public int Threads { get; }
 
-    public RustParquetConverter(IOptions<ConversionOptions> options, IConfiguration configuration, ILogger<RustParquetConverter> logger)
+    /// <summary>Loads the library and sizes its process-wide worker pool.</summary>
+    /// <param name="libraryPath">The library file, absolute or relative to the app folder; null for the bundled one.</param>
+    /// <param name="threads">Workers in the library's shared pool, 0 for one per logical processor. The pool is sized once
+    /// per process, by the first load.</param>
+    /// <param name="setting">The host setting for <paramref name="libraryPath"/>, named when the library is missing.</param>
+    public RustParquetConverter(string? libraryPath, int threads, string? setting = null)
     {
-        var settings = options.Value;
-        var candidates = NativeLibraryLocator.Candidates(
-            settings.NativeLibraryPath ?? configuration["NativeComparison:LibraryPath"], "finance_parquet").ToList();
-        LibraryPath = candidates.FirstOrDefault(File.Exists)
-            ?? throw new InvalidOperationException(
-                "The native Parquet library was not found. Deploy the whole publish folder, including runtimes/<rid>/native, " +
-                "or set Conversion:NativeLibraryPath. Searched: " + string.Join("; ", candidates));
-
-        var library = NativeLibrary.Load(LibraryPath);
+        var library = NativeLibraryLocator.Load(libraryPath, "finance_parquet", "The native Parquet library", setting,
+            out var path);
+        LibraryPath = path;
         if (!NativeLibrary.TryGetExport(library, "fp_abi_version", out var versionExport))
         {
             throw new InvalidOperationException(
@@ -63,8 +61,7 @@ internal sealed unsafe class RustParquetConverter : INativeEngine
             NativeLibrary.GetExport(library, "fp_session_finish");
         _close = (delegate* unmanaged[Cdecl]<nint, void>)NativeLibrary.GetExport(library, "fp_session_close");
         var configure = (delegate* unmanaged[Cdecl]<int, int>)NativeLibrary.GetExport(library, "fp_configure");
-        Threads = configure(settings.NativeThreads);
-        logger.LogInformation("Native Parquet converter ready: {Path}, {Threads} worker threads", LibraryPath, Threads);
+        Threads = configure(threads);
     }
 
     /// <summary>Opens a session.</summary>

@@ -28,8 +28,10 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, rid: linux-x64, arch: x64 }
+          - { os: ubuntu-24.04-arm, rid: linux-arm64, arch: arm64 }
           - { os: windows-latest, rid: win-x64, arch: x64 }
           - { os: windows-11-arm, rid: win-arm64, arch: arm64 }
+          - { os: macos-latest, rid: osx-arm64, arch: arm64 }
     defaults:
       run:
         shell: bash
@@ -147,3 +149,69 @@ jobs:
             echo "::error title=Bundled binaries::A binary in native/prebuilt does not match its digest in native/README.md"
             exit 1
           fi
+
+  package:
+    # The NuGet package, checked for every bundled library and handed to the smoke tests.
+    name: NuGet package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - name: Pack
+        run: dotnet pack src/CsvToParquet -c Release -o artifacts/packages
+      - name: Check that every bundled library is in the package
+        run: |
+          version=$(dotnet msbuild src/CsvToParquet -getProperty:Version)
+          package="artifacts/packages/CsvToParquet.$version.nupkg"
+          unzip -l "$package"
+          for file in native/prebuilt/*/*; do
+            entry="runtimes/$(basename "$(dirname "$file")")/native/$(basename "$file")"
+            if ! unzip -l "$package" | grep -q " $entry\$"; then
+              echo "::error title=NuGet package::$entry is missing from $package"
+              exit 1
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nuget-package
+          path: artifacts/packages/
+          if-no-files-found: error
+
+  package-smoke:
+    # Installs the package into a fresh app, as a nuget.org user would, on every platform it supports: a portable
+    # build on .NET 8 and .NET 10, then a RID-specific publish.
+    name: Package smoke test (${{ matrix.rid }})
+    needs: package
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, rid: linux-x64 }
+          - { os: ubuntu-24.04-arm, rid: linux-arm64 }
+          - { os: windows-latest, rid: win-x64 }
+          - { os: windows-11-arm, rid: win-arm64 }
+          - { os: macos-latest, rid: osx-arm64 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/download-artifact@v4
+        with:
+          name: nuget-package
+          path: artifacts/packages
+      - name: Install the package into a fresh app and run it
+        run: tests/PackageSmoke/run.sh artifacts/packages "$(dotnet msbuild src/CsvToParquet -getProperty:Version)" ${{ matrix.rid }}

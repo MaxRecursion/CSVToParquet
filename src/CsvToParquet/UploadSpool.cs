@@ -1,7 +1,7 @@
 using System.IO.MemoryMappedFiles;
 using Microsoft.Win32.SafeHandles;
 
-namespace CsvToParquet.Api;
+namespace CsvToParquet;
 
 /// <summary>
 /// The upload on disk while it is received, memory-mapped for a native conversion that reads it as it grows.
@@ -32,6 +32,7 @@ internal sealed unsafe class UploadSpool : IDisposable
     private Exception? _stopped;
     private bool _disposed;
 
+    /// <param name="path">The spool file, created here and deleted on dispose.</param>
     /// <param name="expectedLength">The upload's length when known in advance (0 if not): the first mapping covers it.</param>
     public UploadSpool(string path, long expectedLength)
     {

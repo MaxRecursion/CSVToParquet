@@ -1,0 +1,60 @@
+name: macOS native libraries
+
+# Builds both converter libraries for osx-arm64 on Apple's toolchain, which the Linux build container lacks, and uploads
+# them as an artifact. The binaries bundled in native/prebuilt/osx-arm64 come from this workflow (see native/README.md).
+on:
+  pull_request:
+    paths:
+      - native/**
+      - .github/workflows/native-macos.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build osx-arm64 libraries
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      # The oldest macOS the libraries load on.
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust 1.100.0
+        run: rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-darwin
+      - name: Test the Rust library
+        working-directory: native/finance-parquet
+        run: cargo +1.100.0 test --locked --release
+      - name: Build the Rust library
+        working-directory: native/finance-parquet
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: cargo +1.100.0 build --locked --release --target aarch64-apple-darwin
+      - name: Test the C library
+        working-directory: native/csv-parquet-c
+        run: ./build.sh test
+      - name: Build the C library
+        working-directory: native/csv-parquet-c
+        run: ./build.sh native build/osx-arm64/libcsvparquet.dylib
+      - name: Collect, strip and describe
+        run: |
+          mkdir -p out/osx-arm64
+          cp native/finance-parquet/target/aarch64-apple-darwin/release/libfinance_parquet.dylib out/osx-arm64/
+          cp native/csv-parquet-c/build/osx-arm64/libcsvparquet.dylib out/osx-arm64/
+          strip -x out/osx-arm64/libcsvparquet.dylib
+          for f in out/osx-arm64/*.dylib; do
+            file "$f"
+            otool -L "$f"
+            otool -l "$f" | grep -A4 LC_BUILD_VERSION | grep -E "minos|sdk"
+          done
+          shasum -a 256 out/osx-arm64/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-osx-arm64
+          path: out/
+          if-no-files-found: error
