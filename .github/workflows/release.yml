@@ -3,10 +3,9 @@ name: Release
 # Publishes the CsvToParquet package to nuget.org with Trusted Publishing: no API key is stored anywhere. The job asks
 # GitHub for an OIDC token, and nuget.org exchanges it for an API key that lasts one hour.
 #
-# One-time setup:
-#   - On nuget.org, under your username > Trusted Publishing, add a policy with Repository Owner MaxRecursion,
-#     Repository CSVToParquet and Workflow File release.yml (Environment empty).
-#   - In this repository, add the Actions secret NUGET_USER holding that nuget.org profile name (not the email).
+# One-time setup, done: on nuget.org, the MaxRecursion account has a Trusted Publishing policy (username menu > Trusted
+# Publishing) for Repository Owner MaxRecursion, Repository CSVToParquet and Workflow File release.yml, with no
+# environment.
 #
 # Each release: bump <Version> in src/CsvToParquet/CsvToParquet.csproj, merge, wait for CI (which packs the same commit
 # and smoke-tests the package on every platform), then push a matching tag:
@@ -58,7 +57,7 @@ jobs:
         id: login
         uses: NuGet/login@v1
         with:
-          user: ${{ secrets.NUGET_USER }}
+          user: MaxRecursion # the nuget.org profile name that owns the policy and the package
       - name: Push the package and its symbols
         env:
           NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
