@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+
+jobs:
+  dotnet:
+    # The API and engine tests, run against the bundled native libraries of each platform.
+    name: .NET tests (${{ matrix.rid }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, rid: linux-x64, arch: x64 }
+          - { os: windows-latest, rid: win-x64, arch: x64 }
+          - { os: windows-11-arm, rid: win-arm64, arch: arm64 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep the committed line endings
+        # Several tests keep CSV and JSON documents in multi-line string literals.
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - name: Check that .NET runs on ${{ matrix.arch }}
+        # The process architecture decides which bundled library loads, so an emulated x64 runtime would test the wrong one.
+        run: dotnet --info | grep -E "^[[:space:]]+Architecture:[[:space:]]+${{ matrix.arch }}([[:space:]]|$)"
+      - name: Build
+        run: dotnet build CsvToParquet.slnx -c Release -p:IncludeBenchmarkClient=false
+      - name: Test
+        id: test
+        run: |
+          set -o pipefail
+          dotnet test CsvToParquet.slnx -c Release -p:IncludeBenchmarkClient=false --no-build 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Annotate failed tests
+        if: failure() && steps.test.outcome == 'failure'
+        run: .github/scripts/annotate-failures.sh "Failed .NET tests (${{ matrix.rid }})" "$RUNNER_TEMP/test.log" '^[[:space:]]*Failed |Error Message'
+
+  rust:
+    name: Rust library
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: native/finance-parquet
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust 1.100.0
+        run: rustup toolchain install 1.100.0 --profile minimal --component clippy
+      - name: Clippy
+        id: clippy
+        run: |
+          set -o pipefail
+          cargo +1.100.0 clippy --locked --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/clippy.log"
+      - name: Test
+        id: test
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo +1.100.0 test --locked --release 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Annotate clippy errors
+        if: failure() && steps.clippy.outcome == 'failure'
+        working-directory: .
+        run: .github/scripts/annotate-failures.sh "Clippy" "$RUNNER_TEMP/clippy.log" '^error'
+      - name: Annotate failed tests
+        if: failure() && steps.test.outcome == 'failure'
+        working-directory: .
+        run: .github/scripts/annotate-failures.sh "Failed Rust tests" "$RUNNER_TEMP/test.log" '^error|panicked at|^failures:'
+
+  c:
+    name: C library
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: native/csv-parquet-c
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build with GCC, warnings as errors
+        id: build
+        run: |
+          set -o pipefail
+          ./build.sh native 2>&1 | tee "$RUNNER_TEMP/build.log"
+      - name: Unit tests under ASan and UBSan
+        id: test
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ./build.sh test 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Annotate build errors
+        if: failure() && steps.build.outcome == 'failure'
+        working-directory: .
+        run: .github/scripts/annotate-failures.sh "C build" "$RUNNER_TEMP/build.log" 'error'
+      - name: Annotate failed checks
+        if: failure() && steps.test.outcome == 'failure'
+        working-directory: .
+        run: .github/scripts/annotate-failures.sh "Failed C checks" "$RUNNER_TEMP/test.log" 'CHECK failed|error|ERROR'
+
+  prebuilt:
+    name: Bundled binaries match native/README.md
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v5
+      - name: Compare SHA-256 digests
+        run: |
+          # Table rows look like: | win-x64 | csvparquet.dll | `<sha256>` |
+          awk -F'|' '/^\| (win|linux|osx)-/ {
+              rid = $2; sub(/\(.*\)/, "", rid); gsub(/[ `]/, "", rid)
+              file = $3; gsub(/[ `]/, "", file)
+              hash = $4; gsub(/[ `]/, "", hash)
+              print hash "  prebuilt/" rid "/" file
+            }' README.md > "$RUNNER_TEMP/digests"
+          cat "$RUNNER_TEMP/digests"
+          listed=$(wc -l < "$RUNNER_TEMP/digests")
+          present=$(find prebuilt -type f | wc -l)
+          if [ "$listed" -ne "$present" ]; then
+            echo "::error title=Bundled binaries::native/README.md lists $listed binaries; native/prebuilt holds $present"
+            exit 1
+          fi
+          if ! sha256sum --check "$RUNNER_TEMP/digests"; then
+            echo "::error title=Bundled binaries::A binary in native/prebuilt does not match its digest in native/README.md"
+            exit 1
+          fi

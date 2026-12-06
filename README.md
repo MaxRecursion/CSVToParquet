@@ -1,5 +1,7 @@
 # CSV to Parquet
 
+[![CI](https://github.com/MaxRecursion/CSVToParquet/actions/workflows/ci.yml/badge.svg)](https://github.com/MaxRecursion/CSVToParquet/actions/workflows/ci.yml)
+
 An internal ASP.NET Core 10 minimal API that converts CSV, Base64 CSV and JSON uploads to ZSTD Parquet, built for 100-500 MB payloads and hosted on IIS. The Parquet files are meant to be mounted in DuckDB-WASM inside a Blazor WebAssembly app and queried with SQL, so **values must come back exactly as they were sent**.
 
 **Use the ZSTD routes** (`/api/convert/csv-to-zstd-parquet`, `/api/convert/base64-csv-to-zstd-parquet`, `/api/convert/json-to-zstd-parquet`). They are served by a bundled Rust library that:
@@ -134,6 +136,12 @@ dotnet test
 ```bash
 dotnet test --filter Category=LargeFile
 ```
+
+GitHub Actions runs the tests on every push to `main` and on every pull request ([workflow](.github/workflows/ci.yml)):
+
+- the .NET tests on Linux x64, Windows x64 and Windows ARM64, each against that platform's bundled native libraries;
+- the Rust tests and clippy with Rust 1.100.0, and the C unit tests under ASan and UBSan;
+- a check that the bundled binaries match the digests in [native/README.md](native/README.md).
 
 ## Configuration
 
@@ -585,6 +593,6 @@ From the repository root, publish the API. The .NET 10 SDK restores the NuGet pa
 dotnet publish src/CsvToParquet.Api -c Release -r win-x64 --self-contained false -o publish
 ```
 
-Deploy the **entire publish folder** to the IIS site, including `runtimes\win-x64\native\finance_parquet.dll`, `runtimes\win-x64\native\csvparquet.dll` and `duckdb.dll`; IIS needs the ASP.NET Core 10 Hosting Bundle (see [Deployment](#deployment)). For a Windows ARM64 server use `-r win-arm64`. To check the deployed libraries, compare `Get-FileHash .\runtimes\win-x64\native\*.dll` with the table in [native/README.md](native/README.md), which also explains how the binaries are built. The Windows binaries were cross-compiled and inspected but not run in the build container, so run `dotnet test -c Release` once on a Windows machine.
+Deploy the **entire publish folder** to the IIS site, including `runtimes\win-x64\native\finance_parquet.dll`, `runtimes\win-x64\native\csvparquet.dll` and `duckdb.dll`; IIS needs the ASP.NET Core 10 Hosting Bundle (see [Deployment](#deployment)). For a Windows ARM64 server use `-r win-arm64`. To check the deployed libraries, compare `Get-FileHash .\runtimes\win-x64\native\*.dll` with the table in [native/README.md](native/README.md), which also explains how the binaries are built. CI runs the .NET tests with these DLLs on Windows x64 and Windows ARM64; IIS itself is not part of CI.
 
 The opt-in Blazor benchmark client is no longer part of the default build or publish; add `-p:IncludeBenchmarkClient=true` to include it (see [Financial analytics benchmark](#financial-analytics-benchmark)). The opt-in comparison routes (`--NativeComparison:Enabled=true`) and their [report](benchmarks/rust-comparison/README.md) describe the previous Rust converter; the measurements above supersede them.

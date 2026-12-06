@@ -102,7 +102,7 @@ The Windows builds use LLVM-MinGW 20261117 (UCRT). The Linux build uses Zig 0.17
 
 ## Windows binaries and macOS
 
-- **Windows binaries were cross-compiled.** Both .NET publishes contain the matching DLLs. Their PE architecture, imports and exports were inspected. IIS execution remains unverified. Run `dotnet test -c Release` once on the Windows server, or on a Windows machine, after changing them.
+- **Windows binaries were cross-compiled.** Both .NET publishes contain the matching DLLs. Their PE architecture, imports and exports were inspected, and CI runs the .NET tests with them on Windows x64 and Windows ARM64 ([workflow](../.github/workflows/ci.yml)). IIS itself is not part of CI.
 - **macOS is not bundled.** Linking the Rust library for macOS needs Apple's SDK, which the build container lacks. On a Mac, build both libraries yourself:
   - Rust: run `cargo build --release` in `finance-parquet/`.
   - C: run `./build.sh native` in `csv-parquet-c/`, which writes `build/libcsvparquet.dylib`. The macOS ARM64 builds are used by the Release integration suite.

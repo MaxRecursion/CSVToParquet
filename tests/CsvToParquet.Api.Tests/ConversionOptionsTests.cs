@@ -84,18 +84,26 @@ public sealed class ConversionOptionsTests
     [Fact]
     public async Task MissingNativeLibrary_FailsStartupNamingThePath()
     {
-        await using var app = new TestApp { Settings = { ["NativeLibraryPath"] = "/nonexistent/finance_parquet.so" } };
+        var missing = MissingLibraryPath("finance_parquet.so");
+        await using var app = new TestApp { Settings = { ["NativeLibraryPath"] = missing } };
         var ex = Assert.ThrowsAny<Exception>(() => app.CreateClient());
-        Assert.Contains("/nonexistent/finance_parquet.so", ex.ToString(), StringComparison.Ordinal);
+        Assert.Contains(missing, ex.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
     public async Task MissingCLibrary_FailsStartupNamingThePath()
     {
-        await using var app = new TestApp { Settings = { ["CLibraryPath"] = "/nonexistent/libcsvparquet.so" } };
+        var missing = MissingLibraryPath("libcsvparquet.so");
+        await using var app = new TestApp { Settings = { ["CLibraryPath"] = missing } };
         var ex = Assert.ThrowsAny<Exception>(() => app.CreateClient());
-        Assert.Contains("/nonexistent/libcsvparquet.so", ex.ToString(), StringComparison.Ordinal);
+        Assert.Contains(missing, ex.ToString(), StringComparison.Ordinal);
     }
+
+    /// <summary>
+    /// A fully qualified path to a file that does not exist, so the startup error names it as configured. A rooted path
+    /// such as <c>/nonexistent/x</c> has no drive on Windows, so it resolves against the app's drive, e.g. to <c>D:\nonexistent\x</c>.
+    /// </summary>
+    private static string MissingLibraryPath(string file) => Path.Combine(AppContext.BaseDirectory, "nonexistent", file);
 
     [Fact]
     public async Task AnotherLibraryInPlaceOfTheCLibrary_FailsStartup()
