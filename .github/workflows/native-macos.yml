@@ -15,7 +15,7 @@ permissions:
 jobs:
   build:
     name: Build osx-arm64 libraries
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 45
     env:
       # The oldest macOS the libraries load on.

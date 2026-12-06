@@ -1,10 +1,12 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/CsvToParquet/CsvToParquet.csproj" />
     <Project Path="src/CsvToParquet.Api/CsvToParquet.Api.csproj" />
     <Project Path="src/CsvToParquet.Bench.Client/CsvToParquet.Bench.Client.csproj" />
     <Project Path="src/CsvToParquet.Bench.Shared/CsvToParquet.Bench.Shared.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/CsvToParquet.Api.Tests/CsvToParquet.Api.Tests.csproj" />
+    <Project Path="tests/CsvToParquet.Tests/CsvToParquet.Tests.csproj" />
   </Folder>
 </Solution>

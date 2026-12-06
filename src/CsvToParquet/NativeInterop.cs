@@ -3,15 +3,19 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
-namespace CsvToParquet.Api;
+namespace CsvToParquet;
 
 /// <summary>How an upload arrives over HTTP. Base64 CSV is decoded while it is spooled, so the native library only sees CSV or JSON.</summary>
 internal enum NativeInputFormat { Json = 0, Csv = 1, Base64Csv = 2 }
 
 /// <summary>A column of the written file, with its DuckDB type name.</summary>
+/// <param name="Name">The column name.</param>
+/// <param name="Type">The DuckDB type name, such as <c>DECIMAL(18,2)</c> or <c>STRUCT("a" BIGINT)</c>.</param>
 public sealed record NativeColumn(string Name, string Type);
 
 /// <summary>What a native converter wrote.</summary>
+/// <param name="Rows">The rows written.</param>
+/// <param name="RowGroups">The row groups written, of up to 122,880 rows each.</param>
 /// <param name="Columns">The written schema, or null when it was too long for the summary (thousands of columns).</param>
 public sealed record NativeConversionResult(long Rows, int RowGroups, IReadOnlyList<NativeColumn>? Columns)
 {
@@ -31,9 +35,18 @@ public sealed record NativeConversionResult(long Rows, int RowGroups, IReadOnlyL
             .ToList();
 }
 
-/// <summary>A conversion the native library refused: 422 when the data cannot be converted, 400 when the options are unusable.</summary>
+/// <summary>A conversion the native library refused. <see cref="StatusCode"/> is 422 when the data cannot be converted
+/// (the message names the line or record and column) and 400 when the options are unusable, the HTTP status a web host
+/// would answer with.</summary>
 public sealed class NativeConversionException(int statusCode, string message) : Exception(message)
 {
+    /// <summary><see cref="StatusCode"/> when the input cannot be converted.</summary>
+    public const int InvalidInput = 422;
+
+    /// <summary><see cref="StatusCode"/> when the options or schema are unusable.</summary>
+    public const int InvalidOptions = 400;
+
+    /// <summary><see cref="InvalidInput"/> (422) or <see cref="InvalidOptions"/> (400).</summary>
     public int StatusCode { get; } = statusCode;
 }
 
@@ -222,9 +235,9 @@ internal static class NativeStatus
 
         throw status switch
         {
-            InvalidInput => new NativeConversionException(StatusCodes.Status422UnprocessableEntity, detail),
+            InvalidInput => new NativeConversionException(NativeConversionException.InvalidInput, detail),
             Cancelled => new OperationCanceledException(host?.Token ?? CancellationToken.None),
-            BadOptions => new NativeConversionException(StatusCodes.Status400BadRequest, detail),
+            BadOptions => new NativeConversionException(NativeConversionException.InvalidOptions, detail),
             _ => new IOException($"{library} conversion failed ({status}): {detail}")
         };
     }

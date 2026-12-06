@@ -1,9 +1,8 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
-using Microsoft.Extensions.Options;
 
-namespace CsvToParquet.Api;
+namespace CsvToParquet;
 
 /// <summary>
 /// Calls the bundled C library (<c>native/csv-parquet-c</c>, <c>csvparquet.dll</c>) that converts CSV and JSON to ZSTD
@@ -16,8 +15,8 @@ namespace CsvToParquet.Api;
 /// in. The library does no file I/O: the spooled upload is memory-mapped, and the Parquet bytes come back through
 /// callbacks. It never terminates the process: every failure, out-of-memory included, comes back as a status code and a
 /// message.</para>
-/// <para>Every conversion runs on the library's one process-wide worker pool, started here at start-up with
-/// <c>Conversion:NativeThreads</c> workers (0 = one per logical processor, in every processor group on Windows).</para>
+/// <para>Every conversion runs on the library's one process-wide worker pool, started here with the constructor's
+/// worker count (0 = one per logical processor, in every processor group on Windows).</para>
 /// <para>The library is loaded once at start-up, and a missing library or one built for another ABI version fails the
 /// start-up. It is never unloaded, so a conversion that outlives the host's shutdown timeout never calls freed code.</para>
 /// </remarks>
@@ -86,16 +85,15 @@ internal sealed unsafe class CParquetConverter : INativeEngine
 
     public string LibraryPath { get; }
 
-    public CParquetConverter(IOptions<ConversionOptions> options, ILogger<CParquetConverter> logger)
+    /// <summary>Loads the library and starts its process-wide worker pool.</summary>
+    /// <param name="libraryPath">The library file, absolute or relative to the app folder; null for the bundled one.</param>
+    /// <param name="threads">Workers in the library's shared pool, 0 for one per logical processor. The pool is started
+    /// once per process, by the first load.</param>
+    /// <param name="setting">The host setting for <paramref name="libraryPath"/>, named when the library is missing.</param>
+    public CParquetConverter(string? libraryPath, int threads, string? setting = null)
     {
-        var settings = options.Value;
-        var candidates = NativeLibraryLocator.Candidates(settings.CLibraryPath, "csvparquet").ToList();
-        LibraryPath = candidates.FirstOrDefault(File.Exists)
-            ?? throw new InvalidOperationException(
-                "The C Parquet library was not found. Deploy the whole publish folder, including runtimes/<rid>/native, " +
-                "or set Conversion:CLibraryPath. Searched: " + string.Join("; ", candidates));
-
-        var library = NativeLibrary.Load(LibraryPath);
+        var library = NativeLibraryLocator.Load(libraryPath, "csvparquet", "The C Parquet library", setting, out var path);
+        LibraryPath = path;
         if (!NativeLibrary.TryGetExport(library, "cp_abi_version", out var versionExport))
             throw new InvalidOperationException($"'{LibraryPath}' is not the C Parquet library: it has no cp_abi_version export.");
 
@@ -111,8 +109,7 @@ internal sealed unsafe class CParquetConverter : INativeEngine
         _finish = (delegate* unmanaged[Cdecl]<nint, byte*, ulong, NativeHost*, byte*, nuint, int>)NativeLibrary.GetExport(library, "cp_session_finish");
         _close = (delegate* unmanaged[Cdecl]<nint, void>)NativeLibrary.GetExport(library, "cp_session_close");
         var configure = (delegate* unmanaged[Cdecl]<int, int>)NativeLibrary.GetExport(library, "cp_configure");
-        Threads = configure(settings.NativeThreads);
-        logger.LogInformation("C Parquet converter ready: {Path}, {Threads} worker threads", LibraryPath, Threads);
+        Threads = configure(threads);
     }
 
     /// <summary>Opens a session. The schema is validated here, before any upload byte is read.</summary>
@@ -140,6 +137,7 @@ internal sealed unsafe class CParquetConverter : INativeEngine
         private readonly List<GCHandle> _strings = [];
         private GCHandle _specs;
 
+        /// <param name="schema">The columns and their DuckDB type names, or null for none.</param>
         /// <param name="byName">Pass each type as its name instead of parsing it here.</param>
         /// <exception cref="NativeConversionException">400 for an unsupported type or an impossible DECIMAL.</exception>
         public PinnedSchema(IReadOnlyCollection<KeyValuePair<string, string>>? schema, bool byName)
@@ -266,7 +264,7 @@ internal sealed unsafe class CParquetConverter : INativeEngine
 
         return [.. specs];
 
-        static NativeConversionException Options(string message) => new(StatusCodes.Status400BadRequest, message);
+        static NativeConversionException Options(string message) => new(NativeConversionException.InvalidOptions, message);
     }
 
     private static (int Kind, int Precision, int Scale, string? Error) ParseType(string text)
