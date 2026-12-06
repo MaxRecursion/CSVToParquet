@@ -85,7 +85,8 @@ static long PeakRssMb()
         {
             if (line.StartsWith("VmHWM:", StringComparison.Ordinal))
             {
-                return long.Parse(line.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1]) / 1024;
+                // "VmHWM:\t  838000 kB", or with no spaces once the value reaches eight digits.
+                return long.Parse(line.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries)[1]) / 1024;
             }
         }
     }
