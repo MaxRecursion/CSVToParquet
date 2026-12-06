@@ -14,6 +14,16 @@ An internal ASP.NET Core 10 minimal API that converts CSV, Base64 CSV and JSON u
 
 The same routes also run on a **C engine**: `/api/convert/c/csv-to-zstd-parquet`, `/api/convert/c/base64-csv-to-zstd-parquet` and `/api/convert/c/json-to-zstd-parquet`. They are served by `csvparquet.dll`, a dependency-free C11 port of the Rust library, and produce the same types, values and error messages ([details](#c-engine)).
 
+Both engines are also published as the **[CsvToParquet](https://www.nuget.org/packages/CsvToParquet) NuGet package** for any .NET 8+ app on Windows, Linux and macOS:
+
+```csharp
+// dotnet add package CsvToParquet
+CsvToParquetConverter.ConvertCsv("transactions.csv", "transactions.parquet");
+await CsvToParquetConverter.ConvertJsonAsync(request.Body, outputStream);
+```
+
+See [src/CsvToParquet/README.md](src/CsvToParquet/README.md) for the API, and the release steps in [.github/workflows/release.yml](.github/workflows/release.yml).
+
 New to the project? [Architecture](#architecture) explains how the pieces fit together.
 
 The original routes `POST /api/convert` (CSV) and `POST /api/convert/json-to-parquet` remain and use [DuckDB](https://duckdb.org): one `COPY` per request on a shared warm DuckDB instance, with a configurable codec. Both accept `X-Parquet-Schema` for explicit types such as `DECIMAL(28,6)`. DuckDB inference can choose `DOUBLE` for financial values. Use a declared schema to align supported types across engines, or use the native ZSTD routes for lossless inference.

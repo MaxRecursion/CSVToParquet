@@ -38,7 +38,7 @@
        only the matching one for a RID-specific publish. The API and the tests copy the same files themselves. -->
   <ItemGroup>
     <None Include="../../native/prebuilt/**/*" Exclude="../../native/prebuilt/*" Pack="true"
-          PackagePath="runtimes/%(RecursiveDir)native/" Visible="false" />
+          PackagePath="runtimes/%(RecursiveDir)native/%(Filename)%(Extension)" Visible="false" />
     <None Include="README.md" Pack="true" PackagePath="" />
     <None Include="../../LICENSE" Pack="true" PackagePath="" Visible="false" />
     <None Include="../../native/THIRD-PARTY-NOTICES.zip" Pack="true" PackagePath="" Visible="false" />

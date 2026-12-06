@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Uses the packed CsvToParquet package, as an app from nuget.org would. Not part of the solution: run.sh restores
+       it against the folder dotnet pack wrote. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <IsPackable>false</IsPackable>
+    <CsvToParquetVersion Condition="'$(CsvToParquetVersion)' == ''">0.1.0</CsvToParquetVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="CsvToParquet" Version="[$(CsvToParquetVersion)]" />
+  </ItemGroup>
+
+</Project>
