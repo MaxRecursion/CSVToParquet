@@ -29,6 +29,10 @@ for name in dict.fromkeys(r["input"] for r in results):
             print(f"| {label} | {threads} | {reason} | | | | | |")
             continue
         cpu = min(s["CpuSeconds"] for s in r["samples"])
-        ratio = f"{base['best'] / r['best']:.0f}x" if base and r is not base else ("baseline" if r is base else "")
+        if r is base or not base:
+            ratio = "baseline" if r is base else ""
+        else:
+            speedup = base["best"] / r["best"]
+            ratio = f"{speedup:.0f}x" if speedup >= 10 else f"{speedup:.1f}x"
         print(f"| {label} | {threads} | {r['best']:.2f} s | {r['median']:.2f} s | {cpu:.2f} s | {r['peakRssMb']:,} MB "
               f"| {r['outputBytes'] / 1e6:.1f} MB | {ratio} |")
