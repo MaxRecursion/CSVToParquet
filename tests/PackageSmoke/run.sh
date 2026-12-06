@@ -11,10 +11,25 @@ frameworks=${4:-"net8.0 net10.0"}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# Git Bash on Windows rewrites arguments that look like Unix paths, https://... included, so the sources go in a
+# config file, with the local folder written as a Windows path.
+native_path() { if command -v cygpath > /dev/null; then cygpath -w "$1"; else echo "$1"; fi; }
+cat > "$work/nuget.config" <<CONFIG
+<?xml version="1.0" encoding="utf-8"?>
+<configuration>
+  <packageSources>
+    <clear />
+    <add key="local" value="$(native_path "$feed")" />
+    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+  </packageSources>
+</configuration>
+CONFIG
+
 # a private package folder, so no cached build of the same version can stand in for the one under test
-export NUGET_PACKAGES="$work/packages"
+NUGET_PACKAGES=$(native_path "$work/packages")
+export NUGET_PACKAGES
 props=(-p:CsvToParquetVersion="$version")
-sources=(--source "$feed" --source https://api.nuget.org/v3/index.json)
+sources=(--configfile "$work/nuget.config")
 dotnet restore "$here/PackageSmoke.csproj" "${props[@]}" "${sources[@]}"
 for framework in $frameworks; do
   echo "== portable build, $framework"
