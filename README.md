@@ -22,7 +22,7 @@ CsvToParquetConverter.ConvertCsv("transactions.csv", "transactions.parquet");
 await CsvToParquetConverter.ConvertJsonAsync(request.Body, outputStream);
 ```
 
-See [src/CsvToParquet/README.md](src/CsvToParquet/README.md) for the API. CI publishes a bumped `<Version>` to nuget.org when it reaches `main`, with nuget.org Trusted Publishing and no stored API key (the `publish` job in [.github/workflows/ci.yml](.github/workflows/ci.yml)).
+See [src/CsvToParquet/README.md](src/CsvToParquet/README.md) for the API. A bumped `<Version>` is published to nuget.org once CI passes on `main`, with nuget.org Trusted Publishing and no stored API key ([.github/workflows/release.yml](.github/workflows/release.yml)).
 
 New to the project? [Architecture](#architecture) explains how the pieces fit together.
 

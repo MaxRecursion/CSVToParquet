@@ -1,0 +1,81 @@
+name: Release
+
+# Publishes the CsvToParquet package to nuget.org with Trusted Publishing: no API key is stored anywhere. The MaxRecursion
+# account's policy on nuget.org trusts this workflow (release.yml) in MaxRecursion/CSVToParquet, so the job's GitHub
+# OIDC token is exchanged for an API key that lasts one hour.
+#
+# It runs by itself after CI passes on a push to main and publishes the exact .nupkg that CI built and smoke-tested on
+# every platform. A version already on nuget.org is skipped, so merging a bumped <Version> in
+# src/CsvToParquet/CsvToParquet.csproj is what releases it. It can also be started by hand (Actions > Release > Run
+# workflow) or by a v* tag, and then packs the commit itself.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+
+jobs:
+  publish:
+    name: Publish to nuget.org
+    # Only after a successful CI run for a push to main, never for a pull request's run.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read # download the package from the CI run
+      id-token: write # lets NuGet/login exchange the workflow's OIDC token for a short-lived nuget.org API key
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - name: Download the package CI smoke-tested
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@v4
+        with:
+          name: nuget-package
+          path: artifacts/packages
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - uses: actions/checkout@v5
+        if: github.event_name != 'workflow_run'
+      - name: Check that the tag names the package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(dotnet msbuild src/CsvToParquet -getProperty:Version)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error title=Release::Tag $GITHUB_REF_NAME does not match the package version $version"
+            exit 1
+          fi
+      - name: Pack
+        if: github.event_name != 'workflow_run'
+        run: dotnet pack src/CsvToParquet -c Release -o artifacts/packages
+      - name: Show the package
+        run: ls -l artifacts/packages
+      # Requested just before the push: the key lasts one hour.
+      - name: Log in to nuget.org (OIDC token for a temporary API key)
+        id: login
+        uses: NuGet/login@v1
+        with:
+          user: MaxRecursion # the nuget.org profile that owns the policy and the package
+      - name: Push the package and its symbols
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          dotnet nuget push "artifacts/packages/*.nupkg" --api-key "$NUGET_API_KEY" \
+            --source https://api.nuget.org/v3/index.json --skip-duplicate
