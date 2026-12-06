@@ -54,8 +54,10 @@ internal sealed unsafe class NativeEngine : IEngine
 
     public string Convert(string input, string output)
     {
-        long length = new FileInfo(input).Length;
-        using var map = MemoryMappedFile.CreateFromFile(input, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
+        // The length comes from the opened file: FileInfo.Length is the size of a symbolic link itself, not its target.
+        var source = new FileStream(input, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
+        long length = source.Length;
+        using var map = MemoryMappedFile.CreateFromFile(source, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
         using var view = map.CreateViewAccessor(0, length, MemoryMappedFileAccess.Read);
         using var file = new FileStream(output, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
         var target = GCHandle.Alloc(file);

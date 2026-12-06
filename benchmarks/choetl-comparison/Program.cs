@@ -64,7 +64,7 @@ Console.WriteLine(JsonSerializer.Serialize(new
 {
     engine = name,
     input = Path.GetFileName(input),
-    inputBytes = new FileInfo(input).Length,
+    inputBytes = (new FileInfo(input).ResolveLinkTarget(returnFinalTarget: true) as FileInfo ?? new FileInfo(input)).Length,
     outputBytes = new FileInfo(output).Length,
     threads,
     processors = Environment.ProcessorCount,
